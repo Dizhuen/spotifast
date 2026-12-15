@@ -39,6 +39,7 @@ impl From<fastframe_dirs::Dirs> for AppDirs {
 pub struct Found {
     pub dirs: AppDirs,
     /// Whether `dirs` is a portable copy's own folder.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     portable: bool,
     lines: Vec<(log::Level, String)>,
 }
@@ -55,6 +56,7 @@ impl Found {
 
     /// Where eframe remembers the main window: in a portable copy's own
     /// folder, or in eframe's per-user one (#1144).
+    #[cfg(feature = "desktop")]
     pub fn window_file(&self) -> Option<PathBuf> {
         if self.portable {
             Some(self.dirs.portable_window_file())
@@ -74,6 +76,7 @@ impl AppDirs {
     /// The folders this copy uses: a portable copy's own, made the first
     /// time from the per-user ones, or the per-user ones. Call it once this
     /// process is the running copy, before the window opens.
+    #[cfg(feature = "desktop")]
     pub fn discover() -> Found {
         let found = FOLDERS.discover(|copy, from| {
             // The copy starts with the sign-in it was made from, under
@@ -108,6 +111,11 @@ impl AppDirs {
         }
     }
 
+    #[cfg(all(feature = "webos", not(feature = "desktop")))]
+    pub fn discover() -> Found {
+        Found::given(crate::platform::webos::paths::discover())
+    }
+
     /// The per-user folders, which an installed copy uses whether or not
     /// this copy is portable.
     pub fn installed() -> Self {
@@ -132,6 +140,7 @@ impl AppDirs {
     }
 
     /// What eframe remembers about a portable copy's main window.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     fn portable_window_file(&self) -> PathBuf {
         self.state.join("app.ron")
     }
@@ -300,12 +309,14 @@ fn account_file_name(account_id: &str) -> String {
 
 /// What eframe remembers about the main window, in the folder it picks
 /// itself, which on Windows is `%APPDATA%\spotifast\data`.
+#[cfg(feature = "desktop")]
 pub fn installed_window_file() -> Option<PathBuf> {
     eframe::storage_dir("spotifast").map(|dir| dir.join("app.ron"))
 }
 
 /// Gives a portable copy that has no window file yet a copy of `from`, so
 /// the window opens as it was left. Later runs keep their own.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn adopt_window_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if to.exists() {
         return Ok(());
@@ -319,6 +330,7 @@ fn adopt_window_file(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// The log line for the folders a copy uses, `dirs`, chosen for `mode`. An
 /// installed copy says nothing.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn describe(dirs: &AppDirs, mode: &fastframe_dirs::Mode) -> Option<(log::Level, String)> {
     Some(match mode {
         fastframe_dirs::Mode::Installed => return None,

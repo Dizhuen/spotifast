@@ -526,7 +526,10 @@ impl Default for Settings {
             accent_from_art: true,
             player_bar_vis: PlayerBarVis::Off,
             player_bar_vis_click: true,
+            #[cfg(feature = "desktop")]
             visualizer_fps: crate::milkdrop::DEFAULT_FPS,
+            #[cfg(not(feature = "desktop"))]
+            visualizer_fps: 30,
             volume: (u16::MAX as u32 * 70 / 100) as u16,
             sidebar_visible: true,
             art_expanded: false,
@@ -580,14 +583,23 @@ impl Default for Settings {
             eq_shaded: false,
             winamp_shaded: false,
             milkdrop_open: false,
+            #[cfg(feature = "desktop")]
             milkdrop_seconds: crate::milkdrop::DEFAULT_SECONDS,
+            #[cfg(not(feature = "desktop"))]
+            milkdrop_seconds: 15,
+            #[cfg(feature = "desktop")]
             milkdrop_fps: crate::milkdrop::DEFAULT_FPS,
+            #[cfg(not(feature = "desktop"))]
+            milkdrop_fps: 30,
             milkdrop_screen_hz: 0,
             milkdrop_scale: 1,
             milkdrop_fullscreen: false,
             milkdrop_panel_height: 232,
             lyrics_milkdrop: false,
+            #[cfg(feature = "desktop")]
             milkdrop_size: crate::milkdrop::DEFAULT_SIZE,
+            #[cfg(not(feature = "desktop"))]
+            milkdrop_size: [720.0, 540.0],
             proxy_mode: ProxyMode::System,
             proxy: String::new(),
             proxy_host: String::new(),
@@ -600,7 +612,14 @@ impl Default for Settings {
 }
 
 fn default_buffer_ms() -> u32 {
-    crate::sink::DEFAULT_BUFFER_MS
+    #[cfg(feature = "desktop")]
+    {
+        crate::sink::DEFAULT_BUFFER_MS
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        80
+    }
 }
 
 impl Settings {
@@ -614,6 +633,7 @@ impl Settings {
 
     /// The one palette shown whatever the system's appearance: a chosen
     /// palette file, or Omarchy's while Follow system follows it.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn fixed_palette(&self) -> Option<crate::theme::Palette> {
         let theme = if self.custom_theme.is_some() {
             self.custom_theme_cache.as_ref()
@@ -628,6 +648,7 @@ impl Settings {
     /// The palette to show while the system is `dark` or light: the fixed
     /// one, else Follow system's choice for that appearance. `None` leaves
     /// Spotifast's own Light or Dark.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn cached_palette(&self, dark: bool) -> Option<crate::theme::Palette> {
         if let Some(palette) = self.fixed_palette() {
             return Some(palette);
@@ -637,6 +658,7 @@ impl Settings {
             .then(|| self.theme_pair.palette(base))
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn proxy_password_record(
         &self,
     ) -> Result<Option<crate::credentials::ProxyPassword>, String> {
@@ -653,6 +675,7 @@ impl Settings {
         Ok(manual.password_record())
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn restore_proxy_password(
         &mut self,
         saved: &crate::credentials::ProxyPassword,
@@ -703,6 +726,7 @@ impl Settings {
                     Self::default()
                 });
                 settings.migrate_proxy(text);
+                #[cfg(feature = "desktop")]
                 settings.forget_unusable_screen_rate();
                 settings.proxy_password_legacy = !settings.proxy_password.is_empty();
                 settings
@@ -743,6 +767,7 @@ impl Settings {
     /// as the first. A frame rate chosen since, or learned from a real
     /// screen before, stays, and so does the 1 Hz beside it, which no dial
     /// shows and the next real report replaces.
+    #[cfg(feature = "desktop")]
     pub(crate) fn forget_unusable_screen_rate(&mut self) {
         let hz = self.milkdrop_screen_hz;
         if hz == 0 || crate::milkdrop::is_screen_rate(hz) || self.milkdrop_fps != hz {
@@ -881,6 +906,7 @@ pub enum ProxyConfig {
 }
 
 impl ProxyConfig {
+    #[cfg(feature = "desktop")]
     pub(crate) fn password_record(&self) -> Option<crate::credentials::ProxyPassword> {
         match self {
             Self::Http(manual) | Self::Socks(manual) => manual.password_record(),
@@ -888,6 +914,7 @@ impl ProxyConfig {
         }
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn restore_password(&mut self, saved: &crate::credentials::ProxyPassword) -> bool {
         match self {
             Self::Http(manual) | Self::Socks(manual) => manual.restore_password(saved),
@@ -956,6 +983,7 @@ impl std::fmt::Debug for ManualProxy {
 }
 
 impl ManualProxy {
+    #[cfg(feature = "desktop")]
     fn password_record(&self) -> Option<crate::credentials::ProxyPassword> {
         if self.password.is_empty() {
             return None;
@@ -968,6 +996,7 @@ impl ManualProxy {
         })
     }
 
+    #[cfg(feature = "desktop")]
     fn restore_password(&mut self, saved: &crate::credentials::ProxyPassword) -> bool {
         if self.endpoint.host_str() != Some(saved.host.as_str())
             || self.endpoint.port() != Some(saved.port)
@@ -1859,6 +1888,7 @@ mod tests {
 ///
 /// Only folder order is cached. Edit grants must always come from the live
 /// session because they can be revoked.
+#[cfg(feature = "desktop")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CachedRootlist {
     pub account_id: String,
@@ -1893,10 +1923,12 @@ pub struct SessionState {
     pub last_added_queue: Vec<String>,
     /// Queue rows displayed on the next start. Playback restores manual rows
     /// from `last_added_queue`; it does not enqueue this list.
+    #[cfg(feature = "desktop")]
     pub last_queue_rows: Vec<crate::api::models::PlayableItem>,
     /// Sidebar folders rolled up, by their rootlist ids.
     pub collapsed_folders: Vec<String>,
     /// Last good playlist tree, scoped to the account that supplied it.
+    #[cfg(feature = "desktop")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rootlist: Option<CachedRootlist>,
     /// Shuffle mode saved across contexts and restarts.
@@ -1905,6 +1937,7 @@ pub struct SessionState {
     /// restarts. Sessions saved before it existed read as off.
     pub repeat: String,
     /// Each table's chosen sort, by encoded page, restored at start.
+    #[cfg(feature = "desktop")]
     pub sorts: Vec<(String, crate::model::TableSort)>,
     /// Last window inner size, to restore on next launch. Logical pixels
     /// (points at zoom 1) since fastframe-shell's `Geometry`; earlier
