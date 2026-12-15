@@ -5,7 +5,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 
 APP_ID="rocks.spotifast.app"
-DEFAULT_SYSROOT="/working_dir/c_7e65ad5107373932/webos-sdk/arm-webos-linux-gnueabi/sysroot"
+DEFAULT_SYSROOT="${WEBOS_SDK:-${HOME}/.local/share/webos-sdk}/arm-webos-linux-gnueabi/sysroot"
 
 BINARY_PATH=""
 SYSROOT_PATH="${WEBOS_SYSROOT:-$DEFAULT_SYSROOT}"
@@ -41,7 +41,7 @@ while [ "$#" -gt 0 ]; do
             VERSION="${2:-}"
             shift 2
             ;;
-        --output-dir)
+        --output-dir|--out-dir)
             OUTPUT_DIR="${2:-}"
             shift 2
             ;;

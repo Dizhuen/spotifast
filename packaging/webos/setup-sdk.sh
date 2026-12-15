@@ -7,10 +7,16 @@ set -euo pipefail
 # Usage:
 #   ./packaging/webos/setup-sdk.sh [INSTALL_DIR]
 
-WEBOS_SDK_RELEASE="${WEBOS_SDK_RELEASE:-2026.11-webos}"
-WEBOS_SDK_ARCHIVE="${WEBOS_SDK_ARCHIVE:-arm-webos-linux-gnueabi_sdk-buildroot.tar.gz}"
+WEBOS_SDK_RELEASE="${WEBOS_SDK_RELEASE:-${WEBOS_SYSROOT_VERSION:-2026.11-webos}}"
+HOST_ARCH="$(uname -m)"
+case "${HOST_ARCH}" in
+    x86_64|amd64) ARCH_SUFFIX="x86_64" ;;
+    aarch64|arm64) ARCH_SUFFIX="aarch64" ;;
+    *) echo "Error: unsupported host architecture: ${HOST_ARCH}" >&2; exit 1 ;;
+esac
+WEBOS_SDK_ARCHIVE="${WEBOS_SDK_ARCHIVE:-arm-webos-linux-gnueabi_sdk-buildroot-${ARCH_SUFFIX}.tar.gz}"
 WEBOS_SDK_URL="${WEBOS_SDK_URL:-https://github.com/openlgtv/buildroot-nc4/releases/download/${WEBOS_SDK_RELEASE}/${WEBOS_SDK_ARCHIVE}}"
-INSTALL_DIR="${1:-${WEBOS_SDK:-${HOME}/.local/share/webos-sdk}}"
+INSTALL_DIR="${1:-${WEBOS_SDK_DIR:-${WEBOS_SDK:-${HOME}/.local/share/webos-sdk}}}"
 
 if [[ -x "${INSTALL_DIR}/bin/arm-webos-linux-gnueabi-gcc" ]]; then
     echo "webOS SDK already installed at: ${INSTALL_DIR}"

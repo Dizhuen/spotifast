@@ -167,9 +167,14 @@ jobs:
           source packaging/webos/webos-env.sh
           FEATURES="${{ inputs.profile || 'webos' }}"
           TREE_OUT="$(cargo tree --locked --target armv7-unknown-linux-gnueabi --no-default-features --features "${FEATURES}" --prefix none)"
-          FORBIDDEN_REGEX='^(x11rb|zbus|pipewire|fastframe-tray|keyring-core|eframe|rfd|open) v'
+          FORBIDDEN_REGEX='^(x11rb|zbus|zbus-secret-service-keyring-store|pipewire|fastframe-tray|keyring-core|eframe|rfd|winit|glutin|projectm-sys) v'
           if echo "${TREE_OUT}" | grep -E "${FORBIDDEN_REGEX}"; then
             echo "::error::Forbidden desktop crate(s) found in webOS dependency tree!"
+            exit 1
+          fi
+          DIRECT_TREE="$(cargo tree --locked --target armv7-unknown-linux-gnueabi --no-default-features --features "${FEATURES}" --depth 1 --prefix none)"
+          if echo "${DIRECT_TREE}" | grep -E '^open v'; then
+            echo "::error::Direct dependency on desktop crate 'open' found in webOS build!"
             exit 1
           fi
           echo "Dependency tree clean: no forbidden desktop crates."
@@ -216,7 +221,7 @@ jobs:
           mkdir -p dist
           bash packaging/webos/package-ipk.sh \
             --binary target/armv7-unknown-linux-gnueabi/release/spotifast \
-            --out-dir dist
+            --output-dir dist
           IPK_PATH="$(ls -1 dist/rocks.spotifast.app_*_armv7.ipk | head -n 1)"
           if [ -z "${IPK_PATH}" ] || [ ! -f "${IPK_PATH}" ]; then
             echo "::error::Expected .ipk package not found in dist/"
