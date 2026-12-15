@@ -11,8 +11,6 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from PIL import Image
-
 
 APP_ID = "rocks.spotifast.app"
 APP_PREFIX = f"./usr/palm/applications/{APP_ID}"
@@ -190,13 +188,11 @@ def verify_ipk(ipk_path: Path) -> None:
                 if full not in members_by_path:
                     fail(f"missing PNG asset: {full}")
                 png_bytes = dtar.extractfile(members_by_path[full]).read()  # type: ignore[union-attr]
-                out_png = tmp / png_name
-                out_png.write_bytes(png_bytes)
-                with Image.open(out_png) as img:
-                    if img.size != expected_size:
-                        fail(
-                            f"{png_name} size={img.size}, expected {expected_size}"
-                        )
+                if len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n" or png_bytes[12:16] != b"IHDR":
+                    fail(f"{png_name} is not a valid PNG file")
+                actual_size = struct.unpack(">II", png_bytes[16:24])
+                if actual_size != expected_size:
+                    fail(f"{png_name} size={actual_size}, expected {expected_size}")
 
     print(
         f"OK: {ipk_path.name} verified "
