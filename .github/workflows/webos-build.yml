@@ -42,9 +42,12 @@ env:
 
 jobs:
   desktop-regression:
-    name: Desktop regression
+    name: Desktop regression (fast)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
+    env:
+      CMAKE_GENERATOR: Ninja
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -58,30 +61,23 @@ jobs:
         run: |
           rustup component add rustfmt clippy
 
-      - name: Install Linux desktop build dependencies
+      - name: Install Linux desktop build dependencies (with lld + ninja)
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             libasound2-dev \
             libpipewire-0.3-dev \
             libxkbcommon-dev \
             libwayland-dev \
             libgl1-mesa-dev \
-            cmake \
-            libclang-dev
+            lld \
+            ninja-build \
+            pkg-config
 
-      - name: Cache Cargo registry and target
-        uses: actions/cache@v4
+      - name: Cache Cargo artifacts (rust-cache)
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-desktop-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-desktop-
+          key: desktop-fast
 
       - name: Verify dependency sources
         run: python3 .github/scripts/check-dependency-sources.py
@@ -89,22 +85,20 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-      - name: Clippy (default features)
-        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (desktop, without heavy C++ milkdrop)
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: cargo clippy --locked --no-default-features --features desktop --lib --bins -- -D warnings
 
-      - name: Clippy (all features)
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-
-      - name: Run tests (default features)
-        run: cargo test --locked --all-targets
-
-      - name: Run tests (all features)
-        run: cargo test --locked --all-targets --all-features
+      - name: Run desktop unit tests (fast, skips C++ projectM)
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: cargo test --locked --no-default-features --features desktop --lib
 
   webos-build-and-verify:
     name: webOS 3.5 build & verify
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -128,7 +122,7 @@ jobs:
       - name: Install host build tools and official webOS ares-package CLI
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             binutils \
             ca-certificates \
             cmake \

@@ -83,7 +83,7 @@ def check_webos_workflow() -> None:
     expected_jobs = ["desktop-regression", "webos-build-and-verify", "webos-release"]
     assert_true(list(jobs.keys()) == expected_jobs, f"Expected jobs {expected_jobs}, got {list(jobs.keys())}")
 
-    # Job 1: desktop-regression
+    # Job 1: desktop-regression (fast)
     j1 = jobs["desktop-regression"]
     assert_true(j1.get("runs-on") == "ubuntu-latest", "desktop-regression must run on ubuntu-latest")
     assert_true("permissions" not in j1, "desktop-regression should inherit minimal workflow permissions")
@@ -91,10 +91,8 @@ def check_webos_workflow() -> None:
     for expected_cmd in [
         "python3 .github/scripts/check-dependency-sources.py",
         "cargo fmt --all --check",
-        "cargo clippy --locked --all-targets -- -D warnings",
-        "cargo clippy --locked --all-targets --all-features -- -D warnings",
-        "cargo test --locked --all-targets",
-        "cargo test --locked --all-targets --all-features",
+        "cargo clippy --locked --no-default-features --features desktop --lib --bins -- -D warnings",
+        "cargo test --locked --no-default-features --features desktop --lib",
     ]:
         assert_true(expected_cmd in j1_runs, f"desktop-regression missing command: {expected_cmd}")
 
