@@ -9,7 +9,11 @@ _webos_env_dir="$(cd "$(dirname "${_webos_env_script}")" && pwd)"
 
 if [[ $# -ge 1 && -n "${1}" ]]; then
     WEBOS_SDK="${1}"
-elif [[ -z "${WEBOS_SDK:-}" ]]; then
+elif [[ -n "${WEBOS_SDK:-}" ]]; then
+    WEBOS_SDK="${WEBOS_SDK}"
+elif [[ -n "${WEBOS_SDK_DIR:-}" ]]; then
+    WEBOS_SDK="${WEBOS_SDK_DIR}"
+else
     WEBOS_SDK="${HOME}/.local/share/webos-sdk"
 fi
 
@@ -33,7 +37,10 @@ fi
 
 export WEBOS_SDK
 export WEBOS_SYSROOT
-export PATH="${WEBOS_SDK}/bin:${WEBOS_SDK}/sbin:${PATH}"
+case ":${PATH}:" in
+    *":${WEBOS_SDK}/bin:"*) ;;
+    *) export PATH="${PATH}:${WEBOS_SDK}/bin:${WEBOS_SDK}/sbin" ;;
+esac
 
 export CC_armv7_unknown_linux_gnueabi="${WEBOS_SDK}/bin/arm-webos-linux-gnueabi-gcc"
 export CXX_armv7_unknown_linux_gnueabi="${WEBOS_SDK}/bin/arm-webos-linux-gnueabi-g++"
