@@ -30,12 +30,12 @@ log = "0.4"
 notify = "9"
 # One protected-store API, with only each target's native provider below.
 # Durable Spotify grants must not be copied into ordinary state JSON.
-keyring-core = "1"
+keyring-core = { version = "1", optional = true }
 # The whole UI. glow keeps the binary and the dependency tree small; wgpu is
 # not needed for a 2D music client.
 # AccessKit connects egui's control names, states, and actions to native screen readers.
 # The clipboard is a feature of its own since 0.37.
-eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "glow", "default_fonts", "links", "wayland", "x11", "persistence"] }
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "glow", "default_fonts", "links", "wayland", "x11", "persistence"], optional = true }
 # egui 0.38 bundles its monochrome emoji faces only behind
 # `monochrome_emoji_fonts`. They stay behind Spotifast's own Noto Emoji
 # (src/theme.rs) for the symbols it lacks, and fastframe-emoji paints the
@@ -44,10 +44,14 @@ eframe = { version = "0.38.0", default-features = false, features = ["accesskit"
 # fastframe-emoji's.
 egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
 egui_extras = { version = "0.38.0", features = ["image", "svg"] }
+glow = { version = "0.17", optional = true }
+egui_glow = { version = "0.38.0", default-features = false, optional = true }
+webpki-roots = { version = "1.0", optional = true }
+qrcode = { version = "0.15", default-features = false, optional = true }
 # The shared foundation of Spotifast, ZapFast, RekordFlash and TonePush
 # (crmne/fastframe). Every crate comes from the same release; move them
 # together. Dock icons and badges share the same foundation as the tray.
-fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 fastframe-theme = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
@@ -67,18 +71,18 @@ fastframe-log = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 # The tray item, so closing the window can keep the music playing:
 # StatusNotifier on Linux, the notification area on Windows, the menu bar
 # on macOS.
-fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 # Keeps the app running without a window around eframe::run_native.
-fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 # Opens the window, and says in a native dialog why when the computer has no
 # OpenGL 2. Without its wgpu feature: MilkDrop draws in the window with glow.
-fastframe-graphics = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-graphics = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 # The title bar the app draws itself: the header drag and double-click on
 # every platform, and on Windows and Linux the caption buttons and resizable
 # edges when the listener turns the platform's frame off.
-fastframe-titlebar = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-titlebar = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 # Self-update from GitHub releases, on the reqwest client below.
-fastframe-update = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", features = ["reqwest"] }
+fastframe-update = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", features = ["reqwest"], optional = true }
 # Settings, the session, the history, caches and the credential markers
 # are replaced whole: a temporary file beside each, synced to the disk, then
 # moved over it (written through on Windows), so a crash never leaves half.
@@ -86,21 +90,21 @@ fastframe-file = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 # The device's power, session and network state: energy saver, battery,
 # display, lock, the internet's reach and cost, sleep and wake, and the App
 # Nap activity local playback holds on macOS.
-fastframe-power = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-power = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 # The audio device stream, and the only audio output on every platform: it
 # pauses, so a paused player costs no CPU (#636), follows the default output
 # and reopens after a failure. On Linux it plays through cpal's default host:
 # PipeWire, then PulseAudio, then ALSA. librespot's own backends (rodio,
 # PulseAudio) are left out.
-fastframe-audio = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-audio = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 # The wheel step, the Linux touchpad scale and glide, and the axis a scroll
 # gesture holds.
 fastframe-scroll = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 # Starting at login, with the window or in the tray (#122).
-fastframe-autostart = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-autostart = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 # One running copy per user: a lock and a private channel that a second
 # launch and the command line hand their requests to.
-fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 # The config, state and cache folders: the per-user ones, or for a copy from
 # the portable Windows zip, spotifast-data next to the executable (#703).
 fastframe-dirs = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
@@ -111,9 +115,9 @@ directories = "6"
 # The desktop's media controls: MPRIS on Linux, the media overlay on
 # Windows, Now Playing on macOS. The media keys and those panels send
 # commands back, and closing the window keeps the music playing.
-fastframe-now-playing = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-now-playing = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 # The desktop entry name a Flatpak exports, which the window's app id matches.
-fastframe-desktop = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-desktop = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0", optional = true }
 # Reading installed fonts for MilkDrop's overlays, the Winamp playlist's
 # pixel text, and the playlist face. skrifa is the parser epaint already
 # rasterizes with, and the version has to track epaint's or the binary
@@ -222,9 +226,9 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["ring
 ring = "0.17"
 base64 = "0.22"
 # Native asynchronous file selection on macOS, Windows and Linux desktop portals.
-rfd = "0.17.2"
+rfd = { version = "0.17.2", optional = true }
 rand = "0.9"
-open = "5"
+open = { version = "5", optional = true }
 percent-encoding = "2"
 urlencoding = "2"
 jiff = "0.2"
@@ -267,17 +271,17 @@ windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Globali
 [target.'cfg(target_os = "linux")'.dependencies]
 # Routes only the owned Soloist player through EQ and visualizers. Already
 # compiled by cpal; the bridge uses native streams, without external commands.
-pipewire = "0.10.1"
+pipewire = { version = "0.10.1", optional = true }
 # Reuses the zbus/Tokio stack already used for desktop integration.
-zbus-secret-service-keyring-store = { version = "1.0.1", features = ["rt-tokio-crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "1.0.1", features = ["rt-tokio-crypto-rust"], optional = true }
 # The session bus, for the desktop's light or dark preference
 # (src/appearance.rs). AccessKit and fastframe's desktop crates already
 # compile this version.
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
 # Keeps the X11 mini player out of the taskbar with _NET_WM_STATE_SKIP_TASKBAR
 # (src/window.rs), which winit only offers on Windows. winit already
 # compiles this version.
-x11rb = { version = "0.13", default-features = false }
+x11rb = { version = "0.13", default-features = false, optional = true }
 
 [build-dependencies]
 # Compile the small macOS and Windows Soloist audio adapters.
@@ -297,7 +301,39 @@ tokio = { version = "1", features = ["test-util"] }
 winresource = "0.1"
 
 [features]
-default = ["milkdrop", "soloist-native-audio"]
+default = ["desktop", "milkdrop", "soloist-native-audio"]
+desktop = [
+    "dep:eframe",
+    "dep:rfd",
+    "dep:open",
+    "dep:keyring-core",
+    "dep:fastframe-text",
+    "dep:fastframe-tray",
+    "dep:fastframe-shell",
+    "dep:fastframe-graphics",
+    "dep:fastframe-titlebar",
+    "dep:fastframe-update",
+    "dep:fastframe-power",
+    "dep:fastframe-audio",
+    "dep:fastframe-autostart",
+    "dep:fastframe-instance",
+    "dep:fastframe-now-playing",
+    "dep:fastframe-desktop",
+    "dep:pipewire",
+    "dep:zbus",
+    "dep:zbus-secret-service-keyring-store",
+    "dep:x11rb",
+]
+# Note: librespot-core/playback keep `rustls-tls-native-roots` because
+# `crmne/hyper-proxy2` fails to compile when `--all-features` enables both
+# `rustls-tls-native-roots` and `rustls-tls-webpki-roots` simultaneously.
+# `src/http.rs` uses `webpki-roots` via `platform::webos::tls::client_config()`.
+webos = [
+    "dep:glow",
+    "dep:egui_glow",
+    "dep:webpki-roots",
+    "dep:qrcode",
+]
 # Process-only Soloist audio: Mac EQ and visualizers, Windows visualizers.
 soloist-native-audio = ["dep:cc"]
 # Keep the existing maintainer preview command working.

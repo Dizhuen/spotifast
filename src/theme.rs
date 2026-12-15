@@ -271,11 +271,11 @@ pub const CUSTOM_TOP_BAR_HEIGHT: f32 = 48.0;
 /// Keep the custom Windows header close to its 36-point caption controls.
 /// Linux's custom title bar keeps the ordinary height.
 pub fn top_bar_height() -> f32 {
+    #[cfg(feature = "desktop")]
     if cfg!(windows) && fastframe_titlebar::enabled() {
-        CUSTOM_TOP_BAR_HEIGHT
-    } else {
-        TOP_BAR_HEIGHT
+        return CUSTOM_TOP_BAR_HEIGHT;
     }
+    TOP_BAR_HEIGHT
 }
 
 /// macOS hides the titlebar and draws the window content all the way to the
@@ -311,6 +311,7 @@ pub fn bold(size: f32) -> egui::FontId {
 ///
 /// Tests use the platform's default instead of asking the desktop, so they
 /// neither wait on D-Bus nor depend on the machine's settings.
+#[cfg(feature = "desktop")]
 pub fn text_rendering() -> fastframe_text::TextRendering {
     static RENDERING: std::sync::OnceLock<fastframe_text::TextRendering> =
         std::sync::OnceLock::new();
@@ -328,6 +329,7 @@ pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
     egui_extras::install_image_loaders(ctx);
     fastframe_icons::install::<Icon>(ctx);
+    #[cfg(feature = "desktop")]
     fastframe_titlebar::install(ctx);
     // Colour emoji over every text egui draws (see `crate::emoji`).
     ctx.add_plugin(fastframe_emoji::EmojiPlugin::default());
@@ -358,6 +360,7 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
     // Glyph coverage, hinting and sub-pixel positions as the desktop draws
     // them: linear coverage in both themes on Linux, where egui's dark curve
     // (2c - c²) made text heavier than GTK's.
+    #[cfg(feature = "desktop")]
     text_rendering().apply_to_visuals(visuals);
     visuals.panel_fill = palette.panel;
     visuals.window_fill = palette.overlay;
@@ -462,6 +465,7 @@ fn install_fonts(ctx: &egui::Context) {
         .primary(fastframe_fonts::Primary::Inter)
         .companion("noto_emoji", std::sync::Arc::new(emoji))
         .definitions();
+    #[cfg(feature = "desktop")]
     text_rendering().apply_to(&mut fonts);
     ctx.set_fonts(fonts);
 }
@@ -1449,6 +1453,7 @@ pub(crate) mod tests {
     /// A palette replaces egui's visuals, which must not take back the
     /// desktop's text rendering: on Linux, linear coverage in both themes.
     #[test]
+    #[cfg(feature = "desktop")]
     fn palettes_keep_the_desktops_text_rendering() {
         for palette in [Palette::dark(), Palette::light()] {
             let ctx = egui::Context::default();

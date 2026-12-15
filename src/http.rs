@@ -71,6 +71,7 @@ pub fn build_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
 
 /// Collection mutations must not be replayed after an uncertain response.
 /// Keep the configured proxy and user agent, but disable retries and redirects.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn build_collection_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
     client_builder(proxy)?
         .retry(reqwest::retry::never())
@@ -142,13 +143,19 @@ fn https_ready() {
 /// reqwest's client builder, once ring is the TLS provider.
 pub(crate) fn plain_builder() -> reqwest::ClientBuilder {
     https_ready();
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    #[cfg(all(feature = "webos", not(feature = "desktop")))]
+    let builder = builder.use_preconfigured_tls(crate::platform::webos::tls::client_config());
+    builder
 }
 
 /// reqwest's blocking client builder, once ring is the TLS provider.
 pub(crate) fn plain_blocking_builder() -> reqwest::blocking::ClientBuilder {
     https_ready();
-    reqwest::blocking::Client::builder()
+    let builder = reqwest::blocking::Client::builder();
+    #[cfg(all(feature = "webos", not(feature = "desktop")))]
+    let builder = builder.use_preconfigured_tls(crate::platform::webos::tls::client_config());
+    builder
 }
 
 /// A client with reqwest's defaults, as `reqwest::Client::new` builds it,
