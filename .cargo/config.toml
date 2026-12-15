@@ -13,7 +13,7 @@ ar = "arm-webos-linux-gnueabi-ar"
 rustflags = [
     "-C", "target-feature=+neon,+vfp3,-soft-float",
     "-C", "link-arg=-static-libstdc++",
-    "-C", "link-arg=-Wl,-rpath,$ORIGIN/lib",
+    "-C", "link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib",
 ]
 
 # fastframe-ui reorders right-to-left runs in its components' labels only

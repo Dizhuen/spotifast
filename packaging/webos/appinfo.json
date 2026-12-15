@@ -3,16 +3,19 @@
   "version": "0.18.0",
   "vendor": "Spotifast",
   "type": "native",
-  "main": "spotifast-launch.sh",
+  "main": "spotifast",
   "title": "Spotifast",
   "icon": "icon80.png",
   "largeIcon": "icon130.png",
   "splashBackground": "splashBackground.png",
-  "bgColor": "#121212",
   "iconColor": "#1DB954",
-  "handlesRelaunch": true,
-  "resolution": "1920x1080",
-  "requiredMemory": 128,
-  "appDescription": "Native Spotify client for LG webOS TV",
-  "disableBackHistoryAPI": true
+  "bgColor": "#121212",
+  "resolution": "1280x720",
+  "supportGIP": false,
+  "requiredPermissions": [
+    "time.query",
+    "activity.operation",
+    "media.operation",
+    "audio.operation"
+  ]
 }

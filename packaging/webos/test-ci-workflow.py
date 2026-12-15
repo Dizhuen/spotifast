@@ -42,6 +42,9 @@ def check_webos_workflow() -> None:
         match = pattern.search(raw_text)
         assert_true(match is None, f"Potential hardcoded secret found: {pattern.pattern}")
 
+    # 1b. Never produce invalid _armv7.ipk (rejected by webOS 3.5 opkg)
+    assert_true("_armv7.ipk" not in raw_text, "Workflow must not produce _armv7.ipk (rejected by webOS 3.5 opkg)")
+
     # 2. Valid YAML
     data = yaml.safe_load(raw_text)
     assert_true(isinstance(data, dict), "Workflow YAML root must be a mapping")
@@ -104,6 +107,8 @@ def check_webos_workflow() -> None:
 
     for expected_snippet in [
         "armv7-unknown-linux-gnueabi",
+        "@webos-tools/cli@3.2.6",
+        "ares-package --version",
         "packaging/webos/setup-sdk.sh",
         "packaging/webos/webos-env.sh",
         "cargo tree --locked --target armv7-unknown-linux-gnueabi --no-default-features --features",
@@ -120,6 +125,7 @@ def check_webos_workflow() -> None:
     for crate in ["x11rb", "zbus", "pipewire", "fastframe-tray", "keyring-core", "eframe", "rfd", "open"]:
         assert_true(crate in j2_runs, f"Forbidden desktop crate check missing crate: {crate}")
 
+    assert_true(any(u.startswith("actions/setup-node@v4") for u in j2_uses), "Must use actions/setup-node@v4 for ares-package")
     assert_true(any(u.startswith("actions/upload-artifact@v4") for u in j2_uses), "Must use actions/upload-artifact@v4")
 
     # Job 3: webos-release

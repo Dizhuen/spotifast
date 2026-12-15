@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify an LG webOS 3.5 .ipk package produced by package-ipk.sh."""
+"""Verify an LG webOS 3.5 .ipk package produced by ares-package / package-ipk.sh."""
 
 from __future__ import annotations
 
@@ -13,8 +13,10 @@ from pathlib import Path
 
 
 APP_ID = "rocks.spotifast.app"
-APP_PREFIX = f"./usr/palm/applications/{APP_ID}"
+APP_PREFIX = f"usr/palm/applications/{APP_ID}"
+PKG_INFO_PATH = f"usr/palm/packages/{APP_ID}/packageinfo.json"
 EXPECTED_AR_MEMBERS = ["debian-binary", "control.tar.gz", "data.tar.gz"]
+VALID_ARCHITECTURES = ("arm", "all")
 REQUIRED_APPINFO_FIELDS = (
     "id",
     "version",
@@ -25,13 +27,11 @@ REQUIRED_APPINFO_FIELDS = (
     "icon",
     "largeIcon",
     "splashBackground",
-    "bgColor",
     "iconColor",
-    "handlesRelaunch",
+    "bgColor",
     "resolution",
-    "requiredMemory",
-    "appDescription",
-    "disableBackHistoryAPI",
+    "supportGIP",
+    "requiredPermissions",
 )
 EXPECTED_PNG_SIZES = {
     "icon80.png": (80, 80),
@@ -43,6 +43,10 @@ EXPECTED_PNG_SIZES = {
 def fail(msg: str) -> None:
     print(f"FAIL: {msg}", file=sys.stderr)
     raise SystemExit(1)
+
+
+def normalize_tar_path(name: str) -> str:
+    return name.lstrip("./").rstrip("/")
 
 
 def check_arm32_elf(data: bytes, label: str) -> None:
@@ -94,10 +98,13 @@ def verify_ipk(ipk_path: Path) -> None:
 
         # Validate control.tar.gz
         with tarfile.open(tmp / "control.tar.gz", "r:gz") as ctar:
-            c_names = ctar.getnames()
-            if "./control" not in c_names and "control" not in c_names:
-                fail(f"./control missing from control.tar.gz: {c_names}")
-            ctrl_member = "./control" if "./control" in c_names else "control"
+            ctrl_member = None
+            for m in ctar.getmembers():
+                if normalize_tar_path(m.name) == "control" and m.isfile():
+                    ctrl_member = m
+                    break
+            if ctrl_member is None:
+                fail(f"control file missing from control.tar.gz: {ctar.getnames()}")
             ctrl_bytes = ctar.extractfile(ctrl_member).read()  # type: ignore[union-attr]
             ctrl = parse_control(ctrl_bytes.decode("utf-8"))
 
@@ -116,8 +123,11 @@ def verify_ipk(ipk_path: Path) -> None:
                 fail(f"missing/empty control field: {req}")
         if ctrl["Package"] != APP_ID:
             fail(f"control Package={ctrl['Package']!r}, expected {APP_ID!r}")
-        if ctrl["Architecture"] != "armv7":
-            fail(f"control Architecture={ctrl['Architecture']!r}, expected 'armv7'")
+        if ctrl["Architecture"] not in VALID_ARCHITECTURES:
+            fail(
+                f"control Architecture={ctrl['Architecture']!r} is rejected by webOS 3.5 opkg "
+                f"(expected one of {VALID_ARCHITECTURES})"
+            )
         if ctrl["webOS-Package-Format-Version"] != "2":
             fail(
                 f"control webOS-Package-Format-Version={ctrl['webOS-Package-Format-Version']!r}, expected '2'"
@@ -129,12 +139,26 @@ def verify_ipk(ipk_path: Path) -> None:
         with tarfile.open(tmp / "data.tar.gz", "r:gz") as dtar:
             members_by_path: dict[str, tarfile.TarInfo] = {}
             for m in dtar.getmembers():
-                norm = m.name if m.name.startswith("./") else f"./{m.name}"
-                members_by_path[norm] = m
+                norm = normalize_tar_path(m.name)
+                if norm:
+                    members_by_path[norm] = m
 
             for norm in members_by_path:
                 if "libstdc++.so.6" in norm or "libstdc++.so" in norm:
                     fail(f"forbidden libstdc++ found in package: {norm}")
+
+            # Verify webOS packageinfo.json (required by appinstalld2 on webOS 3.5)
+            if PKG_INFO_PATH not in members_by_path or not members_by_path[PKG_INFO_PATH].isfile():
+                fail(f"missing {PKG_INFO_PATH} in data.tar.gz (required by webOS appinstalld2)")
+            pkginfo = json.loads(
+                dtar.extractfile(members_by_path[PKG_INFO_PATH]).read().decode("utf-8")  # type: ignore[union-attr]
+            )
+            if pkginfo.get("id") != APP_ID:
+                fail(f"packageinfo.json id={pkginfo.get('id')!r}, expected {APP_ID!r}")
+            if pkginfo.get("version") != ctrl["Version"]:
+                fail(
+                    f"packageinfo.json version={pkginfo.get('version')!r} != control Version={ctrl['Version']!r}"
+                )
 
             appinfo_path = f"{APP_PREFIX}/appinfo.json"
             if appinfo_path not in members_by_path:
@@ -155,6 +179,10 @@ def verify_ipk(ipk_path: Path) -> None:
                 )
             if appinfo["type"] != "native":
                 fail(f"appinfo type={appinfo['type']!r}, expected 'native'")
+            if appinfo["main"] != "spotifast":
+                fail(f"appinfo main={appinfo['main']!r}, expected direct native ELF 'spotifast'")
+            if not isinstance(appinfo["requiredPermissions"], list) or not appinfo["requiredPermissions"]:
+                fail("appinfo requiredPermissions must be a non-empty list")
 
             # Check main, icon, largeIcon, splashBackground exist in data.tar.gz
             for ref_key in ("main", "icon", "largeIcon", "splashBackground"):
@@ -163,17 +191,14 @@ def verify_ipk(ipk_path: Path) -> None:
                 if full not in members_by_path or not members_by_path[full].isfile():
                     fail(f"appinfo {ref_key}={rel!r} missing in data.tar.gz at {full}")
 
-            # Check executable bits on main and spotifast
-            for exec_rel in (appinfo["main"], "spotifast"):
-                full = f"{APP_PREFIX}/{exec_rel}"
-                if full not in members_by_path:
-                    fail(f"missing executable {full}")
-                mode = members_by_path[full].mode
-                if (mode & 0o111) == 0:
-                    fail(f"{full} is not executable (mode={oct(mode)})")
+            # Check executable bit on spotifast
+            spotifast_path = f"{APP_PREFIX}/spotifast"
+            mode = members_by_path[spotifast_path].mode
+            if (mode & 0o111) == 0:
+                fail(f"{spotifast_path} is not executable (mode={oct(mode)})")
 
             # Check spotifast ARMv7 ELF
-            spotifast_bytes = dtar.extractfile(members_by_path[f"{APP_PREFIX}/spotifast"]).read()  # type: ignore[union-attr]
+            spotifast_bytes = dtar.extractfile(members_by_path[spotifast_path]).read()  # type: ignore[union-attr]
             check_arm32_elf(spotifast_bytes, "spotifast")
 
             # Check lib/libSDL2-2.0.so.0
@@ -182,6 +207,11 @@ def verify_ipk(ipk_path: Path) -> None:
                 fail(f"missing {sdl2_path}")
             sdl2_bytes = dtar.extractfile(members_by_path[sdl2_path]).read()  # type: ignore[union-attr]
             check_arm32_elf(sdl2_bytes, "lib/libSDL2-2.0.so.0")
+
+            # Check bundled CA bundle
+            cacert_path = f"{APP_PREFIX}/cacert.pem"
+            if cacert_path not in members_by_path or members_by_path[cacert_path].size == 0:
+                fail(f"missing or empty {cacert_path} (required for TLS on webOS 3.5)")
 
             # Check PNG dimensions
             for png_name, expected_size in EXPECTED_PNG_SIZES.items():
@@ -198,7 +228,7 @@ def verify_ipk(ipk_path: Path) -> None:
     print(
         f"OK: {ipk_path.name} verified "
         f"(id={APP_ID}, version={ctrl['Version']}, arch={ctrl['Architecture']}, "
-        f"installed-size={ctrl['Installed-Size']} KiB)"
+        f"installed-size={ctrl['Installed-Size']})"
     )
 
 

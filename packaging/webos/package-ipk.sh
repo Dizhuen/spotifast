@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 
+umask 022
+
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 
@@ -12,6 +14,7 @@ SYSROOT_PATH="${WEBOS_SYSROOT:-$DEFAULT_SYSROOT}"
 VERSION=""
 OUTPUT_DIR="$PWD"
 DO_STRIP=1
+USE_ARES=1
 
 usage() {
     cat <<EOF
@@ -23,6 +26,7 @@ Options:
   --version <ver>      Package version (default: read from Cargo.toml)
   --output-dir <dir>   Directory for output .ipk (default: current directory)
   --no-strip           Do not strip the spotifast binary
+  --no-ares            Force offline ar/tar packager even if ares-package is installed
   -h, --help           Show this help
 EOF
 }
@@ -47,6 +51,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-strip)
             DO_STRIP=0
+            shift
+            ;;
+        --no-ares)
+            USE_ARES=0
             shift
             ;;
         -h|--help)
@@ -116,7 +124,6 @@ done
 
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR="$(CDPATH= cd -- "$OUTPUT_DIR" && pwd)"
-OUT_IPK="$OUTPUT_DIR/${APP_ID}_${VERSION}_armv7.ipk"
 
 WORK_DIR="$(mktemp -d)"
 cleanup() {
@@ -124,13 +131,10 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-CONTROL_DIR="$WORK_DIR/control"
-DATA_DIR="$WORK_DIR/data"
-APP_STAGE="$DATA_DIR/usr/palm/applications/$APP_ID"
+APP_STAGE="$WORK_DIR/stage"
+mkdir -p "$APP_STAGE/lib"
 
-mkdir -p "$CONTROL_DIR" "$APP_STAGE/lib"
-
-# Copy and optionally strip the main binary
+# Copy and optionally strip the main native binary
 cp "$BINARY_PATH" "$APP_STAGE/spotifast"
 chmod 0755 "$APP_STAGE/spotifast"
 
@@ -145,10 +149,6 @@ if [ "$DO_STRIP" -eq 1 ]; then
         "$STRIP_BIN" --strip-unneeded "$APP_STAGE/spotifast" 2>/dev/null || true
     fi
 fi
-
-# Launcher script
-cp "$SCRIPT_DIR/spotifast-launch.sh" "$APP_STAGE/spotifast-launch.sh"
-chmod 0755 "$APP_STAGE/spotifast-launch.sh"
 
 # Synced appinfo.json
 python3 - "$SCRIPT_DIR/appinfo.json" "$APP_STAGE/appinfo.json" "$VERSION" <<'PY'
@@ -167,6 +167,18 @@ chmod 0644 "$APP_STAGE/appinfo.json"
 for icon_file in icon80.png icon130.png splashBackground.png; do
     cp "$SCRIPT_DIR/assets/$icon_file" "$APP_STAGE/$icon_file"
     chmod 0644 "$APP_STAGE/$icon_file"
+done
+
+# Modern CA bundle for TLS on webOS 3.5 (2017 firmware CA store is expired)
+for ca_cand in \
+    /etc/ssl/certs/ca-certificates.crt \
+    /etc/pki/tls/certs/ca-bundle.crt
+do
+    if [ -f "$ca_cand" ]; then
+        cp -L "$ca_cand" "$APP_STAGE/cacert.pem"
+        chmod 0644 "$APP_STAGE/cacert.pem"
+        break
+    fi
 done
 
 # Bundled SDL2 (dereferencing symlinks); explicitly forbid libstdc++.so.6
@@ -203,31 +215,63 @@ if [ -f "$REPO_ROOT/assets/update-public-key.hex" ]; then
     chmod 0644 "$APP_STAGE/assets/update-public-key.hex"
 fi
 
-INSTALLED_SIZE="$(du -sk "$DATA_DIR/usr" | awk '{print $1}')"
+# Primary packager: official LG webOS CLI ares-package (matches RustTube & SpotiRust)
+if [ "$USE_ARES" -eq 1 ] && command -v ares-package >/dev/null 2>&1; then
+    rm -f "$OUTPUT_DIR/${APP_ID}_${VERSION}_arm.ipk" "$OUTPUT_DIR/${APP_ID}_${VERSION}_all.ipk"
+    ares-package "$APP_STAGE" -o "$OUTPUT_DIR"
+    OUT_IPK="$(ls -1 "$OUTPUT_DIR/${APP_ID}_${VERSION}_"*.ipk 2>/dev/null | head -n 1 || true)"
+    if [ -z "$OUT_IPK" ] || [ ! -f "$OUT_IPK" ]; then
+        echo "error: ares-package did not produce an .ipk in $OUTPUT_DIR" >&2
+        exit 1
+    fi
+    echo "Built webOS IPK via ares-package: $OUT_IPK"
+    exit 0
+fi
+
+# Offline fallback packager (matches ares-package layout: Architecture: arm + packageinfo.json)
+OUT_IPK="$OUTPUT_DIR/${APP_ID}_${VERSION}_arm.ipk"
+CONTROL_DIR="$WORK_DIR/control"
+DATA_DIR="$WORK_DIR/data"
+APP_DEST="$DATA_DIR/usr/palm/applications/$APP_ID"
+PKG_DEST="$DATA_DIR/usr/palm/packages/$APP_ID"
+
+mkdir -p "$CONTROL_DIR" "$APP_DEST" "$PKG_DEST"
+cp -R "$APP_STAGE/." "$APP_DEST/"
+
+cat > "$PKG_DEST/packageinfo.json" <<EOF
+{
+  "id": "$APP_ID",
+  "version": "$VERSION",
+  "app": "$APP_ID"
+}
+EOF
+chmod 0644 "$PKG_DEST/packageinfo.json"
+
+INSTALLED_SIZE="$(du -sb "$DATA_DIR/usr" | awk '{print $1}')"
 
 cat > "$CONTROL_DIR/control" <<EOF
 Package: $APP_ID
 Version: $VERSION
 Section: misc
 Priority: optional
-Architecture: armv7
+Architecture: arm
 Installed-Size: $INSTALLED_SIZE
 Maintainer: Spotifast <https://github.com/crmne/spotifast>
 Description: Native Spotify client for LG webOS TV
 webOS-Package-Format-Version: 2
-webOS-Packager-Version: spotifast-webos-packager/1.0
+webOS-Packager-Version: 1.0.0
 EOF
 chmod 0644 "$CONTROL_DIR/control"
 
 printf '2.0\n' > "$WORK_DIR/debian-binary"
 
-tar --format=gnu --numeric-owner --owner=0 --group=0 -czf "$WORK_DIR/control.tar.gz" -C "$CONTROL_DIR" .
-tar --format=gnu --numeric-owner --owner=0 --group=0 -czf "$WORK_DIR/data.tar.gz" -C "$DATA_DIR" .
+tar --format=gnu --numeric-owner --owner=0 --group=0 -czf "$WORK_DIR/control.tar.gz" -C "$CONTROL_DIR" control
+tar --format=gnu --numeric-owner --owner=0 --group=0 -czf "$WORK_DIR/data.tar.gz" -C "$DATA_DIR" usr
 
 rm -f "$OUT_IPK"
 (
     cd "$WORK_DIR"
-    ar -rc "$OUT_IPK" debian-binary control.tar.gz data.tar.gz
+    ar rcs "$OUT_IPK" debian-binary control.tar.gz data.tar.gz
 )
 
-echo "Built webOS IPK: $OUT_IPK"
+echo "Built webOS IPK (fallback): $OUT_IPK"
