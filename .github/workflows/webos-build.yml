@@ -242,11 +242,39 @@ jobs:
   webos-release:
     name: Publish webOS GitHub Release
     needs: [desktop-regression, webos-build-and-verify]
-    if: startsWith(github.ref, 'refs/tags/webos-') || startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/webos-') ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Resolve and validate release tag
+        id: resolve-tag
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${INPUT_RELEASE_TAG:-${EVENT_REF_NAME}}"
+          if [ -z "${RELEASE_TAG}" ]; then
+            echo "::error::Release tag is empty."
+            exit 1
+          fi
+          if [[ "${RELEASE_TAG}" == *".."* ]] || ! [[ "${RELEASE_TAG}" =~ ^(webos-[0-9A-Za-z][0-9A-Za-z._-]*|v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?)$ ]]; then
+            echo "::error::Invalid release tag format: ${RELEASE_TAG}"
+            exit 1
+          fi
+          IS_PRERELEASE="false"
+          if [[ "${RELEASE_TAG}" == *-* || "${RELEASE_TAG}" == webos-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          {
+            echo "tag_name=${RELEASE_TAG}"
+            echo "prerelease=${IS_PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Download webOS build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -256,9 +284,10 @@ jobs:
       - name: Publish release assets to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.resolve-tag.outputs.tag_name }}
           files: |
             dist/rocks.spotifast.app_*_armv7.ipk
             dist/rocks.spotifast.app_*_armv7.ipk.sha256
             dist/webos-binary-metrics.json
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') || startsWith(github.ref_name, 'webos-') }}
+          prerelease: ${{ steps.resolve-tag.outputs.prerelease == 'true' }}

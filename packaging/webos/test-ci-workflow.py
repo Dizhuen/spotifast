@@ -127,13 +127,31 @@ def check_webos_workflow() -> None:
     assert_true(j3.get("needs") == ["desktop-regression", "webos-build-and-verify"], "webos-release needs mismatch")
     j3_if = str(j3.get("if", ""))
     assert_true("refs/tags/webos-" in j3_if and "refs/tags/v" in j3_if, "webos-release condition must match webos-* and v* tags")
-    assert_true(j3.get("permissions") == {"contents": "write"}, "webos-release must have permissions: {contents: write}")
-    j3_uses = [str(s.get("uses", "")) for s in j3.get("steps", []) if "uses" in s]
-    assert_true(any(u.startswith("actions/download-artifact@v4") for u in j3_uses), "Must use actions/download-artifact@v4")
     assert_true(
-        any(u.startswith("softprops/action-gh-release@") for u in j3_uses)
-        or "gh release" in "\n".join(str(s.get("run", "")) for s in j3.get("steps", [])),
-        "webos-release must publish via softprops/action-gh-release or gh release",
+        "workflow_dispatch" in j3_if and "inputs.release_tag" in j3_if,
+        "webos-release condition must also support workflow_dispatch with non-empty inputs.release_tag",
+    )
+    assert_true(j3.get("permissions") == {"contents": "write"}, "webos-release must have permissions: {contents: write}")
+    j3_steps = j3.get("steps", [])
+    j3_uses = [str(s.get("uses", "")) for s in j3_steps if "uses" in s]
+    assert_true(any(u.startswith("actions/download-artifact@v4") for u in j3_uses), "Must use actions/download-artifact@v4")
+
+    # Ensure inputs.release_tag is validated via env: (no direct ${{ inputs.release_tag }} inside run:)
+    j3_runs = "\n".join(str(s.get("run", "")) for s in j3_steps)
+    assert_true("${{ inputs.release_tag" not in j3_runs, "Do not interpolate inputs.release_tag directly in run: (shell injection risk)")
+    resolve_steps = [
+        s for s in j3_steps
+        if isinstance(s.get("env"), dict) and "inputs.release_tag" in str(s["env"].get("INPUT_RELEASE_TAG", ""))
+    ]
+    assert_true(len(resolve_steps) == 1, "webos-release must pass inputs.release_tag via env: INPUT_RELEASE_TAG for validation")
+
+    release_steps = [s for s in j3_steps if str(s.get("uses", "")).startswith("softprops/action-gh-release@")]
+    assert_true(len(release_steps) == 1, "webos-release must publish via softprops/action-gh-release")
+    release_with = release_steps[0].get("with", {})
+    tag_name_expr = str(release_with.get("tag_name", ""))
+    assert_true(
+        "steps.resolve-tag.outputs.tag_name" in tag_name_expr or "inputs.release_tag" in tag_name_expr,
+        "softprops/action-gh-release must set tag_name from validated release_tag/ref_name",
     )
 
 
