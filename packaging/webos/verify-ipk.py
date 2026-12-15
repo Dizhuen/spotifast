@@ -70,6 +70,7 @@ def parse_control(text: str) -> dict[str, str]:
 
 
 def verify_ipk(ipk_path: Path) -> None:
+    ipk_path = ipk_path.resolve()
     if not ipk_path.is_file():
         fail(f"IPK file not found: {ipk_path}")
 
