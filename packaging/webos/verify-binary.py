@@ -38,6 +38,14 @@ FORBIDDEN_DESKTOP_PREFIXES = [
 
 CXX_RUNTIME_PREFIXES = ("GLIBCXX_", "CXXABI_")
 
+MUST_BUNDLE_LIBS = (
+    "libSDL2-2.0.so.0",
+    "libSDL2_image-2.0.so.0",
+    "libSDL2_mixer-2.0.so.0",
+    "libSDL2_ttf-2.0.so.0",
+    "libSDL2_net-2.0.so.0",
+)
+
 
 def find_binutils(sysroot: Path) -> Tuple[str, str]:
     """Locate readelf and objdump, preferring the webOS cross-toolchain if present."""
@@ -270,12 +278,21 @@ def resolve_sysroot_symlink(path: Path, sysroot: Path) -> Optional[Path]:
     return None
 
 
+def is_must_bundle_lib(lib_name: str) -> bool:
+    return any(
+        lib_name == prefix or lib_name.startswith(prefix + ".")
+        for prefix in MUST_BUNDLE_LIBS
+    )
+
+
 def resolve_library(
     lib_name: str, sysroot: Path, bundled_lib_dir: Optional[Path]
 ) -> Tuple[Optional[Path], str]:
     """
     Resolve a DT_NEEDED library name to a file path.
     Returns (resolved_path, source_kind) where source_kind is 'bundled', 'sysroot', or 'missing'.
+    When bundled_lib_dir is provided, libraries in MUST_BUNDLE_LIBS must be resolved
+    exclusively from bundled_lib_dir (never falling back to sysroot).
     """
     if bundled_lib_dir is not None:
         candidate = bundled_lib_dir / lib_name
@@ -283,6 +300,8 @@ def resolve_library(
             resolved = candidate.resolve()
             if resolved.is_file():
                 return resolved, "bundled"
+        if is_must_bundle_lib(lib_name):
+            return None, "missing"
 
     for subdir in ("lib", "usr/lib"):
         candidate = sysroot / subdir / lib_name
@@ -472,6 +491,8 @@ def verify_single_elf(
     missing_needed_libs: List[str] = []
     uses_bundled_lib = False
     for lib in dt_needed:
+        if is_must_bundle_lib(lib):
+            uses_bundled_lib = True
         resolved_path, source_kind = resolve_library(lib, sysroot, bundled_lib_dir)
         if source_kind == "missing" or resolved_path is None:
             missing_needed_libs.append(lib)

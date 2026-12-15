@@ -356,6 +356,82 @@ class TestVerifyBinary(unittest.TestCase):
         self.assertFalse(data["gates"]["gate7_symbol_resolution"]["passed"])
         self.assertIn("custom_magic_sym", data["unresolved_global_syms"])
 
+    def test_10_must_bundle_sdl2_without_rpath_or_missing_in_bundled_dir_fails_gate6(self) -> None:
+        src = self.tmpdir / "sdl_must_bundle.c"
+        src.write_text(
+            "int SDL_Init(unsigned int flags);\n"
+            "void SDL_Quit(void);\n"
+            "int main(void) { SDL_Init(0); SDL_Quit(); return 0; }\n",
+            encoding="utf-8",
+        )
+
+        # Binary with DT_NEEDED: libSDL2-2.0.so.0 and empty RPATH/RUNPATH
+        bin_no_rpath = self.tmpdir / "sdl_must_bundle_no_rpath"
+        subprocess.run(
+            [
+                str(ARM_GCC),
+                str(src),
+                "-L",
+                str(WEBOS_SYSROOT / "usr" / "lib"),
+                "-lSDL2",
+                "-o",
+                str(bin_no_rpath),
+            ],
+            check=True,
+        )
+
+        # Case A: without --bundled-lib-dir -> MUST STILL FAIL Gate 6 (uses_bundled_lib=True, missing $ORIGIN/lib)
+        rc, out, data = self.run_verify(
+            bin_no_rpath, bundled_lib_dir=None, json_name="sdl_no_rpath_no_bundled_dir.json"
+        )
+        self.assertNotEqual(rc, 0, msg=f"Expected FAIL without --bundled-lib-dir, got:\n{out}")
+        self.assertFalse(data["passed"])
+        self.assertFalse(data["gates"]["gate6_dt_needed_rpath"]["passed"])
+        self.assertTrue(data["gates"]["gate6_dt_needed_rpath"]["uses_bundled_lib"])
+        self.assertTrue(data["gates"]["gate6_dt_needed_rpath"]["rpath_missing_origin_lib"])
+
+        # Case B: with --bundled-lib-dir containing SDL2 -> MUST FAIL Gate 6 (missing $ORIGIN/lib)
+        bundled_dir = self.tmpdir / "bundled_sdl_case_b"
+        bundled_dir.mkdir(exist_ok=True)
+        sdl2_real = WEBOS_SYSROOT / "usr" / "lib" / "libSDL2-2.0.so.0.3200.10"
+        shutil.copy2(sdl2_real, bundled_dir / "libSDL2-2.0.so.0.3200.10")
+        link_so = bundled_dir / "libSDL2-2.0.so.0"
+        if not link_so.exists():
+            link_so.symlink_to("libSDL2-2.0.so.0.3200.10")
+
+        rc, out, data = self.run_verify(
+            bin_no_rpath, bundled_lib_dir=bundled_dir, json_name="sdl_no_rpath_with_bundled_dir.json"
+        )
+        self.assertNotEqual(rc, 0, msg=f"Expected FAIL with --bundled-lib-dir, got:\n{out}")
+        self.assertFalse(data["passed"])
+        self.assertFalse(data["gates"]["gate6_dt_needed_rpath"]["passed"])
+        self.assertTrue(data["gates"]["gate6_dt_needed_rpath"]["rpath_missing_origin_lib"])
+
+        # Case C: binary HAS $ORIGIN/lib RPATH, but --bundled-lib-dir is empty -> MUST NOT fall back to sysroot (FAIL Gate 6)
+        bin_with_rpath = self.tmpdir / "sdl_must_bundle_with_rpath"
+        subprocess.run(
+            [
+                str(ARM_GCC),
+                str(src),
+                "-L",
+                str(WEBOS_SYSROOT / "usr" / "lib"),
+                "-lSDL2",
+                "-Wl,-rpath,$ORIGIN/lib",
+                "-o",
+                str(bin_with_rpath),
+            ],
+            check=True,
+        )
+        empty_bundled_dir = self.tmpdir / "empty_bundled_dir"
+        empty_bundled_dir.mkdir(exist_ok=True)
+        rc, out, data = self.run_verify(
+            bin_with_rpath, bundled_lib_dir=empty_bundled_dir, json_name="sdl_missing_in_bundled_dir.json"
+        )
+        self.assertNotEqual(rc, 0, msg=f"Expected FAIL when SDL2 missing in bundled_dir, got:\n{out}")
+        self.assertFalse(data["passed"])
+        self.assertFalse(data["gates"]["gate6_dt_needed_rpath"]["passed"])
+        self.assertIn("libSDL2-2.0.so.0", data["gates"]["gate6_dt_needed_rpath"]["missing_libs"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
