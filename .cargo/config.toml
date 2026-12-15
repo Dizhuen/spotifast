@@ -6,6 +6,16 @@ rustflags = ["-C", "target-feature=+crt-static"]
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
+# LG webOS 3.5 (ARMv7 Cortex-A9, softfp ABI + VFPv3/NEON, glibc 2.12.2).
+[target.armv7-unknown-linux-gnueabi]
+linker = "arm-webos-linux-gnueabi-gcc"
+ar = "arm-webos-linux-gnueabi-ar"
+rustflags = [
+    "-C", "target-feature=+neon,+vfp3,-soft-float",
+    "-C", "link-arg=-static-libstdc++",
+    "-C", "link-arg=-Wl,-rpath,$ORIGIN/lib",
+]
+
 # fastframe-ui reorders right-to-left runs in its components' labels only
 # when told the egui fork (crmne/egui apps-0.38, see Cargo.toml) is in use.
 [env]

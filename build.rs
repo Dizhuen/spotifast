@@ -45,6 +45,7 @@ fn glew_library(lib: &std::path::Path) -> Option<&'static str> {
 fn main() {
     #[cfg(feature = "soloist-native-audio")]
     native_soloist_audio();
+    webos_glibc_compat();
     fastframe_i18n::build::compile_catalogs("assets/i18n");
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
@@ -117,4 +118,58 @@ fn native_soloist_audio() {
         println!("cargo:rustc-link-lib=uuid");
     }
     build.compile("spotifast_soloist_audio");
+}
+
+/// Compiles and links the glibc 2.12.2 compatibility shim after `libstd` when
+/// targeting LG webOS 3.5 (`armv7-unknown-linux-gnueabi` with `--features webos`).
+fn webos_glibc_compat() {
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let webos = std::env::var_os("CARGO_FEATURE_WEBOS").is_some();
+    if arch != "arm" || os != "linux" || !webos {
+        return;
+    }
+
+    let source = "packaging/webos/glibc_compat.c";
+    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-env-changed=CC_armv7_unknown_linux_gnueabi");
+    println!("cargo:rerun-if-env-changed=CC");
+
+    let cc = std::env::var("CC_armv7_unknown_linux_gnueabi")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var("CC").ok().filter(|value| !value.is_empty()))
+        .unwrap_or_else(|| "arm-webos-linux-gnueabi-gcc".to_string());
+
+    let out_dir = std::path::PathBuf::from(
+        std::env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"),
+    );
+    let obj = out_dir.join("glibc_compat.o");
+
+    let status = std::process::Command::new(&cc)
+        .args([
+            "-c",
+            "-O2",
+            "-fPIC",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-march=armv7-a",
+            "-mfpu=neon-vfpv3",
+            "-mfloat-abi=softfp",
+            source,
+            "-o",
+        ])
+        .arg(&obj)
+        .status()
+        .unwrap_or_else(|error| panic!("failed to invoke webOS C compiler `{cc}`: {error}"));
+
+    assert!(
+        status.success(),
+        "`{cc}` failed to compile {source} with status {status}"
+    );
+
+    // Link as a trailing linker argument so it follows libstd and satisfies
+    // symbols such as `getauxval` referenced by Rust std on ARMv7 Linux.
+    println!("cargo:rustc-link-arg={}", obj.display());
 }
