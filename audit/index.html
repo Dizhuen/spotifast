@@ -1,0 +1,812 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spotifast → LG webOS 3.5 | Живой трекер аудита и портирования</title>
+  <style>
+    :root {
+      --bg: #0b0d12;
+      --bg-elev: #131722;
+      --bg-card: #181d2a;
+      --border: #262e42;
+      --text: #eef1f7;
+      --muted: #9aa5bc;
+      --green: #1db954;
+      --green-soft: rgba(29, 185, 84, 0.14);
+      --pink: #e62e6b;
+      --pink-soft: rgba(230, 46, 107, 0.15);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.15);
+      --danger: #ef4444;
+      --danger-soft: rgba(239, 68, 68, 0.16);
+      --info: #38bdf8;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at 10% 0%, rgba(29,185,84,0.09), transparent 36%),
+                  radial-gradient(circle at 90% 4%, rgba(230,46,107,0.10), transparent 38%),
+                  var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+    }
+    a { color: var(--info); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 28px 20px 64px; }
+    .hero {
+      background: linear-gradient(135deg, rgba(24,29,42,0.96), rgba(16,20,30,0.96));
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 24px 28px;
+      margin-bottom: 22px;
+    }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .badge {
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--bg-elev); color: var(--muted);
+    }
+    .badge.green { background: var(--green-soft); color: #5ce08b; border-color: rgba(29,185,84,0.35); }
+    .badge.pink { background: var(--pink-soft); color: #ff7ba5; border-color: rgba(230,46,107,0.35); }
+    .badge.warn { background: var(--warn-soft); color: #fbbf24; border-color: rgba(245,158,11,0.35); }
+    .badge.danger { background: var(--danger-soft); color: #f87171; border-color: rgba(239,68,68,0.35); }
+    .badge.mono { font-family: var(--mono); }
+    h1 { margin: 4px 0 8px; font-size: 26px; }
+    h2 { margin: 28px 0 12px; font-size: 19px; }
+    .sub { color: var(--muted); margin: 0 0 16px; font-size: 14px; }
+    .bars { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+    .bar-box { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .bar-head { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 6px; }
+    .track { height: 9px; border-radius: 999px; background: #0e121b; overflow: hidden; }
+    .fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--green), #38bdf8); transition: width 0.3s; }
+    .fill.pink { background: linear-gradient(90deg, var(--pink), var(--warn)); }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 18px 0; }
+    .kpi { background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px; }
+    .kpi .val { font-size: 24px; font-weight: 700; font-family: var(--mono); }
+    .kpi .lbl { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; align-items: center; }
+    input, select {
+      background: var(--bg-card); color: var(--text); border: 1px solid var(--border);
+      border-radius: 10px; padding: 8px 12px; font-size: 13px;
+    }
+    input { min-width: 240px; flex: 1; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .card-title { font-weight: 700; font-size: 15px; }
+    .files { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+    th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+    th { background: var(--bg-elev); color: var(--muted); font-weight: 600; }
+    details { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; margin-bottom: 10px; }
+    summary { cursor: pointer; font-weight: 600; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
+    ul.chk { list-style: none; padding: 8px 0 0; margin: 0; }
+    ul.chk li { padding: 4px 0; font-size: 13px; color: var(--muted); }
+    ul.chk li.done { color: #86efac; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <div class="badges" id="hero-badges"></div>
+      <h1>Spotifast → LG webOS 3.5: Живой трекер аудита и портирования</h1>
+      <p class="sub" id="hero-sub">Загрузка данных из progress.json…</p>
+      <div class="bars">
+        <div class="bar-box">
+          <div class="bar-head"><span>Верификация аудита (Critic Gate)</span><strong id="audit-pct">0%</strong></div>
+          <div class="track"><div class="fill" id="audit-fill" style="width:0%"></div></div>
+        </div>
+        <div class="bar-box">
+          <div class="bar-head"><span>Прогресс портирования (100% паритет)</span><strong id="port-pct">0%</strong></div>
+          <div class="track"><div class="fill pink" id="port-fill" style="width:0%"></div></div>
+        </div>
+      </div>
+    </header>
+
+    <section class="kpis" id="kpis"></section>
+
+    <h2>Куски аудита и Critic Gate</h2>
+    <table>
+      <thead>
+        <tr><th>Кусок</th><th>Документ</th><th>Автор</th><th>Вердикт критика</th><th>Итерации</th><th>Покрытие</th></tr>
+      </thead>
+      <tbody id="chunks-body"></tbody>
+    </table>
+
+    <h2>Подсистемы апстрима (12)</h2>
+    <div class="controls">
+      <input id="search" type="search" placeholder="Поиск по подсистемам и файлам…" />
+      <select id="filter-priority">
+        <option value="all">Все подсистемы</option>
+        <option value="p0">Только с P0 блокерами</option>
+        <option value="p1">С P1 ограничениями</option>
+      </select>
+    </div>
+    <section class="grid" id="subsystems-grid"></section>
+
+    <h2>Дорожная карта портирования (Фазы 0–6)</h2>
+    <section id="phases"></section>
+  </div>
+
+  <script id="embedded-progress" type="application/json">
+{
+  "schema_version": "1.0.0",
+  "last_updated": "2026-12-15",
+  "fork": {
+    "repo": "https://github.com/Dizhuen/spotifast",
+    "branch": "webos-3.5-port"
+  },
+  "upstream": {
+    "repo": "https://github.com/crmne/spotifast",
+    "commit": "8ded37c6c07a41f2639e957a45b5d454eafee6e6",
+    "commit_short": "8ded37c",
+    "version": "0.18.0",
+    "rust_toolchain": "1.98.0",
+    "edition": "2024",
+    "total_src_files": 172,
+    "total_src_rs_files": 154,
+    "lockfile_packages": 810,
+    "git_fork_packages": 45,
+    "fastframe_crates": 23,
+    "tests_files": 9,
+    "examples_files": 9,
+    "unit_tests": 2105,
+    "integration_tests": 14,
+    "total_tests": 2119,
+    "locales_count": 17,
+    "po_files": 16,
+    "po_msgids_non_empty": 804,
+    "po_msgid_lines": 887,
+    "svg_icons": 57,
+    "icon_variants": 92,
+    "pages_count": 16,
+    "dialogs_count": 8,
+    "src_rs_loc": 191002,
+    "total_rs_files": 173,
+    "total_rs_loc": 194313,
+    "sync_unit_tests": 2003,
+    "async_tokio_tests": 102,
+    "settings_sections_count": 11,
+    "cli_control_verbs": 21
+  },
+  "target": {
+    "platform": "LG webOS TV 3.5",
+    "soc_reference": "LG M16+ (4x Cortex-A53 @ 1.0 GHz + ARM Mali-T820 MP2) / Realtek K3Lp",
+    "arch": "ARMv7-A softfp",
+    "rust_target": "armv7-unknown-linux-gnueabi",
+    "glibc_floor": "2.12.2 (buildroot-nc4) / <= 2.24 on-device",
+    "graphics": "Wayland wl_webos_shell + EGL + OpenGL ES 2.0/3.0 (bundled SDL-webOS)",
+    "audio": "SDL2 / PulseAudio 48kHz s16le (quantum >= 512)",
+    "packaging": "IPK (rocks.spotifast.app)"
+  },
+  "audit_chunks": [
+    {
+      "id": "chunk-1",
+      "title": "Инвентаризация крейтов, модулей, feature-флагов, шейдеров и FFI",
+      "file": "01-crates-and-native-deps.md",
+      "author_status": "done",
+      "critic_verdict": "PASS",
+      "critic_iterations": 1,
+      "coverage_pct": 100
+    },
+    {
+      "id": "chunk-2",
+      "title": "Полная матрица 100% функционального паритета",
+      "file": "02-feature-parity-matrix.md",
+      "author_status": "done",
+      "critic_verdict": "PASS",
+      "critic_iterations": 2,
+      "coverage_pct": 100
+    },
+    {
+      "id": "chunk-3",
+      "title": "Карта несовместимостей с LG webOS 3.5",
+      "file": "03-webos35-incompatibilities.md",
+      "author_status": "done",
+      "critic_verdict": "PASS",
+      "critic_iterations": 2,
+      "coverage_pct": 100
+    },
+    {
+      "id": "chunk-4",
+      "title": "План адаптации системных контрактов без поломки десктопа",
+      "file": "04-adaptation-architecture-plan.md",
+      "author_status": "done",
+      "critic_verdict": "PASS",
+      "critic_iterations": 2,
+      "coverage_pct": 100
+    },
+    {
+      "id": "chunk-5",
+      "title": "Живая страница прогресса, JSON и Handoff-индекс",
+      "file": "index.html + progress.json + README.md",
+      "author_status": "done",
+      "critic_verdict": "PASS",
+      "critic_iterations": 3,
+      "coverage_pct": 100
+    }
+  ],
+  "subsystems": [
+    {
+      "id": "cargo-build",
+      "name": "Cargo, Features & Cross-Build",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 7,
+      "blockers_p1": 0,
+      "parity_items_total": 10,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "rust-toolchain.toml",
+        ".cargo/config.toml",
+        "native-packages.yaml"
+      ],
+      "doc": "01-crates-and-native-deps.md",
+      "summary": "Вынос Linux-desktop крейтов за feature `desktop`, кросс-сборка armv7-unknown-linux-gnueabi (+neon,+vfp3,-soft-float), C-шим glibc 2.12.2, -static-libstdc++, бандлинг SDL-webOS.",
+      "blocker_ids": [
+        "WOS-BLD-01",
+        "WOS-BLD-02",
+        "WOS-BLD-03",
+        "WOS-BLD-04",
+        "WOS-BLD-05",
+        "WOS-BLD-06",
+        "WOS-BLD-07"
+      ]
+    },
+    {
+      "id": "window-graphics",
+      "name": "Windowing, Wayland LSM & GLES",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 4,
+      "blockers_p1": 1,
+      "parity_items_total": 12,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/entrypoint.rs",
+        "src/window.rs",
+        "src/hyprland.rs",
+        "src/appearance.rs",
+        "src/motion.rs",
+        "src/single_instance.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "Замена eframe/winit/xdg-shell на SDL-webOS (wl_webos_shell) + прямой egui_glow::Painter на OpenGL ES 3.0/2.0, однооконный fullscreen режим.",
+      "blocker_ids": [
+        "WOS-GFX-01",
+        "WOS-GFX-02",
+        "WOS-GFX-04",
+        "WOS-GFX-05",
+        "WOS-SYS-01"
+      ]
+    },
+    {
+      "id": "audio-dsp",
+      "name": "Audio Engine (librespot) & DSP",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 2,
+      "blockers_p1": 0,
+      "parity_items_total": 14,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/player.rs",
+        "src/sink.rs",
+        "src/eq.rs",
+        "src/limiter.rs",
+        "src/resample.rs",
+        "src/vis.rs",
+        "src/local_tags.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "WebOsAudioOutput поверх SDL2/PulseAudio 48kHz s16le (0% CPU на паузе), ресемплинг 44.1->48kHz, f32 + FTZ оптимизация EQ и лимитера под ARMv7 NEON.",
+      "blocker_ids": [
+        "WOS-AUD-03",
+        "WOS-AUD-04"
+      ]
+    },
+    {
+      "id": "spotify-soloist",
+      "name": "Spotify Soloist",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 2,
+      "blockers_p1": 0,
+      "parity_items_total": 6,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/soloist/mod.rs",
+        "src/soloist/audio.rs",
+        "src/soloist/install.rs",
+        "src/soloist/priority.rs",
+        "src/soloist/native.rs"
+      ],
+      "doc": "03-webos35-incompatibilities.md",
+      "summary": "Нет ARMv7 softfp бинарника, PipeWire и RTKit на webOS 3.5; честно отключается через supported() == false, 100% паритет через встроенный librespot.",
+      "blocker_ids": [
+        "WOS-AUD-01",
+        "WOS-AUD-02"
+      ]
+    },
+    {
+      "id": "network-tls",
+      "name": "Network, Web API & TLS",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 1,
+      "blockers_p1": 0,
+      "parity_items_total": 10,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/http.rs",
+        "src/api/client.rs",
+        "src/api/gateway.rs",
+        "src/api/models.rs",
+        "src/backend.rs",
+        "src/session_reads.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "Встраивание webpki-roots в reqwest и librespot для обхода просроченного DST Root CA X3 в /etc/ssl/certs на webOS 3.5.",
+      "blocker_ids": [
+        "WOS-TLS-01"
+      ]
+    },
+    {
+      "id": "oauth-credentials",
+      "name": "OAuth & Sealed Credentials",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 2,
+      "blockers_p1": 0,
+      "parity_items_total": 9,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/auth.rs",
+        "src/credentials.rs",
+        "src/opener.rs",
+        "src/ui/login.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "LAN Companion QR-code OAuth для обоих грантов (:8898/:8989) и WebOsSealedFiles (AES-256-GCM + HKDF-SHA256) вместо D-Bus Secret Service.",
+      "blocker_ids": [
+        "WOS-NET-01",
+        "WOS-SEC-01"
+      ]
+    },
+    {
+      "id": "connect-cast-sonos",
+      "name": "Spotify Connect, Cast v2 & Sonos",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 1,
+      "blockers_p1": 0,
+      "parity_items_total": 12,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/zeroconf.rs",
+        "src/cast.rs",
+        "src/sonos.rs",
+        "src/device_history.rs",
+        "assets/cast/"
+      ],
+      "doc": "02-feature-parity-matrix.md",
+      "summary": "mDNS discovery (wlan0/eth0 с graceful fallback), Cast v2 X.509/SHA-1, Sonos (mDNS 1400 + spclient Connect steering без UPnP).",
+      "blocker_ids": [
+        "WOS-NET-02"
+      ]
+    },
+    {
+      "id": "storage-caches",
+      "name": "Storage, Sandbox Paths & RAM Caches",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 2,
+      "blockers_p1": 2,
+      "parity_items_total": 11,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/paths.rs",
+        "src/storage.rs",
+        "src/settings.rs",
+        "src/images.rs",
+        "src/playlist_cover.rs",
+        "src/lyrics.rs",
+        "src/account_cache.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "Пути в $HOME/data и /tmp/<appId>/cache, сжатие кэшей под RAM ТВ и memchute, LRU для TableRowsCache, атомарная запись в lyrics.rs, in-app FilePicker.",
+      "blocker_ids": [
+        "WOS-FS-01",
+        "WOS-FS-02",
+        "WOS-MEM-02",
+        "WOS-IO-01"
+      ]
+    },
+    {
+      "id": "ui-10foot",
+      "name": "16 Pages, 8 Dialogs & 10-foot TV UI",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 0,
+      "blockers_p1": 2,
+      "parity_items_total": 24,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/model.rs",
+        "src/app.rs",
+        "src/ui/mod.rs",
+        "src/ui/keys.rs",
+        "src/ui/dialogs.rs",
+        "src/ui/collection.rs"
+      ],
+      "doc": "02-feature-parity-matrix.md",
+      "summary": "TvInputAdapter (D-pad, Back=482, R/G/Y/B, медиа-клавиши, Magic Remote), webOS VKB (IME) для 12+ TextEdit, overscan 3.5%, zoom 1.5x.",
+      "blocker_ids": [
+        "WOS-UI-01",
+        "WOS-UI-02"
+      ]
+    },
+    {
+      "id": "themes-fonts-i18n",
+      "name": "Themes, Fonts, Icons, BiDi & i18n",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 0,
+      "blockers_p1": 0,
+      "parity_items_total": 10,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/theme.rs",
+        "src/look.rs",
+        "src/system_fonts.rs",
+        "src/emoji.rs",
+        "src/bidi.rs",
+        "src/i18n.rs",
+        "assets/i18n/"
+      ],
+      "doc": "02-feature-parity-matrix.md",
+      "summary": "17 локалей (804 непустых msgid), 92 варианта Icon (57 SVG), Inter + NotoEmoji.ttf + /usr/share/fonts webOS, RTL/BiDi.",
+      "blocker_ids": []
+    },
+    {
+      "id": "winamp-wmp-skins",
+      "name": "Winamp 2 (.wsz) & WMP (.wmz + JS VM)",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 0,
+      "blockers_p1": 0,
+      "parity_items_total": 11,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/winamp.rs",
+        "src/skin/mod.rs",
+        "src/skin/sprites.rs",
+        "src/skin/wmp/",
+        "src/skin/script/",
+        "src/ui/winamp/"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "17 спрайт-листов .wsz + pixel text (harfrust/skrifa/tiny-skia) + WMP XML и песочный JScript VM — рендер в in-app overlay без многооконности.",
+      "blocker_ids": []
+    },
+    {
+      "id": "milkdrop-visualizer",
+      "name": "MilkDrop Visualizer (libprojectM)",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 1,
+      "blockers_p1": 1,
+      "parity_items_total": 10,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/milkdrop.rs",
+        "src/milkdrop/engine.rs",
+        "src/milkdrop/overlay.rs",
+        "src/milkdrop/child.rs",
+        "src/milkdrop/frames.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "In-process GLES 3.0 FBO zero-copy (ENABLE_GLES=ON, #version 300 es) без child-процесса и 42.2 MiB SHM; fallback на 75-полосный спектр при ES 2.0.",
+      "blocker_ids": [
+        "WOS-GFX-03",
+        "WOS-MEM-01"
+      ]
+    }
+  ],
+  "phases": [
+    {
+      "id": "phase-0",
+      "name": "Фаза 0: Технический аудит и фундамент",
+      "status": "done",
+      "goal": "Форк репозитория, полная инвентаризация, матрица 100% паритета, карта несовместимостей, план адаптации и верификация слепыми критиками.",
+      "checklist": [
+        {
+          "id": "p0-1",
+          "text": "Клонировать апстрим crmne/spotifast v0.18.0 @ 8ded37c и создать форк Dizhuen/spotifast",
+          "done": true
+        },
+        {
+          "id": "p0-2",
+          "text": "Инвентаризация крейтов, модулей, feature-флагов, шейдеров и FFI (01-crates-and-native-deps.md)",
+          "done": true
+        },
+        {
+          "id": "p0-3",
+          "text": "Полная матрица 100% функционального паритета (02-feature-parity-matrix.md)",
+          "done": true
+        },
+        {
+          "id": "p0-4",
+          "text": "Карта несовместимостей с LG webOS 3.5 (03-webos35-incompatibilities.md)",
+          "done": true
+        },
+        {
+          "id": "p0-5",
+          "text": "План адаптации каждого системного контракта без поломки десктопа (04-adaptation-architecture-plan.md)",
+          "done": true
+        },
+        {
+          "id": "p0-6",
+          "text": "Живая страница прогресса audit/index.html + progress.json + README.md",
+          "done": true
+        },
+        {
+          "id": "p0-7",
+          "text": "Пройти строгую бинарную проверку слепых критиков (5/5 PASS) и запушить в Dizhuen/spotifast",
+          "done": true
+        }
+      ]
+    },
+    {
+      "id": "phase-1",
+      "name": "Фаза 1: Toolchain, Cargo features и Sysroot (glibc 2.12.2)",
+      "status": "not_started",
+      "goal": "Разделить feature `desktop` и `webos`, собрать кросс-тулчейн armv7-unknown-linux-gnueabi + glibc_compat.c + SDL-webOS.",
+      "checklist": [
+        {
+          "id": "p1-1",
+          "text": "Вынести Linux-desktop крейты за optional feature `desktop` в Cargo.toml",
+          "done": false
+        },
+        {
+          "id": "p1-2",
+          "text": "Добавить packaging/webos/glibc_compat.c и секцию target.armv7-unknown-linux-gnueabi в .cargo/config.toml",
+          "done": false
+        },
+        {
+          "id": "p1-3",
+          "text": "Собрать libSDL2-2.0.so.0 из webosbrew/SDL-webOS и проверить readelf -V <= GLIBC_2.12",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "phase-2",
+      "name": "Фаза 2: SDL2 + OpenGL ES Shell (wl_webos_shell)",
+      "status": "not_started",
+      "goal": "Запустить полноэкранный egui_glow::Painter поверх SDL-webOS + EGL + OpenGL ES 3.0/2.0.",
+      "checklist": [
+        {
+          "id": "p2-1",
+          "text": "Реализовать src/platform/webos/shell.rs с SDL_WEBOS_ACCESS_POLICY_KEYS_BACK=true",
+          "done": false
+        },
+        {
+          "id": "p2-2",
+          "text": "Подключить пробуждение event loop через SDL_PushEvent и lifecycle-события webOS",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "phase-3",
+      "name": "Фаза 3: Audio (SDL2/PulseAudio 48kHz) & ARMv7 DSP",
+      "status": "not_started",
+      "goal": "Обеспечить стабильное воспроизведение librespot с 0% CPU на паузе и оптимизированным EQ/Limiter.",
+      "checklist": [
+        {
+          "id": "p3-1",
+          "text": "Реализовать WebOsAudioOutput в src/sink.rs (s16le 48kHz, quantum 1024-2048, pause=0% CPU)",
+          "done": false
+        },
+        {
+          "id": "p3-2",
+          "text": "Внедрить f32 + FPSCR Flush-to-Zero тракт в src/eq.rs и src/limiter.rs",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "phase-4",
+      "name": "Фаза 4: TLS, LAN Companion OAuth, Credentials & Storage",
+      "status": "not_started",
+      "goal": "Обеспечить TLS через webpki-roots, QR-вход без браузера, WebOsSealedFiles и безопасные лимиты памяти.",
+      "checklist": [
+        {
+          "id": "p4-1",
+          "text": "Переключить reqwest и librespot на webpki-roots при feature = webos",
+          "done": false
+        },
+        {
+          "id": "p4-2",
+          "text": "Реализовать LAN Companion QR OAuth (src/auth.rs, src/ui/login.rs) и WebOsSealedFiles (src/credentials.rs)",
+          "done": false
+        },
+        {
+          "id": "p4-3",
+          "text": "Привязать AppDirs к $HOME/data, снизить бюджеты кэшей, добавить LRU в TableRowsCache и атомарный lyrics.rs",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "phase-5",
+      "name": "Фаза 5: 10-foot UI, Magic Remote, VKB и LS2",
+      "status": "not_started",
+      "goal": "Адаптировать все 16 экранов и 8 диалогов под пульт ДУ, экранную клавиатуру и overscan.",
+      "checklist": [
+        {
+          "id": "p5-1",
+          "text": "Реализовать TvInputAdapter (D-pad focus ring, Back=482, R/G/Y/B, медиа-клавиши)",
+          "done": false
+        },
+        {
+          "id": "p5-2",
+          "text": "Подключить webOS VKB (SDL_StartTextInput), overscan 3.5%, in-app FilePicker и LS2 screen-saver inhibit",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "phase-6",
+      "name": "Фаза 6: Winamp/WMP Overlay, MilkDrop GLES и IPK",
+      "status": "not_started",
+      "goal": "Довести скины и визуализатор до 100% паритета и собрать релизный .ipk.",
+      "checklist": [
+        {
+          "id": "p6-1",
+          "text": "Перевести Winamp .wsz и WMP .wmz (включая others views) в in-app overlay",
+          "done": false
+        },
+        {
+          "id": "p6-2",
+          "text": "Реализовать in-process MilkDrop GLES 3.0 FBO (#version 300 es, ENABLE_GLES=ON) с fallback на src/vis.rs",
+          "done": false
+        },
+        {
+          "id": "p6-3",
+          "text": "Собрать .ipk (rocks.spotifast.app), настроить .github/workflows/webos-check.yml и провести soak-тест на ТВ",
+          "done": false
+        }
+      ]
+    }
+  ]
+}
+  </script>
+  <script>
+    let STATE = null;
+    function esc(v) {
+      return String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+    function safeHref(url) {
+      const s = String(url ?? "").trim();
+      if (/^(https?:\/\/|\.\/|[a-zA-Z0-9_\-./]+$)/.test(s) && !s.startsWith("//")) {
+        return esc(s);
+      }
+      return "#";
+    }
+    function badge(text, cls = "") {
+      const safeCls = /^[a-z0-9 _-]*$/i.test(String(cls)) ? String(cls) : "";
+      return `<span class="badge ${safeCls}">${esc(text)}</span>`;
+    }
+    function verdictBadge(v) {
+      if (v === "PASS") return badge("PASS", "green");
+      if (v === "FAIL") return badge("FAIL", "danger");
+      return badge("PENDING", "warn");
+    }
+    function render(data) {
+      STATE = data;
+      const u = data.upstream, t = data.target;
+      document.getElementById("hero-badges").innerHTML = [
+        badge(`Upstream v${u.version} @ ${u.commit_short}`, "green"),
+        badge(`${t.platform} · ${t.arch}`, "pink"),
+        badge(t.rust_target, "mono"),
+        badge(`glibc >= ${t.glibc_floor}`, "mono"),
+        badge(`Обновлено: ${data.last_updated}`)
+      ].join("");
+      document.getElementById("hero-sub").innerHTML =
+        `Эталон: <a href="${safeHref(u.repo)}" target="_blank" rel="noopener noreferrer">${esc(u.repo)}</a> · ${esc(t.soc_reference || "")} · ${esc(t.graphics || "")}`;
+
+      const chunks = data.audit_chunks || [];
+      const passed = chunks.filter(c => c.critic_verdict === "PASS").length;
+      const auditPct = chunks.length ? Math.round((passed / chunks.length) * 100) : 0;
+      document.getElementById("audit-pct").textContent = `${passed}/${chunks.length} PASS (${auditPct}%)`;
+      document.getElementById("audit-fill").style.width = `${auditPct}%`;
+
+      const subs = data.subsystems || [];
+      const totalParity = subs.reduce((a, s) => a + (s.parity_items_total || 0), 0);
+      const doneParity = subs.reduce((a, s) => a + (s.parity_items_done || 0), 0);
+      const portPct = totalParity ? Math.round((doneParity / totalParity) * 100) : 0;
+      document.getElementById("port-pct").textContent = `${doneParity}/${totalParity} (${portPct}%)`;
+      document.getElementById("port-fill").style.width = `${portPct}%`;
+
+      const p0 = subs.reduce((a, s) => a + (s.blockers_p0 || 0), 0);
+      const p1 = subs.reduce((a, s) => a + (s.blockers_p1 || 0), 0);
+      document.getElementById("kpis").innerHTML = [
+        { val: u.total_src_files, lbl: `Файлов в src/ (${Number(u.src_rs_loc || 0).toLocaleString("en-US")} LOC в .rs)` },
+        { val: u.lockfile_packages, lbl: `Пакетов Cargo.lock (${u.fastframe_crates} fastframe)` },
+        { val: `${u.pages_count} / ${u.dialogs_count}`, lbl: "Экранов Page / Диалогов Dialog" },
+        { val: `${u.locales_count} (${u.po_msgids_non_empty})`, lbl: "Локалей (непустых msgid)" },
+        { val: `${p0} P0 / ${p1} P1`, lbl: "Зафиксировано несовместимостей" },
+        { val: u.total_tests, lbl: `Тестов апстрима (${u.unit_tests} unit + ${u.integration_tests} int)` }
+      ].map(k => `<div class="kpi"><div class="val">${esc(k.val)}</div><div class="lbl">${esc(k.lbl)}</div></div>`).join("");
+
+      document.getElementById("chunks-body").innerHTML = chunks.map(c => {
+        const firstFile = String(c.file || "").split(" ")[0];
+        return `
+        <tr>
+          <td><strong>${esc(c.title)}</strong></td>
+          <td><a href="${safeHref("./" + firstFile)}">${esc(c.file)}</a></td>
+          <td>${badge(c.author_status, "green")}</td>
+          <td>${verdictBadge(c.critic_verdict)}</td>
+          <td>${esc(c.critic_iterations)}</td>
+          <td>${esc(c.coverage_pct)}%</td>
+        </tr>`;
+      }).join("");
+
+      renderSubsystems();
+      document.getElementById("phases").innerHTML = (data.phases || []).map((p, i) => `
+        <details ${i === 0 ? "open" : ""}>
+          <summary><span>${esc(p.name)}</span>${badge(p.status, p.status === "done" ? "green" : p.status === "in_progress" ? "warn" : "")}</summary>
+          <p class="sub" style="margin:8px 0 4px">${esc(p.goal)}</p>
+          <ul class="chk">${(p.checklist || []).map(it => `<li class="${it.done ? "done" : ""}">${it.done ? "✅" : "⬜"} ${esc(it.text)}</li>`).join("")}</ul>
+        </details>`).join("");
+    }
+    function renderSubsystems() {
+      if (!STATE) return;
+      const q = (document.getElementById("search").value || "").toLowerCase();
+      const fp = document.getElementById("filter-priority").value;
+      const items = (STATE.subsystems || []).filter(s => {
+        if (fp === "p0" && !(s.blockers_p0 > 0)) return false;
+        if (fp === "p1" && !(s.blockers_p1 > 0)) return false;
+        if (!q) return true;
+        return (s.name + " " + s.summary + " " + (s.upstream_files || []).join(" ") + " " + (s.blocker_ids || []).join(" ")).toLowerCase().includes(q);
+      });
+      document.getElementById("subsystems-grid").innerHTML = items.map(s => `
+        <article class="card">
+          <div class="card-head">
+            <div class="card-title">${esc(s.name)}</div>
+            <div>${s.blockers_p0 ? badge(s.blockers_p0 + " P0", "danger") : ""} ${s.blockers_p1 ? badge(s.blockers_p1 + " P1", "warn") : ""}</div>
+          </div>
+          <div style="font-size:13px;color:var(--muted)">${esc(s.summary)}</div>
+          <div class="files">${esc((s.upstream_files || []).join(" · "))}</div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;margin-top:auto">
+            <span>Паритет: ${esc(s.parity_items_done)}/${esc(s.parity_items_total)}</span>
+            <a href="${safeHref("./" + s.doc)}">Открыть аудит →</a>
+          </div>
+        </article>`).join("");
+    }
+    document.getElementById("search").addEventListener("input", renderSubsystems);
+    document.getElementById("filter-priority").addEventListener("change", renderSubsystems);
+
+    fetch("./progress.json")
+      .then(r => r.ok ? r.json() : Promise.reject())
+      .then(render)
+      .catch(() => render(JSON.parse(document.getElementById("embedded-progress").textContent)));
+  </script>
+</body>
+</html>

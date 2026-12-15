@@ -1,0 +1,556 @@
+{
+  "schema_version": "1.0.0",
+  "last_updated": "2026-12-15",
+  "fork": {
+    "repo": "https://github.com/Dizhuen/spotifast",
+    "branch": "webos-3.5-port"
+  },
+  "upstream": {
+    "repo": "https://github.com/crmne/spotifast",
+    "commit": "8ded37c6c07a41f2639e957a45b5d454eafee6e6",
+    "commit_short": "8ded37c",
+    "version": "0.18.0",
+    "rust_toolchain": "1.98.0",
+    "edition": "2024",
+    "total_src_files": 172,
+    "total_src_rs_files": 154,
+    "lockfile_packages": 810,
+    "git_fork_packages": 45,
+    "fastframe_crates": 23,
+    "tests_files": 9,
+    "examples_files": 9,
+    "unit_tests": 2105,
+    "integration_tests": 14,
+    "total_tests": 2119,
+    "locales_count": 17,
+    "po_files": 16,
+    "po_msgids_non_empty": 804,
+    "po_msgid_lines": 887,
+    "svg_icons": 57,
+    "icon_variants": 92,
+    "pages_count": 16,
+    "dialogs_count": 8,
+    "src_rs_loc": 191002,
+    "total_rs_files": 173,
+    "total_rs_loc": 194313,
+    "sync_unit_tests": 2003,
+    "async_tokio_tests": 102,
+    "settings_sections_count": 11,
+    "cli_control_verbs": 21
+  },
+  "target": {
+    "platform": "LG webOS TV 3.5",
+    "soc_reference": "LG M16+ (4x Cortex-A53 @ 1.0 GHz + ARM Mali-T820 MP2) / Realtek K3Lp",
+    "arch": "ARMv7-A softfp",
+    "rust_target": "armv7-unknown-linux-gnueabi",
+    "glibc_floor": "2.12.2 (buildroot-nc4) / <= 2.24 on-device",
+    "graphics": "Wayland wl_webos_shell + EGL + OpenGL ES 2.0/3.0 (bundled SDL-webOS)",
+    "audio": "SDL2 / PulseAudio 48kHz s16le (quantum >= 512)",
+    "packaging": "IPK (rocks.spotifast.app)"
+  },
+  "audit_chunks": [
+    {
+      "id": "chunk-1",
+      "title": "Инвентаризация крейтов, модулей, feature-флагов, шейдеров и FFI",
+      "file": "01-crates-and-native-deps.md",
+      "author_status": "done",
+      "critic_verdict": "PASS",
+      "critic_iterations": 1,
+      "coverage_pct": 100
+    },
+    {
+      "id": "chunk-2",
+      "title": "Полная матрица 100% функционального паритета",
+      "file": "02-feature-parity-matrix.md",
+      "author_status": "done",
+      "critic_verdict": "PASS",
+      "critic_iterations": 2,
+      "coverage_pct": 100
+    },
+    {
+      "id": "chunk-3",
+      "title": "Карта несовместимостей с LG webOS 3.5",
+      "file": "03-webos35-incompatibilities.md",
+      "author_status": "done",
+      "critic_verdict": "PASS",
+      "critic_iterations": 2,
+      "coverage_pct": 100
+    },
+    {
+      "id": "chunk-4",
+      "title": "План адаптации системных контрактов без поломки десктопа",
+      "file": "04-adaptation-architecture-plan.md",
+      "author_status": "done",
+      "critic_verdict": "PASS",
+      "critic_iterations": 2,
+      "coverage_pct": 100
+    },
+    {
+      "id": "chunk-5",
+      "title": "Живая страница прогресса, JSON и Handoff-индекс",
+      "file": "index.html + progress.json + README.md",
+      "author_status": "done",
+      "critic_verdict": "PASS",
+      "critic_iterations": 3,
+      "coverage_pct": 100
+    }
+  ],
+  "subsystems": [
+    {
+      "id": "cargo-build",
+      "name": "Cargo, Features & Cross-Build",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 7,
+      "blockers_p1": 0,
+      "parity_items_total": 10,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "rust-toolchain.toml",
+        ".cargo/config.toml",
+        "native-packages.yaml"
+      ],
+      "doc": "01-crates-and-native-deps.md",
+      "summary": "Вынос Linux-desktop крейтов за feature `desktop`, кросс-сборка armv7-unknown-linux-gnueabi (+neon,+vfp3,-soft-float), C-шим glibc 2.12.2, -static-libstdc++, бандлинг SDL-webOS.",
+      "blocker_ids": [
+        "WOS-BLD-01",
+        "WOS-BLD-02",
+        "WOS-BLD-03",
+        "WOS-BLD-04",
+        "WOS-BLD-05",
+        "WOS-BLD-06",
+        "WOS-BLD-07"
+      ]
+    },
+    {
+      "id": "window-graphics",
+      "name": "Windowing, Wayland LSM & GLES",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 4,
+      "blockers_p1": 1,
+      "parity_items_total": 12,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/entrypoint.rs",
+        "src/window.rs",
+        "src/hyprland.rs",
+        "src/appearance.rs",
+        "src/motion.rs",
+        "src/single_instance.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "Замена eframe/winit/xdg-shell на SDL-webOS (wl_webos_shell) + прямой egui_glow::Painter на OpenGL ES 3.0/2.0, однооконный fullscreen режим.",
+      "blocker_ids": [
+        "WOS-GFX-01",
+        "WOS-GFX-02",
+        "WOS-GFX-04",
+        "WOS-GFX-05",
+        "WOS-SYS-01"
+      ]
+    },
+    {
+      "id": "audio-dsp",
+      "name": "Audio Engine (librespot) & DSP",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 2,
+      "blockers_p1": 0,
+      "parity_items_total": 14,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/player.rs",
+        "src/sink.rs",
+        "src/eq.rs",
+        "src/limiter.rs",
+        "src/resample.rs",
+        "src/vis.rs",
+        "src/local_tags.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "WebOsAudioOutput поверх SDL2/PulseAudio 48kHz s16le (0% CPU на паузе), ресемплинг 44.1->48kHz, f32 + FTZ оптимизация EQ и лимитера под ARMv7 NEON.",
+      "blocker_ids": [
+        "WOS-AUD-03",
+        "WOS-AUD-04"
+      ]
+    },
+    {
+      "id": "spotify-soloist",
+      "name": "Spotify Soloist",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 2,
+      "blockers_p1": 0,
+      "parity_items_total": 6,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/soloist/mod.rs",
+        "src/soloist/audio.rs",
+        "src/soloist/install.rs",
+        "src/soloist/priority.rs",
+        "src/soloist/native.rs"
+      ],
+      "doc": "03-webos35-incompatibilities.md",
+      "summary": "Нет ARMv7 softfp бинарника, PipeWire и RTKit на webOS 3.5; честно отключается через supported() == false, 100% паритет через встроенный librespot.",
+      "blocker_ids": [
+        "WOS-AUD-01",
+        "WOS-AUD-02"
+      ]
+    },
+    {
+      "id": "network-tls",
+      "name": "Network, Web API & TLS",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 1,
+      "blockers_p1": 0,
+      "parity_items_total": 10,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/http.rs",
+        "src/api/client.rs",
+        "src/api/gateway.rs",
+        "src/api/models.rs",
+        "src/backend.rs",
+        "src/session_reads.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "Встраивание webpki-roots в reqwest и librespot для обхода просроченного DST Root CA X3 в /etc/ssl/certs на webOS 3.5.",
+      "blocker_ids": [
+        "WOS-TLS-01"
+      ]
+    },
+    {
+      "id": "oauth-credentials",
+      "name": "OAuth & Sealed Credentials",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 2,
+      "blockers_p1": 0,
+      "parity_items_total": 9,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/auth.rs",
+        "src/credentials.rs",
+        "src/opener.rs",
+        "src/ui/login.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "LAN Companion QR-code OAuth для обоих грантов (:8898/:8989) и WebOsSealedFiles (AES-256-GCM + HKDF-SHA256) вместо D-Bus Secret Service.",
+      "blocker_ids": [
+        "WOS-NET-01",
+        "WOS-SEC-01"
+      ]
+    },
+    {
+      "id": "connect-cast-sonos",
+      "name": "Spotify Connect, Cast v2 & Sonos",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 1,
+      "blockers_p1": 0,
+      "parity_items_total": 12,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/zeroconf.rs",
+        "src/cast.rs",
+        "src/sonos.rs",
+        "src/device_history.rs",
+        "assets/cast/"
+      ],
+      "doc": "02-feature-parity-matrix.md",
+      "summary": "mDNS discovery (wlan0/eth0 с graceful fallback), Cast v2 X.509/SHA-1, Sonos (mDNS 1400 + spclient Connect steering без UPnP).",
+      "blocker_ids": [
+        "WOS-NET-02"
+      ]
+    },
+    {
+      "id": "storage-caches",
+      "name": "Storage, Sandbox Paths & RAM Caches",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 2,
+      "blockers_p1": 2,
+      "parity_items_total": 11,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/paths.rs",
+        "src/storage.rs",
+        "src/settings.rs",
+        "src/images.rs",
+        "src/playlist_cover.rs",
+        "src/lyrics.rs",
+        "src/account_cache.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "Пути в $HOME/data и /tmp/<appId>/cache, сжатие кэшей под RAM ТВ и memchute, LRU для TableRowsCache, атомарная запись в lyrics.rs, in-app FilePicker.",
+      "blocker_ids": [
+        "WOS-FS-01",
+        "WOS-FS-02",
+        "WOS-MEM-02",
+        "WOS-IO-01"
+      ]
+    },
+    {
+      "id": "ui-10foot",
+      "name": "16 Pages, 8 Dialogs & 10-foot TV UI",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 0,
+      "blockers_p1": 2,
+      "parity_items_total": 24,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/model.rs",
+        "src/app.rs",
+        "src/ui/mod.rs",
+        "src/ui/keys.rs",
+        "src/ui/dialogs.rs",
+        "src/ui/collection.rs"
+      ],
+      "doc": "02-feature-parity-matrix.md",
+      "summary": "TvInputAdapter (D-pad, Back=482, R/G/Y/B, медиа-клавиши, Magic Remote), webOS VKB (IME) для 12+ TextEdit, overscan 3.5%, zoom 1.5x.",
+      "blocker_ids": [
+        "WOS-UI-01",
+        "WOS-UI-02"
+      ]
+    },
+    {
+      "id": "themes-fonts-i18n",
+      "name": "Themes, Fonts, Icons, BiDi & i18n",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 0,
+      "blockers_p1": 0,
+      "parity_items_total": 10,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/theme.rs",
+        "src/look.rs",
+        "src/system_fonts.rs",
+        "src/emoji.rs",
+        "src/bidi.rs",
+        "src/i18n.rs",
+        "assets/i18n/"
+      ],
+      "doc": "02-feature-parity-matrix.md",
+      "summary": "17 локалей (804 непустых msgid), 92 варианта Icon (57 SVG), Inter + NotoEmoji.ttf + /usr/share/fonts webOS, RTL/BiDi.",
+      "blocker_ids": []
+    },
+    {
+      "id": "winamp-wmp-skins",
+      "name": "Winamp 2 (.wsz) & WMP (.wmz + JS VM)",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 0,
+      "blockers_p1": 0,
+      "parity_items_total": 11,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/winamp.rs",
+        "src/skin/mod.rs",
+        "src/skin/sprites.rs",
+        "src/skin/wmp/",
+        "src/skin/script/",
+        "src/ui/winamp/"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "17 спрайт-листов .wsz + pixel text (harfrust/skrifa/tiny-skia) + WMP XML и песочный JScript VM — рендер в in-app overlay без многооконности.",
+      "blocker_ids": []
+    },
+    {
+      "id": "milkdrop-visualizer",
+      "name": "MilkDrop Visualizer (libprojectM)",
+      "audit_status": "done",
+      "port_status": "not_started",
+      "blockers_p0": 1,
+      "blockers_p1": 1,
+      "parity_items_total": 10,
+      "parity_items_done": 0,
+      "upstream_files": [
+        "src/milkdrop.rs",
+        "src/milkdrop/engine.rs",
+        "src/milkdrop/overlay.rs",
+        "src/milkdrop/child.rs",
+        "src/milkdrop/frames.rs"
+      ],
+      "doc": "04-adaptation-architecture-plan.md",
+      "summary": "In-process GLES 3.0 FBO zero-copy (ENABLE_GLES=ON, #version 300 es) без child-процесса и 42.2 MiB SHM; fallback на 75-полосный спектр при ES 2.0.",
+      "blocker_ids": [
+        "WOS-GFX-03",
+        "WOS-MEM-01"
+      ]
+    }
+  ],
+  "phases": [
+    {
+      "id": "phase-0",
+      "name": "Фаза 0: Технический аудит и фундамент",
+      "status": "done",
+      "goal": "Форк репозитория, полная инвентаризация, матрица 100% паритета, карта несовместимостей, план адаптации и верификация слепыми критиками.",
+      "checklist": [
+        {
+          "id": "p0-1",
+          "text": "Клонировать апстрим crmne/spotifast v0.18.0 @ 8ded37c и создать форк Dizhuen/spotifast",
+          "done": true
+        },
+        {
+          "id": "p0-2",
+          "text": "Инвентаризация крейтов, модулей, feature-флагов, шейдеров и FFI (01-crates-and-native-deps.md)",
+          "done": true
+        },
+        {
+          "id": "p0-3",
+          "text": "Полная матрица 100% функционального паритета (02-feature-parity-matrix.md)",
+          "done": true
+        },
+        {
+          "id": "p0-4",
+          "text": "Карта несовместимостей с LG webOS 3.5 (03-webos35-incompatibilities.md)",
+          "done": true
+        },
+        {
+          "id": "p0-5",
+          "text": "План адаптации каждого системного контракта без поломки десктопа (04-adaptation-architecture-plan.md)",
+          "done": true
+        },
+        {
+          "id": "p0-6",
+          "text": "Живая страница прогресса audit/index.html + progress.json + README.md",
+          "done": true
+        },
+        {
+          "id": "p0-7",
+          "text": "Пройти строгую бинарную проверку слепых критиков (5/5 PASS) и запушить в Dizhuen/spotifast",
+          "done": true
+        }
+      ]
+    },
+    {
+      "id": "phase-1",
+      "name": "Фаза 1: Toolchain, Cargo features и Sysroot (glibc 2.12.2)",
+      "status": "not_started",
+      "goal": "Разделить feature `desktop` и `webos`, собрать кросс-тулчейн armv7-unknown-linux-gnueabi + glibc_compat.c + SDL-webOS.",
+      "checklist": [
+        {
+          "id": "p1-1",
+          "text": "Вынести Linux-desktop крейты за optional feature `desktop` в Cargo.toml",
+          "done": false
+        },
+        {
+          "id": "p1-2",
+          "text": "Добавить packaging/webos/glibc_compat.c и секцию target.armv7-unknown-linux-gnueabi в .cargo/config.toml",
+          "done": false
+        },
+        {
+          "id": "p1-3",
+          "text": "Собрать libSDL2-2.0.so.0 из webosbrew/SDL-webOS и проверить readelf -V <= GLIBC_2.12",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "phase-2",
+      "name": "Фаза 2: SDL2 + OpenGL ES Shell (wl_webos_shell)",
+      "status": "not_started",
+      "goal": "Запустить полноэкранный egui_glow::Painter поверх SDL-webOS + EGL + OpenGL ES 3.0/2.0.",
+      "checklist": [
+        {
+          "id": "p2-1",
+          "text": "Реализовать src/platform/webos/shell.rs с SDL_WEBOS_ACCESS_POLICY_KEYS_BACK=true",
+          "done": false
+        },
+        {
+          "id": "p2-2",
+          "text": "Подключить пробуждение event loop через SDL_PushEvent и lifecycle-события webOS",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "phase-3",
+      "name": "Фаза 3: Audio (SDL2/PulseAudio 48kHz) & ARMv7 DSP",
+      "status": "not_started",
+      "goal": "Обеспечить стабильное воспроизведение librespot с 0% CPU на паузе и оптимизированным EQ/Limiter.",
+      "checklist": [
+        {
+          "id": "p3-1",
+          "text": "Реализовать WebOsAudioOutput в src/sink.rs (s16le 48kHz, quantum 1024-2048, pause=0% CPU)",
+          "done": false
+        },
+        {
+          "id": "p3-2",
+          "text": "Внедрить f32 + FPSCR Flush-to-Zero тракт в src/eq.rs и src/limiter.rs",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "phase-4",
+      "name": "Фаза 4: TLS, LAN Companion OAuth, Credentials & Storage",
+      "status": "not_started",
+      "goal": "Обеспечить TLS через webpki-roots, QR-вход без браузера, WebOsSealedFiles и безопасные лимиты памяти.",
+      "checklist": [
+        {
+          "id": "p4-1",
+          "text": "Переключить reqwest и librespot на webpki-roots при feature = webos",
+          "done": false
+        },
+        {
+          "id": "p4-2",
+          "text": "Реализовать LAN Companion QR OAuth (src/auth.rs, src/ui/login.rs) и WebOsSealedFiles (src/credentials.rs)",
+          "done": false
+        },
+        {
+          "id": "p4-3",
+          "text": "Привязать AppDirs к $HOME/data, снизить бюджеты кэшей, добавить LRU в TableRowsCache и атомарный lyrics.rs",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "phase-5",
+      "name": "Фаза 5: 10-foot UI, Magic Remote, VKB и LS2",
+      "status": "not_started",
+      "goal": "Адаптировать все 16 экранов и 8 диалогов под пульт ДУ, экранную клавиатуру и overscan.",
+      "checklist": [
+        {
+          "id": "p5-1",
+          "text": "Реализовать TvInputAdapter (D-pad focus ring, Back=482, R/G/Y/B, медиа-клавиши)",
+          "done": false
+        },
+        {
+          "id": "p5-2",
+          "text": "Подключить webOS VKB (SDL_StartTextInput), overscan 3.5%, in-app FilePicker и LS2 screen-saver inhibit",
+          "done": false
+        }
+      ]
+    },
+    {
+      "id": "phase-6",
+      "name": "Фаза 6: Winamp/WMP Overlay, MilkDrop GLES и IPK",
+      "status": "not_started",
+      "goal": "Довести скины и визуализатор до 100% паритета и собрать релизный .ipk.",
+      "checklist": [
+        {
+          "id": "p6-1",
+          "text": "Перевести Winamp .wsz и WMP .wmz (включая others views) в in-app overlay",
+          "done": false
+        },
+        {
+          "id": "p6-2",
+          "text": "Реализовать in-process MilkDrop GLES 3.0 FBO (#version 300 es, ENABLE_GLES=ON) с fallback на src/vis.rs",
+          "done": false
+        },
+        {
+          "id": "p6-3",
+          "text": "Собрать .ipk (rocks.spotifast.app), настроить .github/workflows/webos-check.yml и провести soak-тест на ТВ",
+          "done": false
+        }
+      ]
+    }
+  ]
+}
