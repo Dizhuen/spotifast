@@ -286,7 +286,13 @@ pub fn hold_on_fatal_error(duration: Duration) {
             server_port()
         ),
     );
-    std::thread::sleep(duration);
+    let deadline = std::time::Instant::now() + duration;
+    while std::time::Instant::now() < deadline {
+        if crate::platform::webos::lifecycle::is_termination_requested() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn run_server_loop(listener: TcpListener) {
