@@ -2724,12 +2724,13 @@ impl Sink for WebOsAudioSink {
         if flushed || self.output.is_paused() || self.output.is_user_paused() {
             return Ok(());
         }
-        if self.output.is_stalled() && !self.output.headless {
-            if let Err(err) = self.output.try_reopen() {
-                return Err(SinkError::OnWrite(format!(
-                    "audio output stalled and failed to reopen: {err}"
-                )));
-            }
+        if self.output.is_stalled()
+            && !self.output.headless
+            && let Err(err) = self.output.try_reopen()
+        {
+            return Err(SinkError::OnWrite(format!(
+                "audio output stalled and failed to reopen: {err}"
+            )));
         }
 
         self.output.ring().push_s16(&self.output.scratch_i16);

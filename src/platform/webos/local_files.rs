@@ -1400,6 +1400,7 @@ const fn combining_class(c: char) -> u8 {
 /// - Algorithmic Korean Hangul Jamo composition (`L + V [+ T] -> Syllable`).
 /// - Canonical composition for Latin-1, Latin Extended-A/B/Additional,
 ///   Vietnamese, Pinyin, Cyrillic, Greek, and Japanese Hiragana/Katakana.
+///
 /// Recursively pushes the canonical NFD decomposition of `c` into `out`.
 fn push_nfd(c: char, out: &mut Vec<char>) {
     let cp = c as u32;

@@ -921,7 +921,9 @@ fn interrupt_write_gate_and_focus_lifecycle_commands() {
     engine.execute_command(PlaybackCommand::DuckAudio).unwrap();
     assert!(engine.sink_bridge().is_ducked());
 
-    engine.execute_command(PlaybackCommand::UnduckAudio).unwrap();
+    engine
+        .execute_command(PlaybackCommand::UnduckAudio)
+        .unwrap();
     assert!(!engine.sink_bridge().is_ducked());
 
     engine
@@ -935,7 +937,9 @@ fn interrupt_write_gate_and_focus_lifecycle_commands() {
         .unwrap();
     assert!(!engine.sink_bridge().is_background_paused());
 
-    engine.execute_command(PlaybackCommand::ReleaseFocus).unwrap();
+    engine
+        .execute_command(PlaybackCommand::ReleaseFocus)
+        .unwrap();
     assert!(engine.sink_bridge().is_focus_released());
 }
 
@@ -1059,7 +1063,9 @@ async fn live_player_reload_single_seek_sequence_and_clean_shutdown() {
     );
 
     // On a live runtime, Seek does NOT pre-increment seek_sequence; only Seeked does.
-    engine.execute_command(PlaybackCommand::Seek(30_000)).unwrap();
+    engine
+        .execute_command(PlaybackCommand::Seek(30_000))
+        .unwrap();
     assert_eq!(engine.state_snapshot().seek_sequence, 0);
     engine.handle_player_event(
         &PlayerEvent::Seeked {

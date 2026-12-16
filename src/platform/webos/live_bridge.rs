@@ -30,8 +30,8 @@ use sha1::{Digest, Sha1};
 use crate::account_cache;
 use crate::eq::{self, EqSettings};
 use crate::lyrics::{self, Line as LyricLine, Lyrics, Query as LyricsQuery};
-use crate::platform::webos::log_server;
 use crate::platform::webos::local_files::{self, CachedLocalTrack};
+use crate::platform::webos::log_server;
 use crate::platform::webos::paths as webos_paths;
 use crate::platform::webos::player_engine::{EngineConfig, PlaybackCommand, WebOsPlaybackEngine};
 use crate::platform::webos::storage_cache::{self, WEBOS_DEFAULT_AUDIO_CACHE_MB};
@@ -1651,13 +1651,20 @@ fn run_live_worker(
                             .cloned()
                             .collect();
                         if remote_uris.is_empty() {
-                            Err("локальные треки нельзя отправить на удалённое устройство Connect".to_string())
+                            Err(
+                                "локальные треки нельзя отправить на удалённое устройство Connect"
+                                    .to_string(),
+                            )
                         } else {
                             let remote_start = uris
                                 .get(start_index)
                                 .and_then(|sel| remote_uris.iter().position(|u| u == sel))
                                 .unwrap_or(0);
-                            rt.block_on(transport.connect_play_uris(&token, &remote_uris, remote_start))
+                            rt.block_on(transport.connect_play_uris(
+                                &token,
+                                &remote_uris,
+                                remote_start,
+                            ))
                         }
                     };
                     match connect_res {
@@ -2059,9 +2066,19 @@ fn run_live_worker(
                 let live_cache = local_engine.as_ref().and_then(|e| e.session_cache());
                 let protected = std::collections::HashSet::new();
                 let clearing = std::sync::atomic::AtomicBool::new(false);
-                match storage_cache::clear_audio_cache(&dirs, live_cache.as_deref(), &protected, &clearing, false, None) {
+                match storage_cache::clear_audio_cache(
+                    &dirs,
+                    live_cache.as_deref(),
+                    &protected,
+                    &clearing,
+                    false,
+                    None,
+                ) {
                     Ok(_) => log_server::push_log("INFO", "[CACHE] Audio cache cleared safely"),
-                    Err(e) => log_server::push_log("WARN", &format!("[CACHE] Clear audio cache failed: {e}")),
+                    Err(e) => log_server::push_log(
+                        "WARN",
+                        &format!("[CACHE] Clear audio cache failed: {e}"),
+                    ),
                 }
             }
             LiveCommand::ClearArtworkCache => {
@@ -2069,31 +2086,48 @@ fn run_live_worker(
                 let clearing = std::sync::atomic::AtomicBool::new(false);
                 match storage_cache::clear_image_cache(&dirs, &clearing, None) {
                     Ok(_) => log_server::push_log("INFO", "[CACHE] Artwork cache cleared safely"),
-                    Err(e) => log_server::push_log("WARN", &format!("[CACHE] Clear artwork cache failed: {e}")),
+                    Err(e) => log_server::push_log(
+                        "WARN",
+                        &format!("[CACHE] Clear artwork cache failed: {e}"),
+                    ),
                 }
             }
             LiveCommand::ClearPlayHistory => {
                 let dirs = webos_paths::discover();
                 match storage_cache::clear_play_history(&dirs, None) {
                     Ok(_) => log_server::push_log("INFO", "[CACHE] Play history cleared safely"),
-                    Err(e) => log_server::push_log("WARN", &format!("[CACHE] Clear play history failed: {e}")),
+                    Err(e) => log_server::push_log(
+                        "WARN",
+                        &format!("[CACHE] Clear play history failed: {e}"),
+                    ),
                 }
             }
             LiveCommand::RefreshStorageUsage => {
                 let dirs = webos_paths::discover();
-                let audio_b = storage_cache::measure_path(&dirs.audio_cache_dir(), true).unwrap_or(0);
+                let audio_b =
+                    storage_cache::measure_path(&dirs.audio_cache_dir(), true).unwrap_or(0);
                 let art_b = storage_cache::measure_path(&dirs.art_cache_dir(), true).unwrap_or(0);
                 log_server::push_log(
                     "INFO",
-                    &format!("[CACHE] Usage audio={} art={}", storage_cache::format_bytes(audio_b), storage_cache::format_bytes(art_b)),
+                    &format!(
+                        "[CACHE] Usage audio={} art={}",
+                        storage_cache::format_bytes(audio_b),
+                        storage_cache::format_bytes(art_b)
+                    ),
                 );
             }
             LiveCommand::SetAudioCacheQuotaMb(mb) => {
-                let clamped = mb.clamp(storage_cache::MIN_AUDIO_CACHE_MB, storage_cache::WEBOS_MAX_AUDIO_CACHE_MB);
+                let clamped = mb.clamp(
+                    storage_cache::MIN_AUDIO_CACHE_MB,
+                    storage_cache::WEBOS_MAX_AUDIO_CACHE_MB,
+                );
                 if let Some(ref engine) = local_engine {
                     let _ = engine.enforce_storage_quota();
                 }
-                log_server::push_log("INFO", &format!("[CACHE] Audio cache quota set to {clamped} MiB"));
+                log_server::push_log(
+                    "INFO",
+                    &format!("[CACHE] Audio cache quota set to {clamped} MiB"),
+                );
             }
             LiveCommand::SetLocalFilesFolder(dir_opt) => {
                 let dirs: Vec<PathBuf> = dir_opt.into_iter().map(PathBuf::from).collect();
@@ -2964,7 +2998,10 @@ fn parse_track_object(track: &Value) -> Option<LiveTrackItem> {
             title,
             artist,
             album,
-            duration_ms: track.get("duration_ms").and_then(Value::as_u64).unwrap_or(0) as u32,
+            duration_ms: track
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
             is_local: true,
         };
         local.normalize_labels();

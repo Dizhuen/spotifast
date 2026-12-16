@@ -4961,13 +4961,18 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
     let dirs = crate::platform::webos::paths::discover();
     let audio_cache_path = dirs.audio_cache_dir();
     let art_cache_path = dirs.art_cache_dir();
-    let audio_bytes = crate::platform::webos::storage_cache::measure_path(&audio_cache_path, true).unwrap_or(0);
-    let art_bytes = crate::platform::webos::storage_cache::measure_path(&art_cache_path, true).unwrap_or(0);
+    let audio_bytes =
+        crate::platform::webos::storage_cache::measure_path(&audio_cache_path, true).unwrap_or(0);
+    let art_bytes =
+        crate::platform::webos::storage_cache::measure_path(&art_cache_path, true).unwrap_or(0);
     let audio_sz = crate::platform::webos::storage_cache::format_bytes(audio_bytes);
     let art_sz = crate::platform::webos::storage_cache::format_bytes(art_bytes);
     let audio_path_str = audio_cache_path.display().to_string();
     let art_path_str = art_cache_path.display().to_string();
-    let quota_str = format!("{} МБ", crate::platform::webos::storage_cache::WEBOS_DEFAULT_AUDIO_CACHE_MB);
+    let quota_str = format!(
+        "{} МБ",
+        crate::platform::webos::storage_cache::WEBOS_DEFAULT_AUDIO_CACHE_MB
+    );
     let rows: Vec<(&str, &str)> = match state.settings_category {
         1 => vec![
             ("Формат вывода", "48 кГц, 16-бит стерео"),

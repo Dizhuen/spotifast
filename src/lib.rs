@@ -107,8 +107,15 @@ pub mod soloist {
             Seek(u32),
             Volume(u8),
             Shuffle(bool),
-            Repeat { context: bool, track: bool },
-            LoadUri { uri: String, play: bool, position_ms: u32 },
+            Repeat {
+                context: bool,
+                track: bool,
+            },
+            LoadUri {
+                uri: String,
+                play: bool,
+                position_ms: u32,
+            },
         }
 
         impl SoloistCommand {
@@ -119,16 +126,26 @@ pub mod soloist {
                     Self::Pause => json!({"type": "command", "command": "pause"}),
                     Self::Next => json!({"type": "command", "command": "skip_next"}),
                     Self::Previous => json!({"type": "command", "command": "skip_prev"}),
-                    Self::Seek(ms) => json!({"type": "command", "command": "seek_to", "position": ms}),
-                    Self::Volume(pct) => json!({"type": "command", "command": "set_volume", "volume": (*pct).min(100)}),
-                    Self::Shuffle(on) => json!({"type": "command", "command": "set_shuffle", "shuffle": on}),
+                    Self::Seek(ms) => {
+                        json!({"type": "command", "command": "seek_to", "position": ms})
+                    }
+                    Self::Volume(pct) => {
+                        json!({"type": "command", "command": "set_volume", "volume": (*pct).min(100)})
+                    }
+                    Self::Shuffle(on) => {
+                        json!({"type": "command", "command": "set_shuffle", "shuffle": on})
+                    }
                     Self::Repeat { context, track } => json!({
                         "type": "command",
                         "command": "set_repeat",
                         "repeating_context": context,
                         "repeating_track": track,
                     }),
-                    Self::LoadUri { uri, play, position_ms } => json!({
+                    Self::LoadUri {
+                        uri,
+                        play,
+                        position_ms,
+                    } => json!({
                         "type": "command",
                         "command": "load",
                         "uri": uri,
@@ -227,10 +244,7 @@ pub mod soloist {
             }
 
             pub fn port(&self) -> Option<u16> {
-                self.endpoint
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .port
+                self.endpoint.read().unwrap_or_else(|e| e.into_inner()).port
             }
 
             pub fn audio_delay(&self, ms: u32) {

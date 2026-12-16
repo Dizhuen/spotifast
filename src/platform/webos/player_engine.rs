@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use librespot_connect::{
-    ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions, Options,
-    PlaybackSnapshot, PlayingTrack, Spirc,
+    ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlaybackSnapshot,
+    PlayingTrack, Spirc,
 };
 use librespot_core::{
     SpotifyUri,
@@ -1531,7 +1531,9 @@ impl Sink for EngineAudioSink {
         if self.bridge.waiting_for_track() {
             // Discard trailing packets from the interrupted decoder while pacing
             // one packet so it cannot race to EndOfTrack before the new load.
-            self.bridge.discarded_packets.fetch_add(1, Ordering::Relaxed);
+            self.bridge
+                .discarded_packets
+                .fetch_add(1, Ordering::Relaxed);
             if let Ok(samples) = packet.samples() {
                 let frames = samples.len() / 2;
                 if frames > 0 {
@@ -1728,8 +1730,8 @@ pub struct SoloistCapability {
 }
 
 fn detect_pipewire_socket() -> bool {
-    let runtime_dir = std::env::var_os("PIPEWIRE_RUNTIME_DIR")
-        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"));
+    let runtime_dir =
+        std::env::var_os("PIPEWIRE_RUNTIME_DIR").or_else(|| std::env::var_os("XDG_RUNTIME_DIR"));
     if let Some(dir) = runtime_dir {
         let sock = PathBuf::from(dir).join("pipewire-0");
         if sock.exists() {
@@ -2188,14 +2190,10 @@ fn process_player_event(
                 let next_preloaded = gapless.preloaded_uri().map(str::to_string);
                 changed |= set_if_changed(&mut state.preloaded_uri, next_preloaded);
                 match &action {
-                    GaplessAction::AdvanceGapless { uri, was_preloaded } => {
+                    GaplessAction::AdvanceGapless { uri, .. } => {
                         changed |= set_if_changed(&mut state.track_uri, Some(uri.clone()));
                         changed |= set_if_changed(&mut state.position_ms, 0);
-                        if *was_preloaded || ctx.player.is_none() {
-                            ctx.sink_bridge.request_track_boundary();
-                        } else {
-                            ctx.sink_bridge.request_track_boundary();
-                        }
+                        ctx.sink_bridge.request_track_boundary();
                         // librespot 0.8 requires `player.load(parsed, true, 0)` even when
                         // `was_preloaded == true` to promote the preloaded track.
                         if let Some(player) = ctx.player
@@ -2382,8 +2380,7 @@ impl WebOsPlaybackEngine {
             .config
             .build_player_config(Some(Arc::clone(&self.normalisation_factor)));
         let mixer = self.config.build_soft_mixer()?;
-        self.sink_bridge
-            .bind_volume_getter(mixer.get_soft_volume());
+        self.sink_bridge.bind_volume_getter(mixer.get_soft_volume());
         self.sink_bridge.set_volume(self.config.initial_volume);
         self.sink_bridge
             .bind_normalisation_factor(Arc::clone(&self.normalisation_factor));
@@ -2570,10 +2567,7 @@ impl WebOsPlaybackEngine {
     /// settings, preserving track, position, and play state.
     pub async fn reload_player_async(&mut self) -> Result<()> {
         let now = Instant::now();
-        let has_spirc = self
-            .runtime
-            .as_ref()
-            .is_some_and(|rt| rt.spirc.is_some());
+        let has_spirc = self.runtime.as_ref().is_some_and(|rt| rt.spirc.is_some());
         if !has_spirc {
             return self.reload_player();
         }
@@ -2582,14 +2576,16 @@ impl WebOsPlaybackEngine {
                 "cannot reload Spotify Connect player without credentials"
             ));
         };
-        let state = lock_unpoisoned(&self.state);
-        let pos = state.effective_position_ms(now);
-        self.interrupted = Some(InterruptedPlayback {
-            track_uri: state.track_uri.clone(),
-            position_ms: pos,
-            was_playing: state.playing || state.playback == Playback::Loading,
-        });
-        drop(state);
+        let interrupted = {
+            let state = lock_unpoisoned(&self.state);
+            let pos = state.effective_position_ms(now);
+            InterruptedPlayback {
+                track_uri: state.track_uri.clone(),
+                position_ms: pos,
+                was_playing: state.playing || state.playback == Playback::Loading,
+            }
+        };
+        self.interrupted = Some(interrupted);
         self.runtime = None;
         self.reconnect(Some(creds)).await
     }
@@ -2816,7 +2812,11 @@ impl WebOsPlaybackEngine {
         if let Some(runtime) = &self.runtime
             && let Some(spirc) = &runtime.spirc
         {
-            return spirc.watch_cluster_state().borrow().active_device_id.clone();
+            return spirc
+                .watch_cluster_state()
+                .borrow()
+                .active_device_id
+                .clone();
         }
         lock_unpoisoned(&self.state).active_device_id.clone()
     }
@@ -3090,12 +3090,9 @@ impl WebOsPlaybackEngine {
                 if let Some(runtime) = &self.runtime
                     && let Some(spirc) = &runtime.spirc
                 {
-                    if let Err(err) = record_spirc_result(
-                        &self.state,
-                        &self.notify,
-                        "next",
-                        spirc.next(),
-                    ) {
+                    if let Err(err) =
+                        record_spirc_result(&self.state, &self.notify, "next", spirc.next())
+                    {
                         self.sink_bridge.stopped();
                         return Err(err);
                     }
@@ -3146,12 +3143,9 @@ impl WebOsPlaybackEngine {
                 if let Some(runtime) = &self.runtime
                     && let Some(spirc) = &runtime.spirc
                 {
-                    if let Err(err) = record_spirc_result(
-                        &self.state,
-                        &self.notify,
-                        "previous",
-                        spirc.prev(),
-                    ) {
+                    if let Err(err) =
+                        record_spirc_result(&self.state, &self.notify, "previous", spirc.prev())
+                    {
                         self.sink_bridge.stopped();
                         return Err(err);
                     }
@@ -3202,12 +3196,12 @@ impl WebOsPlaybackEngine {
                 self.last_seek_dispatched_at = Some(now);
                 self.execute_seek_immediate(requested_ms, now)
             }
-            PlaybackCommand::SeekCoalesced(requested_ms) => {
-                Ok(self.queue_seek(requested_ms, now)?.unwrap_or_else(CommandOutcome::none))
-            }
-            PlaybackCommand::FlushPendingSeek => {
-                Ok(self.flush_pending_seek(now)?.unwrap_or_else(CommandOutcome::none))
-            }
+            PlaybackCommand::SeekCoalesced(requested_ms) => Ok(self
+                .queue_seek(requested_ms, now)?
+                .unwrap_or_else(CommandOutcome::none)),
+            PlaybackCommand::FlushPendingSeek => Ok(self
+                .flush_pending_seek(now)?
+                .unwrap_or_else(CommandOutcome::none)),
             PlaybackCommand::SetVolume(volume) => {
                 self.sink_bridge.set_volume(volume);
                 if let Some(runtime) = &self.runtime {
@@ -3570,7 +3564,8 @@ impl WebOsPlaybackEngine {
                 })
             }
             PlaybackCommand::SetNormalisationPregainDb(pregain_db) => {
-                let changed = (self.config.normalisation_pregain_db - pregain_db).abs() > f64::EPSILON;
+                let changed =
+                    (self.config.normalisation_pregain_db - pregain_db).abs() > f64::EPSILON;
                 self.config.normalisation_pregain_db = pregain_db;
                 lock_unpoisoned(&self.state).normalisation_pregain_db = pregain_db;
                 if changed && self.runtime.is_some() {
