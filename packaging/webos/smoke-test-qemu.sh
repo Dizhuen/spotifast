@@ -372,6 +372,9 @@ void glBindRenderbuffer(uint32_t t, uint32_t rb) { (void)t;(void)rb; }
 void glRenderbufferStorage(uint32_t t, uint32_t f, int32_t w, int32_t h) { (void)t;(void)f;(void)w;(void)h; }
 void glDeleteRenderbuffers(int32_t n, const uint32_t *rb) { (void)n;(void)rb; }
 void glReadPixels(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t f, uint32_t t, void *p) { (void)x;(void)y;(void)w;(void)h;(void)f;(void)t;(void)p; }
+void glGenVertexArraysOES(int32_t n, uint32_t *arr) { for (int32_t i = 0; i < n; i++) arr[i] = next_id++; }
+void glBindVertexArrayOES(uint32_t arr) { (void)arr; }
+void glDeleteVertexArraysOES(int32_t n, const uint32_t *arr) { (void)n;(void)arr; }
 void glFinish(void) {}
 void glFlush(void) {}
 EOF
