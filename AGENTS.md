@@ -3,6 +3,8 @@
 Follow `CONTRIBUTING.md`; it is the canonical product and contribution policy.
 These instructions add implementation constraints for coding agents.
 
+> **LG webOS 3.5 Port:** Before changing any webOS code, shaders, packaging, or CI workflows, read [`WEBOS_CONSTRAINTS.md`](WEBOS_CONSTRAINTS.md) for verified hardware constraints (`ARM Mali-400 MP`, `glibc 2.12.2`, `EGL 1.4`, `ares-package`, and CI gates).
+
 ## Product boundaries
 
 - Keep Spotifast a small native Spotify client. Do not add a browser engine,
