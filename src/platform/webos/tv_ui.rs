@@ -216,57 +216,57 @@ pub struct LibraryEntry {
 
 pub const LIBRARY_ENTRIES: [LibraryEntry; LIB_ITEM_COUNT] = [
     LibraryEntry {
-        title: "Liked Songs",
-        subtitle: "Playlist • 14 songs",
+        title: "Любимые треки",
+        subtitle: "Плейлист • 14 треков",
         liked_gradient: true,
         pinned: true,
         accent_rgb: [0x6D, 0x4A, 0xFF],
     },
     LibraryEntry {
         title: "Discover Weekly",
-        subtitle: "Playlist • Spotify",
+        subtitle: "Плейлист • Spotify",
         liked_gradient: false,
         pinned: false,
         accent_rgb: [0x94, 0xA3, 0xB8],
     },
     LibraryEntry {
         title: "Late night focus",
-        subtitle: "Playlist • Carmine",
+        subtitle: "Плейлист • Carmine",
         liked_gradient: false,
         pinned: false,
         accent_rgb: [0x1E, 0xD7, 0x60],
     },
     LibraryEntry {
         title: "Sunday morning",
-        subtitle: "Playlist • Carmine",
+        subtitle: "Плейлист • Carmine",
         liked_gradient: false,
         pinned: false,
         accent_rgb: [0xF9, 0x73, 0x16],
     },
     LibraryEntry {
         title: "Running 2026",
-        subtitle: "Playlist • Carmine",
+        subtitle: "Плейлист • Carmine",
         liked_gradient: false,
         pinned: false,
         accent_rgb: [0x38, 0xBD, 0xF8],
     },
     LibraryEntry {
         title: "Release Radar",
-        subtitle: "Playlist • Spotify",
+        subtitle: "Плейлист • Spotify",
         liked_gradient: false,
         pinned: false,
         accent_rgb: [0x14, 0xB8, 0xA6],
     },
     LibraryEntry {
         title: "Berlin nights",
-        subtitle: "Playlist • Carmine",
+        subtitle: "Плейлист • Carmine",
         liked_gradient: false,
         pinned: false,
         accent_rgb: [0x22, 0xC5, 0x5E],
     },
     LibraryEntry {
         title: "Dinner party",
-        subtitle: "Playlist • Carmine",
+        subtitle: "Плейлист • Carmine",
         liked_gradient: false,
         pinned: false,
         accent_rgb: [0x3B, 0x82, 0xF6],
@@ -291,7 +291,7 @@ pub const SAMPLE_TRACKS: [TvTrackItem; GRID_COUNT] = [
         artist: "Bonobo",
         album: "Fragments",
         duration_secs: 180,
-        plays: "38,412,900",
+        plays: "38 412 900",
         explicit: false,
         accent_rgb: [0x1E, 0xD7, 0x60],
     },
@@ -300,7 +300,7 @@ pub const SAMPLE_TRACKS: [TvTrackItem; GRID_COUNT] = [
         artist: "Bonobo, O'Flynn",
         album: "Fragments",
         duration_secs: 217,
-        plays: "24,108,330",
+        plays: "24 108 330",
         explicit: false,
         accent_rgb: [0x3B, 0x82, 0xF6],
     },
@@ -309,7 +309,7 @@ pub const SAMPLE_TRACKS: [TvTrackItem; GRID_COUNT] = [
         artist: "Bonobo, Jamila Woods",
         album: "Fragments",
         duration_secs: 291,
-        plays: "19,554,120",
+        plays: "19 554 120",
         explicit: true,
         accent_rgb: [0xA8, 0x55, 0xF7],
     },
@@ -318,7 +318,7 @@ pub const SAMPLE_TRACKS: [TvTrackItem; GRID_COUNT] = [
         artist: "Bonobo, Jordan Rakei",
         album: "Fragments",
         duration_secs: 254,
-        plays: "16,890,410",
+        plays: "16 890 410",
         explicit: false,
         accent_rgb: [0x14, 0xB8, 0xA6],
     },
@@ -327,7 +327,7 @@ pub const SAMPLE_TRACKS: [TvTrackItem; GRID_COUNT] = [
         artist: "Floating Points",
         album: "Cascade",
         duration_secs: 328,
-        plays: "14,205,700",
+        plays: "14 205 700",
         explicit: false,
         accent_rgb: [0xF5, 0x9E, 0x0B],
     },
@@ -336,7 +336,7 @@ pub const SAMPLE_TRACKS: [TvTrackItem; GRID_COUNT] = [
         artist: "Jon Hopkins",
         album: "Singularity",
         duration_secs: 365,
-        plays: "21,740,050",
+        plays: "21 740 050",
         explicit: false,
         accent_rgb: [0xEC, 0x48, 0x99],
     },
@@ -345,7 +345,7 @@ pub const SAMPLE_TRACKS: [TvTrackItem; GRID_COUNT] = [
         artist: "Four Tet",
         album: "Three",
         duration_secs: 199,
-        plays: "11,330,220",
+        plays: "11 330 220",
         explicit: false,
         accent_rgb: [0x10, 0xB9, 0x81],
     },
@@ -354,7 +354,7 @@ pub const SAMPLE_TRACKS: [TvTrackItem; GRID_COUNT] = [
         artist: "Bonobo, Joji",
         album: "Fragments",
         duration_secs: 236,
-        plays: "42,910,880",
+        plays: "42 910 880",
         explicit: true,
         accent_rgb: [0x63, 0x66, 0xF1],
     },
@@ -583,11 +583,12 @@ impl TvUiState {
             TvAction::Up => match self.focus {
                 TvFocusId::RailHome => self.focus = TvFocusId::TopBack,
                 TvFocusId::RailSearch => self.focus = TvFocusId::RailHome,
-                TvFocusId::RailChipPlaylists
-                | TvFocusId::RailChipAlbums
-                | TvFocusId::RailChipArtists => self.focus = TvFocusId::RailSearch,
-                TvFocusId::RailChipPodcasts => self.focus = TvFocusId::RailChipPlaylists,
-                TvFocusId::RailLibItem(0) => self.focus = TvFocusId::RailChipPodcasts,
+                TvFocusId::RailChipPlaylists | TvFocusId::RailChipAlbums => {
+                    self.focus = TvFocusId::RailSearch;
+                }
+                TvFocusId::RailChipArtists => self.focus = TvFocusId::RailChipPlaylists,
+                TvFocusId::RailChipPodcasts => self.focus = TvFocusId::RailChipAlbums,
+                TvFocusId::RailLibItem(0) => self.focus = TvFocusId::RailChipArtists,
                 TvFocusId::RailLibItem(i) => self.focus = TvFocusId::RailLibItem(i - 1),
                 TvFocusId::GridCard(idx) => {
                     let row = idx / GRID_COLS as u8;
@@ -612,10 +613,11 @@ impl TvUiState {
             TvAction::Down => match self.focus {
                 TvFocusId::RailHome => self.focus = TvFocusId::RailSearch,
                 TvFocusId::RailSearch => self.focus = TvFocusId::RailChipPlaylists,
-                TvFocusId::RailChipPlaylists
-                | TvFocusId::RailChipAlbums
-                | TvFocusId::RailChipArtists => self.focus = TvFocusId::RailChipPodcasts,
-                TvFocusId::RailChipPodcasts => self.focus = TvFocusId::RailLibItem(0),
+                TvFocusId::RailChipPlaylists => self.focus = TvFocusId::RailChipArtists,
+                TvFocusId::RailChipAlbums => self.focus = TvFocusId::RailChipPodcasts,
+                TvFocusId::RailChipArtists | TvFocusId::RailChipPodcasts => {
+                    self.focus = TvFocusId::RailLibItem(0);
+                }
                 TvFocusId::RailLibItem(i) if (i as usize) + 1 < LIB_ITEM_COUNT => {
                     self.focus = TvFocusId::RailLibItem(i + 1);
                 }
@@ -634,7 +636,7 @@ impl TvUiState {
             },
             TvAction::Left => match self.focus {
                 TvFocusId::RailChipAlbums => self.focus = TvFocusId::RailChipPlaylists,
-                TvFocusId::RailChipArtists => self.focus = TvFocusId::RailChipAlbums,
+                TvFocusId::RailChipPodcasts => self.focus = TvFocusId::RailChipArtists,
                 TvFocusId::TopBack => self.focus = TvFocusId::RailHome,
                 TvFocusId::TopForward => self.focus = TvFocusId::TopBack,
                 TvFocusId::TopSearch => self.focus = TvFocusId::TopForward,
@@ -655,8 +657,8 @@ impl TvUiState {
             TvAction::Right => match self.focus {
                 TvFocusId::RailHome | TvFocusId::RailSearch => self.focus = TvFocusId::GridCard(0),
                 TvFocusId::RailChipPlaylists => self.focus = TvFocusId::RailChipAlbums,
-                TvFocusId::RailChipAlbums => self.focus = TvFocusId::RailChipArtists,
-                TvFocusId::RailChipArtists => self.focus = TvFocusId::GridCard(0),
+                TvFocusId::RailChipAlbums => self.focus = TvFocusId::GridCard(0),
+                TvFocusId::RailChipArtists => self.focus = TvFocusId::RailChipPodcasts,
                 TvFocusId::RailChipPodcasts => self.focus = TvFocusId::GridCard(4),
                 TvFocusId::RailLibItem(i) => {
                     self.focus = TvFocusId::GridCard(if i < 4 { 0 } else { 4 });
@@ -1230,13 +1232,8 @@ fn render_original_sidebar(
 
     // Top block: Home & Search (NO Spotifast logo).
     for (idx, (id, icon, label, target_page)) in [
-        (TvFocusId::RailHome, Icon::House, "Home", TvPage::Home),
-        (
-            TvFocusId::RailSearch,
-            Icon::Search,
-            "Search",
-            TvPage::Search,
-        ),
+        (TvFocusId::RailHome, Icon::House, "Главная", TvPage::Home),
+        (TvFocusId::RailSearch, Icon::Search, "Поиск", TvPage::Search),
     ]
     .iter()
     .enumerate()
@@ -1291,7 +1288,7 @@ fn render_original_sidebar(
     ui.painter().text(
         Pos2::new(rect.left() + pad_x + 34.0, lib_y),
         Align2::LEFT_CENTER,
-        "Library",
+        "Медиатека",
         theme::semibold(14.5),
         palette.text,
     );
@@ -1306,26 +1303,20 @@ fn render_original_sidebar(
         theme::paint_icon(ui, *ic, r, 14.0, palette.secondary);
     }
 
-    // Filter chips: Row 1 (Playlists, Albums, Artists), Row 2 (Podcasts).
+    // Filter chips in 2x2 rows so Cyrillic labels never clip or overlap.
     let chip_row1_y = lib_y + 22.0;
     let chips_r1 = [
         (
             TvFocusId::RailChipPlaylists,
             LibraryChip::Playlists,
-            "Playlists",
-            68.0,
+            "Плейлисты",
+            88.0,
         ),
         (
             TvFocusId::RailChipAlbums,
             LibraryChip::Albums,
-            "Albums",
-            62.0,
-        ),
-        (
-            TvFocusId::RailChipArtists,
-            LibraryChip::Artists,
-            "Artists",
-            58.0,
+            "Альбомы",
+            76.0,
         ),
     ];
     let mut cx = rect.left() + pad_x;
@@ -1354,45 +1345,58 @@ fn render_original_sidebar(
                 palette.text
             },
         );
-        cx += w + 6.0;
+        cx += w + 8.0;
     }
 
     let chip_row2_y = chip_row1_y + 30.0;
-    let pod_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + pad_x, chip_row2_y),
-        Vec2::new(70.0, 24.0),
-    );
-    let pod_focused = !state.player_open && state.focus == TvFocusId::RailChipPodcasts;
-    let pod_selected = state.library_chip == LibraryChip::Podcasts;
-    ui.painter().rect_filled(
-        pod_rect,
-        CornerRadius::same(12),
-        if pod_selected {
+    let chips_r2 = [
+        (
+            TvFocusId::RailChipArtists,
+            LibraryChip::Artists,
+            "Исполнители",
+            98.0,
+        ),
+        (
+            TvFocusId::RailChipPodcasts,
+            LibraryChip::Podcasts,
+            "Подкасты",
+            80.0,
+        ),
+    ];
+    let mut cx2 = rect.left() + pad_x;
+    for (id, chip, label, w) in chips_r2 {
+        let chip_rect = Rect::from_min_size(Pos2::new(cx2, chip_row2_y), Vec2::new(w, 24.0));
+        let focused = !state.player_open && state.focus == id;
+        let selected = state.library_chip == chip;
+        let fill = if selected {
             palette.text
-        } else if pod_focused {
+        } else if focused {
             palette.surface_hover
         } else {
             palette.surface
-        },
-    );
-    paint_focus_ring(ui.painter(), pod_rect, CornerRadius::same(12), pod_focused);
-    ui.painter().text(
-        pod_rect.center(),
-        Align2::CENTER_CENTER,
-        "Podcasts",
-        theme::medium(12.0),
-        if pod_selected {
-            palette.window
-        } else {
-            palette.text
-        },
-    );
+        };
+        ui.painter()
+            .rect_filled(chip_rect, CornerRadius::same(12), fill);
+        paint_focus_ring(ui.painter(), chip_rect, CornerRadius::same(12), focused);
+        ui.painter().text(
+            chip_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            theme::medium(12.0),
+            if selected {
+                palette.window
+            } else {
+                palette.text
+            },
+        );
+        cx2 += w + 8.0;
+    }
 
-    // Sort pill: "v Recently played".
+    // Sort pill: "v Недавние".
     let sort_y = chip_row2_y + 32.0;
     let sort_rect = Rect::from_min_size(
         Pos2::new(rect.left() + pad_x, sort_y),
-        Vec2::new(124.0, 24.0),
+        Vec2::new(108.0, 24.0),
     );
     ui.painter()
         .rect_filled(sort_rect, CornerRadius::same(12), palette.surface);
@@ -1404,7 +1408,7 @@ fn render_original_sidebar(
     ui.painter().text(
         Pos2::new(sort_rect.left() + 26.0, sort_rect.center().y),
         Align2::LEFT_CENTER,
-        "Recently played",
+        "Недавние",
         theme::medium(12.0),
         palette.text,
     );
@@ -1544,7 +1548,7 @@ fn render_top_bar(
         if state.page == TvPage::Search {
             "Bonobo"
         } else {
-            "Search Spotifast…"
+            "Поиск в Spotifast..."
         },
         theme::regular(13.5),
         if state.page == TvPage::Search || search_focused {
@@ -1670,7 +1674,7 @@ fn render_player_droplet_tab(
     ui.painter().text(
         Pos2::new(rect.right() - 14.0, rect.center().y),
         Align2::RIGHT_CENTER,
-        "OK ↗",
+        "ОК ↗",
         theme::semibold(12.0),
         if focused {
             TV_FOCUS_GREEN
@@ -1690,12 +1694,12 @@ fn render_page_home(
     ui.painter().text(
         rect.min,
         Align2::LEFT_TOP,
-        "Good evening",
+        "Добрый вечер",
         theme::bold(26.0),
         palette.text,
     );
 
-    // 2x4 horizontal quick-access tiles (Liked Songs first, matching screenshot.png).
+    // 2x4 horizontal quick-access tiles (Любимые треки first, matching screenshot.png).
     let tiles_top = rect.top() + 42.0;
     let tile_gap_x = 14.0;
     let tile_gap_y = 12.0;
@@ -1745,12 +1749,12 @@ fn render_page_home(
         );
     }
 
-    // "Made for you" section with large square album cards.
+    // "Для вас" section with large square album cards.
     let made_top = tiles_top + tile_h * 2.0 + tile_gap_y + 28.0;
     ui.painter().text(
         Pos2::new(rect.left(), made_top),
         Align2::LEFT_TOP,
-        "Made for you",
+        "Для вас",
         theme::bold(20.0),
         palette.text,
     );
@@ -1760,27 +1764,11 @@ fn render_page_home(
     let card_w = (rect.width() - card_gap * 4.0) / 5.0;
     let card_h = (rect.bottom() - cards_top).max(160.0);
     let made_items = [
-        (
-            "Discover Weekly",
-            "Your weekly mixtape of fresh music.",
-            1usize,
-        ),
-        (
-            "Release Radar",
-            "Catch all the latest music from artists you follow.",
-            5,
-        ),
-        (
-            "Daily Mix 1",
-            "Bonobo, Floating Points, Four Tet and more",
-            0,
-        ),
-        ("Daily Mix 2", "Jon Hopkins, Nils Frahm, Khruangbin", 3),
-        (
-            "Late Night Focus",
-            "Deep electronic & ambient study flow.",
-            2,
-        ),
+        ("Discover Weekly", "Еженедельный микс музыки", 1usize),
+        ("Release Radar", "Новые релизы артистов", 5),
+        ("Daily Mix 1", "Bonobo, Floating Points и др.", 0),
+        ("Daily Mix 2", "Jon Hopkins, Nils Frahm", 3),
+        ("Late Night Focus", "Электроника и эмбиент", 2),
     ];
     for (idx, (title, sub, cover_idx)) in made_items.iter().enumerate() {
         let card_rect = Rect::from_min_size(
@@ -1836,7 +1824,7 @@ fn render_page_playlist(
     ui.painter().text(
         Pos2::new(meta_x, rect.top() + 22.0),
         Align2::LEFT_TOP,
-        "PLAYLIST",
+        "ПЛЕЙЛИСТ",
         theme::semibold(12.0),
         TV_FOCUS_GREEN,
     );
@@ -1850,27 +1838,27 @@ fn render_page_playlist(
     ui.painter().text(
         Pos2::new(meta_x, rect.top() + 88.0),
         Align2::LEFT_TOP,
-        "Carmine · 8 songs · 33 min · 48 kHz Hi-Fi",
+        "Carmine · 8 треков · 33 мин · 48 кГц Hi-Fi",
         theme::regular(14.0),
         palette.secondary,
     );
 
-    // Action pills: Play, Shuffle, Like.
+    // Action pills: Слушать, Перемешать, Нравится.
     let btn_y = rect.top() + 122.0;
-    let play_rect = Rect::from_min_size(Pos2::new(meta_x, btn_y), Vec2::new(104.0, 36.0));
+    let play_rect = Rect::from_min_size(Pos2::new(meta_x, btn_y), Vec2::new(112.0, 36.0));
     ui.painter()
         .rect_filled(play_rect, CornerRadius::same(18), TV_FOCUS_GREEN);
     ui.painter().text(
         play_rect.center(),
         Align2::CENTER_CENTER,
-        "▶  Play",
+        "▶  Слушать",
         theme::semibold(14.0),
         Color32::from_rgb(0x0A, 0x14, 0x0E),
     );
-    for (i, label) in ["Shuffle", "Like"].iter().enumerate() {
+    for (i, label) in ["Перемешать", "Нравится"].iter().enumerate() {
         let r = Rect::from_min_size(
-            Pos2::new(play_rect.right() + 12.0 + i as f32 * 98.0, btn_y),
-            Vec2::new(88.0, 36.0),
+            Pos2::new(play_rect.right() + 12.0 + i as f32 * 120.0, btn_y),
+            Vec2::new(110.0, 36.0),
         );
         ui.painter()
             .rect_filled(r, CornerRadius::same(18), palette.surface);
@@ -1895,21 +1883,21 @@ fn render_page_playlist(
     ui.painter().text(
         Pos2::new(rect.left() + 56.0, table_top),
         Align2::LEFT_TOP,
-        "Title",
+        "Название",
         theme::medium(12.5),
         palette.dim,
     );
     ui.painter().text(
         Pos2::new(rect.left() + 430.0, table_top),
         Align2::LEFT_TOP,
-        "Album",
+        "Альбом",
         theme::medium(12.5),
         palette.dim,
     );
     ui.painter().text(
         Pos2::new(rect.right() - 24.0, table_top),
         Align2::RIGHT_TOP,
-        "Duration",
+        "Время",
         theme::medium(12.5),
         palette.dim,
     );
@@ -2024,7 +2012,7 @@ fn render_page_album(
     ui.painter().text(
         Pos2::new(meta_x, rect.top() + 22.0),
         Align2::LEFT_TOP,
-        "ALBUM",
+        "АЛЬБОМ",
         theme::semibold(12.0),
         Color32::from_rgb(0x60, 0xA5, 0xFA),
     );
@@ -2038,19 +2026,23 @@ fn render_page_album(
     ui.painter().text(
         Pos2::new(meta_x, rect.top() + 88.0),
         Align2::LEFT_TOP,
-        "Bonobo · 2022 · 12 songs · 49 min",
+        "Bonobo · 2022 · 12 треков · 49 мин",
         theme::regular(14.5),
         palette.secondary,
     );
 
     let btn_y = rect.top() + 122.0;
-    for (i, (label, primary)) in [("▶  Play", true), ("Save", false), ("Artist", false)]
-        .iter()
-        .enumerate()
+    for (i, (label, primary)) in [
+        ("▶  Слушать", true),
+        ("Сохранить", false),
+        ("Исполнитель", false),
+    ]
+    .iter()
+    .enumerate()
     {
         let r = Rect::from_min_size(
-            Pos2::new(meta_x + i as f32 * 104.0, btn_y),
-            Vec2::new(94.0, 36.0),
+            Pos2::new(meta_x + i as f32 * 126.0, btn_y),
+            Vec2::new(116.0, 36.0),
         );
         ui.painter().rect_filled(
             r,
@@ -2177,7 +2169,7 @@ fn render_page_artist(
     ui.painter().text(
         Pos2::new(meta_x, rect.top() + 24.0),
         Align2::LEFT_TOP,
-        "✓  VERIFIED ARTIST",
+        "✓  ПОДТВЕРЖДЁННЫЙ ИСПОЛНИТЕЛЬ",
         theme::semibold(12.5),
         Color32::from_rgb(0x60, 0xA5, 0xFA),
     );
@@ -2191,25 +2183,27 @@ fn render_page_artist(
     ui.painter().text(
         Pos2::new(meta_x, rect.top() + 92.0),
         Align2::LEFT_TOP,
-        "4,820,410 monthly listeners",
+        "4 820 410 слушателей за месяц",
         theme::regular(14.5),
         palette.secondary,
     );
 
-    let play_rect =
-        Rect::from_min_size(Pos2::new(meta_x, rect.top() + 124.0), Vec2::new(98.0, 34.0));
+    let play_rect = Rect::from_min_size(
+        Pos2::new(meta_x, rect.top() + 124.0),
+        Vec2::new(114.0, 34.0),
+    );
     ui.painter()
         .rect_filled(play_rect, CornerRadius::same(17), TV_FOCUS_GREEN);
     ui.painter().text(
         play_rect.center(),
         Align2::CENTER_CENTER,
-        "▶  Play",
+        "▶  Слушать",
         theme::semibold(13.5),
         Color32::from_rgb(0x0A, 0x14, 0x0E),
     );
     let follow_rect = Rect::from_min_size(
         Pos2::new(play_rect.right() + 12.0, rect.top() + 124.0),
-        Vec2::new(94.0, 34.0),
+        Vec2::new(110.0, 34.0),
     );
     ui.painter().rect_stroke(
         follow_rect,
@@ -2220,17 +2214,17 @@ fn render_page_artist(
     ui.painter().text(
         follow_rect.center(),
         Align2::CENTER_CENTER,
-        "Following",
+        "Подписаны",
         theme::medium(13.0),
         palette.text,
     );
 
-    // Popular (5 tracks).
+    // Популярные треки (4 tracks).
     let pop_top = hero_rect.bottom() + 14.0;
     ui.painter().text(
         Pos2::new(rect.left(), pop_top),
         Align2::LEFT_TOP,
-        "Popular",
+        "Популярные треки",
         theme::bold(18.0),
         palette.text,
     );
@@ -2285,12 +2279,12 @@ fn render_page_artist(
         );
     }
 
-    // Discography (4 album cards).
+    // Дискография (4 album cards).
     let disc_top = pop_top + 196.0;
     ui.painter().text(
         Pos2::new(rect.left(), disc_top),
         Align2::LEFT_TOP,
-        "Discography",
+        "Дискография",
         theme::bold(18.0),
         palette.text,
     );
@@ -2298,10 +2292,10 @@ fn render_page_artist(
     let card_w = (rect.width() - card_gap * 3.0) / 4.0;
     let card_h = (rect.bottom() - disc_top - 30.0).max(110.0);
     for (idx, (title, year, cover_idx)) in [
-        ("Fragments", "2022 · Album", 1usize),
-        ("Migration", "2017 · Album", 2),
-        ("The North Borders", "2013 · Album", 4),
-        ("Black Sands", "2010 · Album", 6),
+        ("Fragments", "2022 · Альбом", 1usize),
+        ("Migration", "2017 · Альбом", 2),
+        ("The North Borders", "2013 · Альбом", 4),
+        ("Black Sands", "2010 · Альбом", 6),
     ]
     .iter()
     .enumerate()
@@ -2349,12 +2343,17 @@ fn render_page_search(
 ) {
     // Filter chips.
     let mut cx = rect.left();
-    for (idx, chip) in ["All", "Songs", "Artists", "Albums", "Playlists"]
-        .iter()
-        .enumerate()
+    for (idx, (chip, w)) in [
+        ("Все", 62.0),
+        ("Треки", 78.0),
+        ("Исполнители", 114.0),
+        ("Альбомы", 92.0),
+        ("Плейлисты", 104.0),
+    ]
+    .iter()
+    .enumerate()
     {
-        let w = 78.0;
-        let r = Rect::from_min_size(Pos2::new(cx, rect.top()), Vec2::new(w, 28.0));
+        let r = Rect::from_min_size(Pos2::new(cx, rect.top()), Vec2::new(*w, 28.0));
         let selected = idx == 0;
         ui.painter().rect_filled(
             r,
@@ -2376,16 +2375,16 @@ fn render_page_search(
                 palette.text
             },
         );
-        cx += w + 10.0;
+        cx += *w + 10.0;
     }
 
-    // Left: Top result; Right: Songs.
+    // Left: Лучший результат; Right: Треки.
     let split_top = rect.top() + 44.0;
     let top_w = 340.0;
     ui.painter().text(
         Pos2::new(rect.left(), split_top),
         Align2::LEFT_TOP,
-        "Top result",
+        "Лучший результат",
         theme::bold(19.0),
         palette.text,
     );
@@ -2412,7 +2411,7 @@ fn render_page_search(
     ui.painter().text(
         Pos2::new(top_card.left() + 18.0, avatar.bottom() + 48.0),
         Align2::LEFT_TOP,
-        "Artist · 4.8M monthly listeners",
+        "Исполнитель · 4,8 млн слушателей",
         theme::regular(13.5),
         palette.secondary,
     );
@@ -2421,7 +2420,7 @@ fn render_page_search(
     ui.painter().text(
         Pos2::new(songs_x, split_top),
         Align2::LEFT_TOP,
-        "Songs",
+        "Треки",
         theme::bold(19.0),
         palette.text,
     );
@@ -2465,12 +2464,12 @@ fn render_page_search(
         );
     }
 
-    // Bottom: Browse genres / albums.
+    // Bottom: Жанры и альбомы.
     let browse_top = top_card.bottom() + 26.0;
     ui.painter().text(
         Pos2::new(rect.left(), browse_top),
         Align2::LEFT_TOP,
-        "Browse genres & albums",
+        "Жанры и альбомы",
         theme::bold(19.0),
         palette.text,
     );
@@ -2478,10 +2477,10 @@ fn render_page_search(
     let card_w = (rect.width() - card_gap * 3.0) / 4.0;
     let card_h = (rect.bottom() - browse_top - 34.0).max(100.0);
     for (idx, (title, rgb)) in [
-        ("Electronic", [0x14, 0xB8, 0xA6]),
-        ("Ambient Focus", [0x63, 0x66, 0xF1]),
-        ("Downtempo", [0xA8, 0x55, 0xF7]),
-        ("Live Sessions", [0xF5, 0x9E, 0x0B]),
+        ("Электроника", [0x14, 0xB8, 0xA6]),
+        ("Эмбиент и фокус", [0x63, 0x66, 0xF1]),
+        ("Даунтемпо", [0xA8, 0x55, 0xF7]),
+        ("Живые сессии", [0xF5, 0x9E, 0x0B]),
     ]
     .iter()
     .enumerate()
@@ -2518,7 +2517,7 @@ fn render_page_library(
     ui.painter().text(
         rect.min,
         Align2::LEFT_TOP,
-        "Your Library",
+        "Медиатека",
         theme::bold(26.0),
         palette.text,
     );
@@ -2589,20 +2588,20 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState,
     ui.painter().text(
         rect.min,
         Align2::LEFT_TOP,
-        "Settings",
+        "Настройки",
         theme::bold(26.0),
         palette.text,
     );
 
     let body_top = rect.top() + 46.0;
-    let cat_w = 230.0;
+    let cat_w = 240.0;
     let categories = [
-        "Playback",
-        "Audio & EQ",
-        "Display & TV",
-        "Account & QR",
-        "Storage",
-        "About",
+        "Воспроизведение",
+        "Аудио и эквалайзер",
+        "Экран и ТВ",
+        "Аккаунт и QR",
+        "Хранилище",
+        "О приложении",
     ];
     for (idx, cat) in categories.iter().enumerate() {
         let r = Rect::from_min_size(
@@ -2640,26 +2639,30 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState,
     ui.painter()
         .rect_filled(detail_rect, CornerRadius::same(14), palette.surface);
     let rows = [
-        ("Audio Output", "SDL2 / PulseAudio 48 kHz s16le", true),
+        ("Аудиовывод", "SDL2 / PulseAudio 48 кГц s16le", true),
         (
-            "0% CPU on Pause",
-            "ON — Stream pauses immediately when idle",
+            "0% ЦП на паузе",
+            "ВКЛ — Поток мгновенно ставится на паузу в простое",
             true,
         ),
         (
             "ARMv7 NEON f32 + FTZ",
-            "ON — Hardware denormal flush-to-zero",
+            "ВКЛ — Аппаратное обнуление денормалей",
             true,
         ),
         (
-            "10-Band Equalizer",
-            "Flat · Custom TV acoustic profile",
+            "10-полосный эквалайзер",
+            "Ровный · Акустический профиль ТВ",
             false,
         ),
-        ("Volume Normalization", "ON — -14 LUFS replay gain", true),
         (
-            "Hardware GLES 2.0",
-            "u16 Mesh Split · Max Texture 2048 px",
+            "Нормализация громкости",
+            "ВКЛ — Выравнивание −14 LUFS",
+            true,
+        ),
+        (
+            "Аппаратный GLES 2.0",
+            "Разбиение мешей u16 · Текстуры до 2048 px",
             true,
         ),
     ];
@@ -2688,8 +2691,8 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState,
             palette.secondary,
         );
         let pill = Rect::from_center_size(
-            Pos2::new(row_rect.right() - 42.0, row_rect.center().y),
-            Vec2::new(52.0, 26.0),
+            Pos2::new(row_rect.right() - 46.0, row_rect.center().y),
+            Vec2::new(60.0, 26.0),
         );
         ui.painter().rect_filled(
             pill,
@@ -2703,7 +2706,7 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState,
         ui.painter().text(
             pill.center(),
             Align2::CENTER_CENTER,
-            if *on { "ON" } else { "OFF" },
+            if *on { "ВКЛ" } else { "ВЫКЛ" },
             theme::bold(11.5),
             if *on {
                 Color32::from_rgb(0x0A, 0x14, 0x0E)
@@ -2748,8 +2751,8 @@ fn render_player_sheet(
         ),
     );
 
-    let cover_size = (inner.height() * 0.44).clamp(180.0, 280.0);
-    let hero_y = inner.top() + 18.0;
+    let cover_size = (inner.height() * 0.38).clamp(170.0, 244.0);
+    let hero_y = inner.top() + 6.0;
     let cover_rect = Rect::from_min_size(
         Pos2::new(inner.left() + 24.0, hero_y),
         Vec2::splat(cover_size),
@@ -2763,21 +2766,21 @@ fn render_player_sheet(
 
     let meta_left = cover_rect.right() + 40.0;
     ui.painter().text(
-        Pos2::new(meta_left, hero_y + 24.0),
+        Pos2::new(meta_left, hero_y + 16.0),
         Align2::LEFT_TOP,
-        "NOW PLAYING · LG WEBOS 3.5",
+        "СЕЙЧАС ИГРАЕТ · LG WEBOS 3.5",
         theme::semibold(13.0),
         TV_FOCUS_GREEN,
     );
     ui.painter().text(
-        Pos2::new(meta_left, hero_y + 52.0),
+        Pos2::new(meta_left, hero_y + 44.0),
         Align2::LEFT_TOP,
         track.title,
         theme::bold(34.0),
         palette.text,
     );
     ui.painter().text(
-        Pos2::new(meta_left, hero_y + 102.0),
+        Pos2::new(meta_left, hero_y + 92.0),
         Align2::LEFT_TOP,
         format!("{} · {}", track.artist, track.album),
         theme::regular(19.0),
@@ -2785,7 +2788,7 @@ fn render_player_sheet(
     );
 
     let badge_rect =
-        Rect::from_min_size(Pos2::new(meta_left, hero_y + 148.0), Vec2::new(260.0, 32.0));
+        Rect::from_min_size(Pos2::new(meta_left, hero_y + 138.0), Vec2::new(260.0, 32.0));
     ui.painter().rect_filled(
         badge_rect,
         CornerRadius::same(16),
@@ -2794,13 +2797,13 @@ fn render_player_sheet(
     ui.painter().text(
         badge_rect.center(),
         Align2::CENTER_CENTER,
-        "48 kHz s16le · ARMv7 NEON",
+        "48 кГц s16le · ARMv7 NEON",
         theme::medium(13.5),
         palette.text,
     );
 
-    // Row 0: Full-width SeekBar.
-    let seek_y = cover_rect.bottom() + 42.0;
+    // Row 0: Full-width SeekBar (compactly below cover).
+    let seek_y = cover_rect.bottom() + 28.0;
     let seek_focused = state.focus == TvFocusId::PlayerSeekBar;
     let bar_rect = Rect::from_min_size(
         Pos2::new(inner.left() + 24.0, seek_y),
@@ -2846,8 +2849,8 @@ fn render_player_sheet(
         palette.secondary,
     );
 
-    // Row 1: 5 Transport Buttons.
-    let row1_y = seek_y + 70.0;
+    // Row 1: 5 Transport Buttons — positioned well below the progress bar.
+    let row1_y = (inner.bottom() - 150.0).max(seek_y + 124.0);
     let transport = [
         (
             TvFocusId::PlayerShuffle,
@@ -2901,8 +2904,8 @@ fn render_player_sheet(
         theme::paint_icon(ui, *icon, rect, icon_size, fg);
     }
 
-    // Row 2: 5 Action Buttons.
-    let row2_y = row1_y + 72.0;
+    // Row 2: 5 Action Buttons — comfortably near the bottom, far from the progress bar.
+    let row2_y = (row1_y + 98.0).min(inner.bottom() - 28.0);
     let actions = [
         (
             TvFocusId::PlayerLike,
