@@ -129,6 +129,7 @@ jobs:
             python3 \
             libc6-armel-cross \
             libgcc-s1-armel-cross \
+            glslang-tools \
             qemu-user \
             xz-utils
           npm install -g @webos-tools/cli@3.2.6

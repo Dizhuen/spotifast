@@ -7,6 +7,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::{Duration, Instant};
 
 use glow::HasContext as _;
@@ -180,6 +181,118 @@ impl Drop for Sdl2Api {
             }
         }
     }
+}
+
+static REAL_GL_SHADER_SOURCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static REAL_GL_TEX_IMAGE_2D: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+type GlShaderSourceFn =
+    unsafe extern "C" fn(shader: u32, count: i32, string: *const *const c_char, length: *const i32);
+type GlTexImage2DFn = unsafe extern "C" fn(
+    target: u32,
+    level: i32,
+    internalformat: i32,
+    width: i32,
+    height: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    pixels: *const c_void,
+);
+
+/// Sanitizes GLSL ES 1.00 shader source for ARM Mali-400 MP's preprocessor, which
+/// does not short-circuit `#if defined(X) && X == 1` and fails with
+/// `P0001: Error parsing constant expression` when `GL_FRAGMENT_PRECISION_HIGH`
+/// is undefined.
+pub fn sanitize_gles100_shader_for_mali400(src: &str) -> String {
+    src.replace(
+        "#if defined(GL_FRAGMENT_PRECISION_HIGH) && GL_FRAGMENT_PRECISION_HIGH == 1",
+        "#ifdef GL_FRAGMENT_PRECISION_HIGH",
+    )
+}
+
+unsafe extern "C" fn webos_gl_shader_source(
+    shader: u32,
+    count: i32,
+    string: *const *const c_char,
+    length: *const i32,
+) {
+    let raw = REAL_GL_SHADER_SOURCE.load(Ordering::SeqCst);
+    if raw.is_null() {
+        return;
+    }
+    let real_fn: GlShaderSourceFn = unsafe { std::mem::transmute(raw) };
+    if count <= 0 || string.is_null() {
+        unsafe { real_fn(shader, count, string, length) };
+        return;
+    }
+    let mut combined = String::new();
+    for i in 0..(count as usize) {
+        let s_ptr = unsafe { *string.add(i) };
+        if s_ptr.is_null() {
+            continue;
+        }
+        let len = if length.is_null() {
+            -1
+        } else {
+            unsafe { *length.add(i) }
+        };
+        let chunk = if len >= 0 {
+            let slice = unsafe { std::slice::from_raw_parts(s_ptr.cast::<u8>(), len as usize) };
+            String::from_utf8_lossy(slice)
+        } else {
+            unsafe { CStr::from_ptr(s_ptr) }.to_string_lossy()
+        };
+        combined.push_str(&chunk);
+    }
+    let sanitized = sanitize_gles100_shader_for_mali400(&combined);
+    if let Ok(c_sanitized) = CString::new(sanitized) {
+        let ptr = c_sanitized.as_ptr();
+        let c_len = c_sanitized.as_bytes().len() as i32;
+        unsafe { real_fn(shader, 1, &ptr, &c_len) };
+    } else {
+        unsafe { real_fn(shader, count, string, length) };
+    }
+}
+
+/// Translates ES 3.0 sized internal formats (`GL_RGBA8` / `GL_SRGB8_ALPHA8`) emitted
+/// by `egui_glow` into `format` (`GL_RGBA`) as required by OpenGL ES 2.0 spec 3.7.1.
+unsafe extern "C" fn webos_gl_tex_image_2d(
+    target: u32,
+    level: i32,
+    internalformat: i32,
+    width: i32,
+    height: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    pixels: *const c_void,
+) {
+    let raw = REAL_GL_TEX_IMAGE_2D.load(Ordering::SeqCst);
+    if raw.is_null() {
+        return;
+    }
+    let real_fn: GlTexImage2DFn = unsafe { std::mem::transmute(raw) };
+    const GL_RGBA8: i32 = 0x8058;
+    const GL_SRGB8_ALPHA8: i32 = 0x8C43;
+    let fixed_internal = if internalformat == GL_RGBA8 || internalformat == GL_SRGB8_ALPHA8 {
+        format as i32
+    } else {
+        internalformat
+    };
+    unsafe {
+        real_fn(
+            target,
+            level,
+            fixed_internal,
+            width,
+            height,
+            border,
+            format,
+            ty,
+            pixels,
+        )
+    };
 }
 
 struct GlesLib {
@@ -531,19 +644,27 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     let gles_lib = GlesLib::load().map_err(std::io::Error::other)?;
 
     log_server::set_checkpoint(7);
+    let is_gles2 = negotiated.0 == 2;
     let gl = Arc::new(unsafe {
         glow::Context::from_loader_function(|name| {
             let Ok(cname) = CString::new(name) else {
                 return std::ptr::null();
             };
-            let ptr = gles_lib.symbol(&cname);
-            if !ptr.is_null() {
-                return ptr;
+            let mut ptr = gles_lib.symbol(&cname);
+            if ptr.is_null()
+                && let Some(get_proc) = sdl.gl_get_proc_address
+            {
+                ptr = get_proc(cname.as_ptr());
             }
-            if let Some(get_proc) = sdl.gl_get_proc_address {
-                return get_proc(cname.as_ptr());
+            if !ptr.is_null() && name == "glShaderSource" {
+                REAL_GL_SHADER_SOURCE.store(ptr.cast_mut(), Ordering::SeqCst);
+                return webos_gl_shader_source as *const () as *const c_void;
             }
-            std::ptr::null()
+            if !ptr.is_null() && is_gles2 && name == "glTexImage2D" {
+                REAL_GL_TEX_IMAGE_2D.store(ptr.cast_mut(), Ordering::SeqCst);
+                return webos_gl_tex_image_2d as *const () as *const c_void;
+            }
+            ptr
         })
     });
 
@@ -554,6 +675,7 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
         renderer: unsafe { gl.get_parameter_string(glow::RENDERER) },
     };
     let gl_version = unsafe { gl.get_parameter_string(glow::VERSION) };
+    let gl_exts = unsafe { gl.get_parameter_string(glow::EXTENSIONS) };
     log_server::push_log(
         "INFO",
         &format!(
@@ -561,6 +683,7 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
             caps.gl_es_version.0, caps.gl_es_version.1, caps.vendor, caps.renderer, gl_version
         ),
     );
+    log_server::push_log("INFO", &format!("GL_EXTENSIONS: {gl_exts}"));
 
     log_server::set_checkpoint(9);
     let mut painter = egui_glow::Painter::new(Arc::clone(&gl), "", None, false)
