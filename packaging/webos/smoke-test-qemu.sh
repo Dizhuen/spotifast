@@ -301,6 +301,7 @@ void glDeleteBuffers(int32_t n, const uint32_t *b) { (void)n;(void)b; }
 void glGenTextures(int32_t n, uint32_t *tex) { for (int32_t i = 0; i < n; i++) tex[i] = next_id++; }
 void glBindTexture(uint32_t t, uint32_t id) { (void)t;(void)id; }
 void glTexParameteri(uint32_t t, uint32_t p, int32_t v) { (void)t;(void)p;(void)v; }
+void glGenerateMipmap(uint32_t target) { (void)target; }
 void glTexImage2D(uint32_t t, int32_t l, int32_t internalformat, int32_t w, int32_t h, int32_t b, uint32_t format, uint32_t ty, const void *p) {
     (void)t;(void)l;(void)w;(void)h;(void)b;(void)ty;(void)p;
     if (internalformat != (int32_t)format) {

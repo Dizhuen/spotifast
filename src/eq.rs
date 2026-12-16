@@ -23,6 +23,72 @@ const FLAT: f32 = 0.05;
 /// combined response meet them; a guard, not a target.
 const SOLVED_LIMIT: f64 = 36.0;
 
+/// Flushes subnormal `f32` values to `+0.0` so IIR filters never stall on
+/// denormalized floats on any CPU architecture.
+#[inline]
+pub fn flush_denormal_f32(x: f32) -> f32 {
+    if x.abs() < 1e-20 { 0.0 } else { x }
+}
+
+/// RAII guard enabling hardware Flush-to-Zero (`FZ`, bit 24) and Default-NaN
+/// (`DN`, bit 25) in ARMv7 VFP/NEON `FPSCR`, restoring the previous register
+/// value on drop. No-op on other architectures.
+///
+/// Uses `all(target_arch = "arm", target_os = "linux", feature = "webos")` rather
+/// than `target_feature = "vfp2"` because `rustc` does not expose `vfp2`/`vfp3`/`neon`
+/// in `cfg(target_feature)` on `armv7-unknown-linux-gnueabi`, while
+/// `.cargo/config.toml` guarantees `-C target-feature=+neon,+vfp3,-soft-float`
+/// for webOS ARMv7 builds.
+#[derive(Debug)]
+pub struct ScopedFlushToZero {
+    #[cfg(all(target_arch = "arm", target_os = "linux", feature = "webos"))]
+    prev_fpscr: u32,
+}
+
+impl ScopedFlushToZero {
+    #[inline]
+    pub fn enter() -> Self {
+        #[cfg(all(target_arch = "arm", target_os = "linux", feature = "webos"))]
+        {
+            let prev: u32;
+            unsafe {
+                core::arch::asm!(
+                    "vmrs {}, fpscr",
+                    out(reg) prev,
+                    options(nomem, nostack, preserves_flags),
+                );
+                let next = prev | (1 << 24) | (1 << 25);
+                if next != prev {
+                    core::arch::asm!(
+                        "vmsr fpscr, {}",
+                        in(reg) next,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+            }
+            Self { prev_fpscr: prev }
+        }
+        #[cfg(not(all(target_arch = "arm", target_os = "linux", feature = "webos")))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for ScopedFlushToZero {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(all(target_arch = "arm", target_os = "linux", feature = "webos"))]
+        unsafe {
+            core::arch::asm!(
+                "vmsr fpscr, {}",
+                in(reg) self.prev_fpscr,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+}
+
 /// Equalizer, preamp, balance, and mono settings.
 ///
 /// Balance and mono apply even when the equalizer is off.
@@ -413,6 +479,49 @@ impl Biquad {
     }
 }
 
+/// Single-precision biquad filter for ARMv7 NEON / `f32` audio paths.
+/// Coefficients are solved in `f64` for filter accuracy, then narrowed to `f32`.
+#[derive(Clone, Copy, Debug, Default)]
+struct BiquadF32 {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl From<&Biquad> for BiquadF32 {
+    fn from(filter: &Biquad) -> Self {
+        Self {
+            b0: filter.b0 as f32,
+            b1: filter.b1 as f32,
+            b2: filter.b2 as f32,
+            a1: filter.a1 as f32,
+            a2: filter.a2 as f32,
+            ..Self::default()
+        }
+    }
+}
+
+impl BiquadF32 {
+    #[inline]
+    fn run(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        let y = flush_denormal_f32(y);
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
 /// The filters on the player's thread, rebuilt when the settings change.
 pub struct Processor {
     sample_rate: f64,
@@ -420,7 +529,9 @@ pub struct Processor {
     applied: EqSettings,
     /// One chain per channel; a band at flat is left out of the chain.
     chains: Vec<Vec<Biquad>>,
+    chains_f32: Vec<Vec<BiquadF32>>,
     gain: f64,
+    gain_f32: f32,
 }
 
 impl Processor {
@@ -435,7 +546,9 @@ impl Processor {
             shared,
             applied: EqSettings::default(),
             chains: vec![Vec::new(); NUM_CHANNELS as usize],
+            chains_f32: vec![Vec::new(); NUM_CHANNELS as usize],
             gain: 1.0,
+            gain_f32: 1.0,
         };
         processor.rebuild();
         processor
@@ -444,13 +557,25 @@ impl Processor {
     fn rebuild(&mut self) {
         let settings = self.applied;
         self.gain = 10f64.powf(f64::from(settings.preamp_db) / 20.0);
+        self.gain_f32 = self.gain as f32;
         self.chains =
             vec![chain_at_rate(&settings.bands_db, self.sample_rate); NUM_CHANNELS as usize];
+        self.chains_f32 = self
+            .chains
+            .iter()
+            .map(|chain| chain.iter().map(BiquadF32::from).collect())
+            .collect();
     }
 
     /// Discards the previous signal without changing the filter settings.
     pub fn reset(&mut self) {
         for filter in self.chains.iter_mut().flatten() {
+            filter.x1 = 0.0;
+            filter.x2 = 0.0;
+            filter.y1 = 0.0;
+            filter.y2 = 0.0;
+        }
+        for filter in self.chains_f32.iter_mut().flatten() {
             filter.x1 = 0.0;
             filter.x2 = 0.0;
             filter.y1 = 0.0;
@@ -462,6 +587,13 @@ impl Processor {
     pub fn process(&mut self, samples: &mut [f64]) {
         self.sync();
         self.apply(samples);
+    }
+
+    /// Runs interleaved stereo `f32` samples through the equalizer in place
+    /// with hardware/software Flush-to-Zero protection.
+    pub fn process_f32(&mut self, samples: &mut [f32]) {
+        self.sync();
+        self.apply_f32(samples);
     }
 
     /// Takes up the shared settings. Locks and may allocate, so a realtime
@@ -518,6 +650,60 @@ impl Processor {
                 // three notches down, and holding it back here would take
                 // that away for good. See `vis::Tapped`.
                 *sample *= gain;
+            }
+        }
+    }
+
+    /// `process_f32` with the settings as they stand. No lock, no allocation.
+    pub fn apply_f32(&mut self, samples: &mut [f32]) {
+        let _ftz = ScopedFlushToZero::enter();
+        let shaping = self.applied.on && !(self.chains_f32[0].is_empty() && self.gain_f32 == 1.0);
+        let gains_f64 = self.applied.channel_gains();
+        let gains = [gains_f64[0] as f32, gains_f64[1] as f32];
+        let placing = self.applied.mono || gains != [1.0, 1.0];
+        if !shaping && !placing {
+            return;
+        }
+        if self.chains_f32.len() == 2 {
+            let (left_chain, right_chain) = self.chains_f32.split_at_mut(1);
+            let left_chain = &mut left_chain[0];
+            let right_chain = &mut right_chain[0];
+            for frame in samples.as_chunks_mut::<2>().0 {
+                let mut l = frame[0];
+                let mut r = frame[1];
+                if shaping {
+                    l *= self.gain_f32;
+                    for filter in left_chain.iter_mut() {
+                        l = filter.run(l);
+                    }
+                    r *= self.gain_f32;
+                    for filter in right_chain.iter_mut() {
+                        r = filter.run(r);
+                    }
+                }
+                if self.applied.mono {
+                    let middle = (l + r) * 0.5;
+                    l = middle;
+                    r = middle;
+                }
+                frame[0] = l * gains[0];
+                frame[1] = r * gains[1];
+            }
+        } else {
+            let channels = self.chains_f32.len();
+            for frame in samples.chunks_exact_mut(channels) {
+                if shaping {
+                    for (sample, chain) in frame.iter_mut().zip(self.chains_f32.iter_mut()) {
+                        let mut y = *sample * self.gain_f32;
+                        for filter in chain.iter_mut() {
+                            y = filter.run(y);
+                        }
+                        *sample = y;
+                    }
+                }
+                for (sample, gain) in frame.iter_mut().zip(gains) {
+                    *sample *= gain;
+                }
             }
         }
     }
@@ -716,6 +902,130 @@ mod tests {
                 preset.bands_db.iter().all(|band| band.abs() <= RANGE_DB),
                 "{} leaves the range",
                 preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn flush_denormal_zeroes_subnormals_and_preserves_normal_samples() {
+        assert_eq!(flush_denormal_f32(1e-38_f32), 0.0);
+        assert_eq!(flush_denormal_f32(-1e-38_f32), 0.0);
+        assert_eq!(flush_denormal_f32(1e-21_f32), 0.0);
+        assert_eq!(flush_denormal_f32(0.0_f32), 0.0);
+        assert_eq!(flush_denormal_f32(1e-6_f32), 1e-6_f32);
+        assert_eq!(flush_denormal_f32(-0.5_f32), -0.5_f32);
+
+        let _ftz = ScopedFlushToZero::enter();
+        let mut biquad =
+            BiquadF32::from(&Biquad::peaking(1000.0, 1.0, 6.0, f64::from(SAMPLE_RATE)));
+        biquad.y1 = 1e-38_f32;
+        biquad.y2 = -1e-38_f32;
+        let out = biquad.run(0.0);
+        assert_eq!(out, 0.0);
+    }
+
+    #[test]
+    fn process_f32_matches_f64_across_presets_balance_and_mono() {
+        let mut signal_f64 = Vec::with_capacity(4096 * 2);
+        for i in 0..4096 {
+            let t = i as f64 / f64::from(SAMPLE_RATE);
+            let l = 0.25 * (std::f64::consts::TAU * 120.0 * t).sin()
+                + 0.15 * (std::f64::consts::TAU * 3500.0 * t).sin();
+            let r = 0.20 * (std::f64::consts::TAU * 440.0 * t).sin()
+                + 0.10 * (std::f64::consts::TAU * 10_000.0 * t).sin();
+            signal_f64.push(l);
+            signal_f64.push(r);
+        }
+        let signal_f32: Vec<f32> = signal_f64.iter().map(|&s| s as f32).collect();
+
+        for (name, settings) in [
+            (
+                "Rock",
+                EqSettings {
+                    on: true,
+                    preamp_db: 2.0,
+                    bands_db: PRESETS
+                        .iter()
+                        .find(|p| p.name == "Rock")
+                        .expect("Rock preset")
+                        .bands_db,
+                    balance: 0.0,
+                    mono: false,
+                },
+            ),
+            (
+                "Full Bass",
+                EqSettings {
+                    on: true,
+                    preamp_db: -3.0,
+                    bands_db: PRESETS
+                        .iter()
+                        .find(|p| p.name == "Full Bass")
+                        .expect("Full Bass preset")
+                        .bands_db,
+                    balance: 0.0,
+                    mono: false,
+                },
+            ),
+            (
+                "Balance",
+                EqSettings {
+                    on: true,
+                    preamp_db: 1.5,
+                    bands_db: PRESETS[1].bands_db,
+                    balance: -0.45,
+                    mono: false,
+                },
+            ),
+            (
+                "Mono",
+                EqSettings {
+                    on: true,
+                    preamp_db: 0.0,
+                    bands_db: PRESETS
+                        .iter()
+                        .find(|p| p.name == "Rock")
+                        .expect("Rock preset")
+                        .bands_db,
+                    balance: 0.25,
+                    mono: true,
+                },
+            ),
+        ] {
+            let eq64 = shared();
+            *eq64.lock().unwrap() = settings;
+            let mut proc64 = Processor::new(eq64);
+
+            let eq32 = shared();
+            *eq32.lock().unwrap() = settings;
+            let mut proc32 = Processor::new(eq32);
+
+            let mut out64 = signal_f64.clone();
+            let mut out32 = signal_f32.clone();
+            proc64.process(&mut out64);
+            proc32.process_f32(&mut out32);
+
+            let max_diff = out64
+                .iter()
+                .zip(out32.iter())
+                .map(|(&a, &b)| (a - f64::from(b)).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_diff < 0.01,
+                "{name}: f32 vs f64 max sample diff {max_diff} >= 0.01"
+            );
+
+            let rms64 = rms(&out64[2048..]);
+            let rms32 = (out32[2048..]
+                .iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>()
+                / (out32.len() - 2048) as f64)
+                .sqrt();
+            let db_diff = (20.0 * (rms32 / rms64).log10()).abs();
+            assert!(
+                db_diff < 0.05,
+                "{name}: f32 vs f64 RMS diff {db_diff:.4} dB >= 0.05 dB"
             );
         }
     }

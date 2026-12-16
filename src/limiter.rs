@@ -124,6 +124,100 @@ impl Limiter {
     }
 }
 
+#[inline]
+fn to_db_f32(linear: f32) -> f32 {
+    20.0 * linear.max(1e-12).log10()
+}
+
+#[inline]
+fn from_db_f32(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+#[inline]
+fn reduction_db_f32(over_db: f32) -> f32 {
+    const HALF_KNEE: f32 = (KNEE_DB / 2.0) as f32;
+    const TWO_KNEE: f32 = (2.0 * KNEE_DB) as f32;
+    if over_db <= -HALF_KNEE {
+        0.0
+    } else if over_db >= HALF_KNEE {
+        over_db
+    } else {
+        let above = over_db + HALF_KNEE;
+        above * above / TWO_KNEE
+    }
+}
+
+/// Single-precision look-ahead soft-knee limiter for ARMv7 NEON / `f32` paths.
+/// Uses [`crate::eq::ScopedFlushToZero`] and zero-allocation `VecDeque<[f32; 2]>`.
+pub struct LimiterF32 {
+    gain: f32,
+    attack: f32,
+    release: f32,
+    held: std::collections::VecDeque<[f32; 2]>,
+}
+
+impl LimiterF32 {
+    pub fn new(sample_rate: f32) -> Self {
+        let rate_f64 = f64::from(sample_rate.max(1.0));
+        let lookahead = ((LOOKAHEAD_MS / 1000.0 * rate_f64).round() as usize).max(1);
+        let mut held = std::collections::VecDeque::with_capacity(lookahead + 1);
+        held.resize(lookahead, [0.0; 2]);
+        Self {
+            gain: 1.0,
+            attack: coefficient(ATTACK_MS, rate_f64) as f32,
+            release: coefficient(RELEASE_MS, rate_f64) as f32,
+            held,
+        }
+    }
+
+    /// Forgets the signal, as a new limiter would start, without allocating.
+    pub fn reset(&mut self) {
+        self.gain = 1.0;
+        self.held.iter_mut().for_each(|frame| *frame = [0.0; 2]);
+    }
+
+    /// Limits interleaved stereo `f32` `frames` to `full_scale`.
+    pub fn process_f32(&mut self, frames: &mut [f32], full_scale: f32) {
+        let _ftz = crate::eq::ScopedFlushToZero::enter();
+        if !(full_scale.is_finite() && full_scale > 0.0) {
+            return;
+        }
+        let threshold_db = to_db_f32(full_scale) + THRESHOLD_DB as f32;
+        let ceiling = full_scale;
+        let (chunks, remainder) = frames.as_chunks_mut::<2>();
+        for frame in chunks {
+            let peak = frame[0].abs().max(frame[1].abs());
+            let target = from_db_f32(-reduction_db_f32(to_db_f32(peak) - threshold_db));
+            let coeff = if target < self.gain {
+                self.attack
+            } else {
+                self.release
+            };
+            self.gain = crate::eq::flush_denormal_f32(self.gain + (target - self.gain) * coeff);
+
+            self.held.push_back([frame[0], frame[1]]);
+            let due = self.held.pop_front().unwrap_or([0.0; 2]);
+            frame[0] = (due[0] * self.gain).clamp(-ceiling, ceiling);
+            frame[1] = (due[1] * self.gain).clamp(-ceiling, ceiling);
+        }
+        if !remainder.is_empty() {
+            let peak = remainder[0].abs();
+            let target = from_db_f32(-reduction_db_f32(to_db_f32(peak) - threshold_db));
+            let coeff = if target < self.gain {
+                self.attack
+            } else {
+                self.release
+            };
+            self.gain = crate::eq::flush_denormal_f32(self.gain + (target - self.gain) * coeff);
+
+            self.held.push_back([remainder[0], 0.0]);
+            let due = self.held.pop_front().unwrap_or([0.0; 2]);
+            remainder[0] = (due[0] * self.gain).clamp(-ceiling, ceiling);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +346,53 @@ mod tests {
             limiter.process(&mut samples, 1.0);
             assert_eq!(samples.len(), before, "a block of {frames} frames");
         }
+    }
+
+    #[test]
+    fn limiter_f32_matches_f64_on_quiet_transient_and_settled() {
+        // 1. Quiet signal below knee passes untouched.
+        let mut lim64 = Limiter::new(RATE);
+        let mut lim32 = LimiterF32::new(RATE as f32);
+        let mut quiet64 = tone(0.5, DELAY * 2);
+        let mut quiet32: Vec<f32> = quiet64.iter().map(|&s| s as f32).collect();
+        lim64.process(&mut quiet64, 1.0);
+        lim32.process_f32(&mut quiet32, 1.0);
+        for (&a, &b) in quiet64[DELAY * 2..].iter().zip(quiet32[DELAY * 2..].iter()) {
+            assert!((a - f64::from(b)).abs() < 1e-6);
+        }
+
+        // 2. Sudden transient (4.0) after silence.
+        lim64 = Limiter::new(RATE);
+        lim32.reset();
+        let mut trans64 = tone(0.0, DELAY);
+        trans64.extend(tone(4.0, DELAY * 2));
+        let mut trans32: Vec<f32> = trans64.iter().map(|&s| s as f32).collect();
+        lim64.process(&mut trans64, 1.0);
+        lim32.process_f32(&mut trans32, 1.0);
+        let peak64 = peak(&trans64);
+        let peak32 = trans32.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        let db_diff_trans = (20.0 * (f64::from(peak32) / peak64).log10()).abs();
+        assert!(
+            db_diff_trans < 0.05,
+            "transient peak diff {db_diff_trans:.5} dB >= 0.05 dB (f64={peak64}, f32={peak32})"
+        );
+        assert!(peak32 <= 1.0);
+
+        // 3. Sustained 4.0 signal settles at -1 dBFS within 0.05 dB of f64.
+        lim64 = Limiter::new(RATE);
+        lim32.reset();
+        let mut sus64 = tone(4.0, 44_100);
+        let mut sus32: Vec<f32> = sus64.iter().map(|&s| s as f32).collect();
+        lim64.process(&mut sus64, 1.0);
+        lim32.process_f32(&mut sus32, 1.0);
+        let settled64 = peak(&sus64[80_000..]);
+        let settled32 = sus32[80_000..].iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        let db_diff_settled = (20.0 * (f64::from(settled32) / settled64).log10()).abs();
+        assert!(
+            db_diff_settled < 0.05,
+            "settled diff {db_diff_settled:.5} dB >= 0.05 dB (f64={settled64}, f32={settled32})"
+        );
+        let wanted = from_db(THRESHOLD_DB);
+        assert!((f64::from(settled32) - wanted).abs() < 0.01);
     }
 }

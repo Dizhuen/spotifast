@@ -156,11 +156,11 @@
       "id": "audio-dsp",
       "name": "Audio Engine (librespot) & DSP",
       "audit_status": "done",
-      "port_status": "not_started",
+      "port_status": "done",
       "blockers_p0": 2,
       "blockers_p1": 0,
       "parity_items_total": 14,
-      "parity_items_done": 0,
+      "parity_items_done": 14,
       "upstream_files": [
         "src/player.rs",
         "src/sink.rs",
@@ -171,7 +171,7 @@
         "src/local_tags.rs"
       ],
       "doc": "04-adaptation-architecture-plan.md",
-      "summary": "WebOsAudioOutput поверх SDL2/PulseAudio 48kHz s16le (0% CPU на паузе), ресемплинг 44.1->48kHz, f32 + FTZ оптимизация EQ и лимитера под ARMv7 NEON.",
+      "summary": "Lock-free SPSC WebOsAudioOutput/WebOsAudioSink поверх SDL2/PulseAudio 48 kHz s16le (quantum 512..=2048, 0% CPU на паузе через SDL_PauseAudioDevice), TransportFade, backpressure, ресемплинг 44.1->48 kHz и f32 + ARMv7 FPSCR Flush-to-Zero тракт в eq.rs и limiter.rs.",
       "blocker_ids": [
         "WOS-AUD-03",
         "WOS-AUD-04"
@@ -488,18 +488,18 @@
     {
       "id": "phase-3",
       "name": "Фаза 3: Audio (SDL2/PulseAudio 48kHz) & ARMv7 DSP",
-      "status": "not_started",
+      "status": "done",
       "goal": "Обеспечить стабильное воспроизведение librespot с 0% CPU на паузе и оптимизированным EQ/Limiter.",
       "checklist": [
         {
           "id": "p3-1",
-          "text": "Реализовать WebOsAudioOutput в src/sink.rs (s16le 48kHz, quantum 1024-2048, pause=0% CPU)",
-          "done": false
+          "text": "Реализовать WebOsAudioOutput/WebOsAudioSink в src/platform/webos/audio.rs (lock-free SPSC, 48kHz s16le, quantum 512..=2048, pause=0% CPU) — Critic PASS",
+          "done": true
         },
         {
           "id": "p3-2",
-          "text": "Внедрить f32 + FPSCR Flush-to-Zero тракт в src/eq.rs и src/limiter.rs",
-          "done": false
+          "text": "Внедрить f32 + ARMv7 FPSCR Flush-to-Zero тракт в src/eq.rs и src/limiter.rs без поломки f64 API — Critic PASS",
+          "done": true
         }
       ]
     },
@@ -630,5 +630,20 @@
       "idle_cpu_percent": 3.92
     },
     "critic_gates_passed": "5/5 Chunks PASS + End-to-End Graphics Loop Stability Audit PASS"
+  },
+  "phase3_verification": {
+    "status": "PASS",
+    "date": "2026-12-16",
+    "modules": [
+      "src/platform/webos/audio.rs",
+      "src/eq.rs",
+      "src/limiter.rs"
+    ],
+    "audio_format": "48000 Hz, AUDIO_S16LSB (s16le), 2 channels, quantum 1024 (clamp 512..=2048)",
+    "spsc_ring_capacity_samples": 131072,
+    "pause_cpu_guarantee": "SDL_PauseAudioDevice(dev_id, 1) on init & stop/pause (0% CPU)",
+    "dsp_path": "f32 BiquadF32 + LimiterF32 + ScopedFlushToZero (ARMv7 vmrs/vmsr fpscr FZ+DN under target_arch=arm, target_os=linux, feature=webos)",
+    "unit_tests_passed": "26/26 (19 eq/limiter + 7 audio)",
+    "critic_gates_passed": "2/2 Chunks PASS"
   }
 }
