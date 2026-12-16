@@ -127,6 +127,8 @@ jobs:
             file \
             pkg-config \
             python3 \
+            libc6-armel-cross \
+            libgcc-s1-armel-cross \
             qemu-user \
             xz-utils
           npm install -g @webos-tools/cli@3.2.6
@@ -217,7 +219,7 @@ jobs:
         run: |
           set -euo pipefail
           source packaging/webos/webos-env.sh
-          bash packaging/webos/smoke-test-qemu.sh target/armv7-unknown-linux-gnueabi/release/spotifast
+          QEMU_SYSROOT=/usr/arm-linux-gnueabi bash packaging/webos/smoke-test-qemu.sh target/armv7-unknown-linux-gnueabi/release/spotifast
 
       - name: Package .ipk via ares-package and verify contents
         env:

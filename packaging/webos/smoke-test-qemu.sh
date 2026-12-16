@@ -15,7 +15,7 @@
 set -euo pipefail
 
 BINARY="${1:?Usage: $0 <path-to-armv7-spotifast>}"
-SYSROOT="${WEBOS_SYSROOT:?WEBOS_SYSROOT must be set (source packaging/webos/webos-env.sh)}"
+SYSROOT="${QEMU_SYSROOT:-${WEBOS_SYSROOT:?WEBOS_SYSROOT must be set (source packaging/webos/webos-env.sh)}}"
 CC_BIN="${WEBOS_CC:-arm-webos-linux-gnueabi-gcc}"
 
 if ! command -v qemu-arm >/dev/null 2>&1; then
