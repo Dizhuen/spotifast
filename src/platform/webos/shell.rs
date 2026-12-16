@@ -1,8 +1,9 @@
 //! LG webOS 3.5 SDL2 + OpenGL ES shell and `egui_glow` event loop.
 //!
-//! Dynamically loads `libSDL2-2.0.so.0` via `dlopen`/`dlsym` so host `--all-features`
-//! builds and tests do not require SDL2 at link time, while on webOS 3.5 the
-//! bundled `lib/libSDL2-2.0.so.0` (or system SDL2) is loaded at runtime.
+//! Dynamically loads LG webOS 3.5's native `/usr/lib/libSDL2-2.0.so.0` and
+//! `libGLESv2.so.2` via `dlopen`/`dlsym` (resolving core GLES2 symbols from
+//! `libGLESv2.so.2` first because EGL 1.4 `eglGetProcAddress` returns NULL
+//! for core GLES2 functions on Mali-450/T820).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Arc;
@@ -120,9 +121,9 @@ pub fn webos_sdl_hints() -> [(&'static str, &'static str); 3] {
     ]
 }
 
-/// Preferred OpenGL ES context versions in fallback order: ES 3.0 then ES 2.0.
+/// OpenGL ES context versions in fallback order: ES 2.0 first (guaranteed on Mali-450/T820 webOS 3.5).
 pub fn gles_fallback_order() -> [(u8, u8); 2] {
-    [(3, 0), (2, 0)]
+    [(2, 0), (3, 0)]
 }
 
 type SdlInitFn = unsafe extern "C" fn(flags: u32) -> c_int;
@@ -160,15 +161,15 @@ struct Sdl2Api {
     destroy_window: SdlDestroyWindowFn,
     gl_create_context: SdlGlCreateContextFn,
     gl_delete_context: SdlGlDeleteContextFn,
-    gl_set_swap_interval: SdlGlSetSwapIntervalFn,
+    gl_set_swap_interval: Option<SdlGlSetSwapIntervalFn>,
     gl_swap_window: SdlGlSwapWindowFn,
-    gl_get_proc_address: SdlGlGetProcAddressFn,
-    get_window_size: SdlGetWindowSizeFn,
+    gl_get_proc_address: Option<SdlGlGetProcAddressFn>,
+    get_window_size: Option<SdlGetWindowSizeFn>,
     poll_event: SdlPollEventFn,
-    wait_event_timeout: SdlWaitEventTimeoutFn,
-    push_event: SdlPushEventFn,
-    register_events: SdlRegisterEventsFn,
-    get_error: SdlGetErrorFn,
+    wait_event_timeout: Option<SdlWaitEventTimeoutFn>,
+    push_event: Option<SdlPushEventFn>,
+    register_events: Option<SdlRegisterEventsFn>,
+    get_error: Option<SdlGetErrorFn>,
 }
 
 impl Drop for Sdl2Api {
@@ -176,6 +177,54 @@ impl Drop for Sdl2Api {
         unsafe {
             if !self.lib.is_null() {
                 libc::dlclose(self.lib);
+            }
+        }
+    }
+}
+
+struct GlesLib {
+    handle: *mut c_void,
+}
+
+impl GlesLib {
+    fn load() -> Result<Self, String> {
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(override_path) = std::env::var("SPOTIFAST_GLES_PATH")
+            && !override_path.trim().is_empty()
+        {
+            names.push(override_path);
+        }
+        names.extend([
+            "libGLESv2.so.2".to_string(),
+            "libGLESv2.so".to_string(),
+            "/usr/lib/libGLESv2.so.2".to_string(),
+        ]);
+        for name in names {
+            let Ok(cname) = CString::new(name.as_str()) else {
+                continue;
+            };
+            unsafe {
+                let _ = libc::dlerror();
+                let handle = libc::dlopen(cname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if !handle.is_null() {
+                    log_server::push_log("INFO", &format!("Loaded GLES library: {name}"));
+                    return Ok(Self { handle });
+                }
+            }
+        }
+        Err(format!("unable to load libGLESv2.so.2: {}", last_dlerror()))
+    }
+
+    fn symbol(&self, cname: &CStr) -> *const c_void {
+        unsafe { libc::dlsym(self.handle, cname.as_ptr()).cast_const() }
+    }
+}
+
+impl Drop for GlesLib {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                libc::dlclose(self.handle);
             }
         }
     }
@@ -213,6 +262,16 @@ impl Sdl2Api {
                     std::mem::transmute::<*mut c_void, $ty>(ptr)
                 }};
             }
+            macro_rules! opt_sym {
+                ($name:literal, $ty:ty) => {{
+                    let ptr = libc::dlsym(lib, $name.as_ptr());
+                    if ptr.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*mut c_void, $ty>(ptr))
+                    }
+                }};
+            }
             Ok(Self {
                 lib,
                 init: sym!(c"SDL_Init", SdlInitFn),
@@ -223,22 +282,25 @@ impl Sdl2Api {
                 destroy_window: sym!(c"SDL_DestroyWindow", SdlDestroyWindowFn),
                 gl_create_context: sym!(c"SDL_GL_CreateContext", SdlGlCreateContextFn),
                 gl_delete_context: sym!(c"SDL_GL_DeleteContext", SdlGlDeleteContextFn),
-                gl_set_swap_interval: sym!(c"SDL_GL_SetSwapInterval", SdlGlSetSwapIntervalFn),
+                gl_set_swap_interval: opt_sym!(c"SDL_GL_SetSwapInterval", SdlGlSetSwapIntervalFn),
                 gl_swap_window: sym!(c"SDL_GL_SwapWindow", SdlGlSwapWindowFn),
-                gl_get_proc_address: sym!(c"SDL_GL_GetProcAddress", SdlGlGetProcAddressFn),
-                get_window_size: sym!(c"SDL_GetWindowSize", SdlGetWindowSizeFn),
+                gl_get_proc_address: opt_sym!(c"SDL_GL_GetProcAddress", SdlGlGetProcAddressFn),
+                get_window_size: opt_sym!(c"SDL_GetWindowSize", SdlGetWindowSizeFn),
                 poll_event: sym!(c"SDL_PollEvent", SdlPollEventFn),
-                wait_event_timeout: sym!(c"SDL_WaitEventTimeout", SdlWaitEventTimeoutFn),
-                push_event: sym!(c"SDL_PushEvent", SdlPushEventFn),
-                register_events: sym!(c"SDL_RegisterEvents", SdlRegisterEventsFn),
-                get_error: sym!(c"SDL_GetError", SdlGetErrorFn),
+                wait_event_timeout: opt_sym!(c"SDL_WaitEventTimeout", SdlWaitEventTimeoutFn),
+                push_event: opt_sym!(c"SDL_PushEvent", SdlPushEventFn),
+                register_events: opt_sym!(c"SDL_RegisterEvents", SdlRegisterEventsFn),
+                get_error: opt_sym!(c"SDL_GetError", SdlGetErrorFn),
             })
         }
     }
 
     fn last_error(&self) -> String {
+        let Some(get_err) = self.get_error else {
+            return String::new();
+        };
         unsafe {
-            let ptr = (self.get_error)();
+            let ptr = get_err();
             if ptr.is_null() {
                 String::new()
             } else {
@@ -251,7 +313,7 @@ impl Sdl2Api {
 /// Wakes the SDL2 event loop from background threads.
 #[derive(Clone)]
 pub struct SdlWaker {
-    push_event: SdlPushEventFn,
+    push_event: Option<SdlPushEventFn>,
     user_event_type: u32,
 }
 
@@ -260,10 +322,12 @@ unsafe impl Sync for SdlWaker {}
 
 impl SdlWaker {
     pub fn wake(&self) {
-        let mut ev = SdlEvent { padding: [0u8; 64] };
-        ev.r#type = self.user_event_type;
-        unsafe {
-            let _ = (self.push_event)(&mut ev);
+        if let Some(push_fn) = self.push_event {
+            let mut ev = SdlEvent { padding: [0u8; 64] };
+            ev.r#type = self.user_event_type;
+            unsafe {
+                let _ = push_fn(&mut ev);
+            }
         }
     }
 }
@@ -281,13 +345,32 @@ fn configure_webos_wayland_env() {
     }
 }
 
+fn sdl2_candidate_paths() -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Ok(override_path) = std::env::var("SPOTIFAST_SDL2_PATH")
+        && !override_path.trim().is_empty()
+    {
+        candidates.push(override_path);
+    }
+    candidates.extend([
+        "/usr/lib/libSDL2-2.0.so.0".to_string(),
+        "/usr/lib/libSDL2.so".to_string(),
+        "libSDL2-2.0.so.0".to_string(),
+        "libSDL2.so".to_string(),
+    ]);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("lib/libSDL2-2.0.so.0").display().to_string());
+    }
+    candidates
+}
+
 /// Entrypoint for the LG webOS 3.5 fullscreen `egui_glow` shell.
-///
-/// Starts the LAN HTTP diagnostic log server on port `8787` before any SDL2/EGL
-/// call and keeps it alive on fatal startup errors so logs can be read from a browser.
 pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
     configure_webos_wayland_env();
     log_server::start();
+    log_server::set_checkpoint(0);
     log_server::set_status("initializing_sdl2");
 
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_webos_inner)) {
@@ -312,29 +395,12 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn sdl2_candidate_paths() -> Vec<String> {
-    // Prefer LG webOS 3.5's native system SDL2 first: it is built against the TV's
-    // wl_webos_shell + libwayland-egl stack, whereas buildroot-nc4's bundled SDL2
-    // reports "wayland not available" on stock webOS 3.5 firmware.
-    let mut candidates = vec![
-        "/usr/lib/libSDL2-2.0.so.0".to_string(),
-        "/usr/lib/libSDL2.so".to_string(),
-        "libSDL2-2.0.so.0".to_string(),
-        "libSDL2.so".to_string(),
-    ];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("lib/libSDL2-2.0.so.0").display().to_string());
-    }
-    candidates
-}
-
 fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     let mut sdl_opt: Option<Sdl2Api> = None;
     let mut init_errors: Vec<String> = Vec::new();
 
     for cand in sdl2_candidate_paths() {
+        log_server::set_checkpoint(1);
         let api = match Sdl2Api::load_from_path(&cand) {
             Ok(a) => {
                 log_server::push_log("INFO", &format!("Loaded SDL2 from: {cand}"));
@@ -346,6 +412,8 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
+
+        log_server::set_checkpoint(2);
         for (k, v) in webos_sdl_hints() {
             let ck = CString::new(k)?;
             let cv = CString::new(v)?;
@@ -353,6 +421,8 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                 (api.set_hint)(ck.as_ptr(), cv.as_ptr());
             }
         }
+
+        log_server::set_checkpoint(3);
         log_server::push_log(
             "INFO",
             &format!("Calling SDL_Init(SDL_INIT_VIDEO) on {cand}..."),
@@ -383,6 +453,7 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     let mut attempt_errors: Vec<String> = Vec::new();
 
     for (major, minor) in gles_fallback_order() {
+        log_server::set_checkpoint(4);
         log_server::push_log(
             "INFO",
             &format!("Attempting GLES {major}.{minor} window + context (1280x720)..."),
@@ -415,6 +486,7 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
             attempt_errors.push(format!("GLES {major}.{minor} window: {err}"));
             continue;
         }
+        log_server::set_checkpoint(5);
         let ctx = unsafe { (sdl.gl_create_context)(w) };
         if !ctx.is_null() {
             window = w;
@@ -446,20 +518,36 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    unsafe {
-        (sdl.gl_set_swap_interval)(1);
+    if let Some(set_swap) = sdl.gl_set_swap_interval {
+        unsafe {
+            let _ = set_swap(1);
+        }
     }
 
-    log_server::push_log("INFO", "Loading OpenGL ES function pointers via glow...");
+    // Resolve core GLES2 symbols directly from libGLESv2.so.2 first!
+    // On webOS 3.5 (EGL 1.4), SDL_GL_GetProcAddress / eglGetProcAddress returns NULL
+    // for core GLES2 functions like glGetString, which caused an instant SIGSEGV.
+    log_server::set_checkpoint(6);
+    let gles_lib = GlesLib::load().map_err(std::io::Error::other)?;
+
+    log_server::set_checkpoint(7);
     let gl = Arc::new(unsafe {
         glow::Context::from_loader_function(|name| {
             let Ok(cname) = CString::new(name) else {
                 return std::ptr::null();
             };
-            (sdl.gl_get_proc_address)(cname.as_ptr())
+            let ptr = gles_lib.symbol(&cname);
+            if !ptr.is_null() {
+                return ptr;
+            }
+            if let Some(get_proc) = sdl.gl_get_proc_address {
+                return get_proc(cname.as_ptr());
+            }
+            std::ptr::null()
         })
     });
 
+    log_server::set_checkpoint(8);
     let caps = GraphicsCapabilities {
         gl_es_version: negotiated,
         vendor: unsafe { gl.get_parameter_string(glow::VENDOR) },
@@ -474,14 +562,14 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
         ),
     );
 
-    log_server::push_log("INFO", "Initializing egui_glow::Painter...");
+    log_server::set_checkpoint(9);
     let mut painter = egui_glow::Painter::new(Arc::clone(&gl), "", None, false)
         .map_err(|e| std::io::Error::other(format!("egui_glow::Painter::new failed: {e}")))?;
     log_server::push_log("INFO", "egui_glow::Painter initialized successfully");
 
     let egui_ctx = egui::Context::default();
     let power = WebOsPower::new();
-    let user_event_type = unsafe { (sdl.register_events)(1) };
+    let user_event_type = sdl.register_events.map(|f| unsafe { f(1) }).unwrap_or(0);
     let _waker = SdlWaker {
         push_event: sdl.push_event,
         user_event_type,
@@ -492,6 +580,7 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
         log_server::detect_lan_ip(),
         log_server::LOG_SERVER_PORT
     );
+    log_server::set_checkpoint(10);
     log_server::set_status("running");
 
     let start = Instant::now();
@@ -502,7 +591,17 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
 
     while running {
         let wait_ms = if in_background { 250 } else { 16 };
-        if unsafe { (sdl.wait_event_timeout)(&mut ev, wait_ms) } != 0 {
+        let got_event = if let Some(wait_fn) = sdl.wait_event_timeout {
+            unsafe { wait_fn(&mut ev, wait_ms) != 0 }
+        } else {
+            let has = unsafe { (sdl.poll_event)(&mut ev) != 0 };
+            if !has {
+                std::thread::sleep(Duration::from_millis(wait_ms as u64));
+            }
+            has
+        };
+
+        if got_event {
             loop {
                 match unsafe { ev.r#type } {
                     SDL_QUIT | SDL_APP_TERMINATING => running = false,
@@ -565,8 +664,10 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut width = 1280_i32;
         let mut height = 720_i32;
-        unsafe {
-            (sdl.get_window_size)(window, &mut width, &mut height);
+        if let Some(get_size) = sdl.get_window_size {
+            unsafe {
+                get_size(window, &mut width, &mut height);
+            }
         }
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -610,6 +711,8 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
 
     log_server::set_status("shutting_down");
     painter.destroy();
+    drop(gl);
+    drop(gles_lib);
     unsafe {
         (sdl.gl_delete_context)(gl_ctx);
         (sdl.destroy_window)(window);
@@ -636,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn gles_fallback_prefers_3_0_then_2_0() {
-        assert_eq!(gles_fallback_order(), [(3, 0), (2, 0)]);
+    fn gles_fallback_prefers_2_0_then_3_0() {
+        assert_eq!(gles_fallback_order(), [(2, 0), (3, 0)]);
     }
 }

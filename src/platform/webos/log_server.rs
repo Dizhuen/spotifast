@@ -1,45 +1,89 @@
 //! Built-in LAN HTTP diagnostic & log server for LG webOS 3.5.
 //!
 //! Runs on `0.0.0.0:8787` using pure `std::net::TcpListener` (zero extra crates).
-//! Started at the very beginning of `run_webos()` before SDL2/EGL initialization
-//! so startup errors, `dlerror()`, `SDL_GetError()`, and Rust panics can be read
-//! from any browser on the local network at `http://<TV-IP>:8787/`.
+//! Binds synchronously before SDL2/EGL initialization so startup errors,
+//! `dlerror()`, `SDL_GetError()`, Rust panics, AND C-level signals
+//! (`SIGSEGV`/`SIGABRT`/`SIGILL`/`SIGBUS`/`SIGFPE`) can be inspected at
+//! `http://<TV-IP>:8787/`.
 
 use std::collections::VecDeque;
+use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const LOG_SERVER_PORT: u16 = 8787;
+
+fn server_port() -> u16 {
+    std::env::var("SPOTIFAST_LOG_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(LOG_SERVER_PORT)
+}
 const MAX_LOG_LINES: usize = 1000;
 
 struct LogState {
     started_at: Instant,
     status: String,
     fatal_error: Option<String>,
+    previous_crash_log: Option<String>,
     lines: VecDeque<String>,
 }
 
 static STATE: OnceLock<Mutex<LogState>> = OnceLock::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
 static LOGGER: WebOsRingLogger = WebOsRingLogger;
+static CRASH_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static LAST_STEP_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// Numeric checkpoints recorded with `Ordering::SeqCst` so an async-signal-safe
+/// crash handler can report the exact step that triggered `SIGSEGV`/`SIGABRT`.
+pub const STEP_NAMES: &[&str] = &[
+    "0:boot",
+    "1:dlopen_sdl2",
+    "2:sdl_set_hint",
+    "3:sdl_init_video",
+    "4:sdl_create_window",
+    "5:sdl_gl_create_context",
+    "6:dlopen_libglesv2",
+    "7:glow_context_init",
+    "8:gl_get_strings",
+    "9:egui_glow_painter_new",
+    "10:event_loop_running",
+];
+
+pub fn set_checkpoint(step_idx: usize) {
+    LAST_STEP_ID.store(step_idx, Ordering::SeqCst);
+    let label = STEP_NAMES.get(step_idx).copied().unwrap_or("unknown");
+    push_log("STEP", label);
+}
+
+fn crash_log_path() -> std::path::PathBuf {
+    let base = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    std::path::PathBuf::from(base).join("spotifast-last.log")
+}
 
 fn state() -> &'static Mutex<LogState> {
     STATE.get_or_init(|| {
+        let prev = std::fs::read_to_string(crash_log_path())
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         Mutex::new(LogState {
             started_at: Instant::now(),
             status: "starting".to_string(),
             fatal_error: None,
+            previous_crash_log: prev,
             lines: VecDeque::with_capacity(MAX_LOG_LINES),
         })
     })
 }
 
-/// Appends a timestamped line to the in-memory ring buffer (and stderr).
+/// Appends a timestamped line to the in-memory ring buffer, stderr, and `spotifast-last.log`.
 pub fn push_log(level: &str, msg: &str) {
-    let elapsed = {
+    let line = {
         let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
         let secs = guard.started_at.elapsed().as_secs_f64();
         let line = format!("[{secs:8.3}s] [{level}] {msg}");
@@ -49,7 +93,15 @@ pub fn push_log(level: &str, msg: &str) {
         guard.lines.push_back(line.clone());
         line
     };
-    eprintln!("{elapsed}");
+    eprintln!("{line}");
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crash_log_path())
+    {
+        let _ = writeln!(f, "{line}");
+        let _ = f.flush();
+    }
 }
 
 /// Updates the short status banner displayed at the top of `http://<TV-IP>:8787/`.
@@ -99,21 +151,55 @@ impl log::Log for WebOsRingLogger {
     fn flush(&self) {}
 }
 
-/// Initializes the global `log` sink, panic hook, and background HTTP server on `0.0.0.0:8787`.
+/// Async-signal-safe crash handler: records the fatal signal atomically and pauses
+/// the crashing thread so the background HTTP log server remains reachable at `:8787`.
+extern "C" fn crash_signal_handler(sig: libc::c_int) {
+    CRASH_SIGNAL.store(sig, Ordering::SeqCst);
+    let msg = b"\n[FATAL] Caught fatal POSIX signal - keeping HTTP log server alive on :8787\n";
+    unsafe {
+        let _ = libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
+        // Keep the faulting thread paused so the HTTP server thread continues serving logs.
+        loop {
+            libc::sleep(60);
+        }
+    }
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        for sig in [
+            libc::SIGSEGV,
+            libc::SIGABRT,
+            libc::SIGILL,
+            libc::SIGBUS,
+            libc::SIGFPE,
+        ] {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = crash_signal_handler as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Initializes the global `log` sink, panic hook, POSIX signal handlers, and
+/// synchronously binds the HTTP server on `0.0.0.0:8787` before returning.
 pub fn start() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
 
-    // Initialize ring buffer immediately.
+    // Read previous run's log BEFORE truncating spotifast-last.log.
     let _ = state();
+    let _ = std::fs::write(crash_log_path(), b"");
 
-    // Hook standard `log` crate macros into our ring buffer.
     if log::set_logger(&LOGGER).is_ok() {
         log::set_max_level(log::LevelFilter::Debug);
     }
 
-    // Capture Rust panics into the ring buffer before abort/unwind.
+    install_signal_handlers();
+
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let loc = info
@@ -131,18 +217,32 @@ pub fn start() {
         prev_hook(info);
     }));
 
+    let port = server_port();
+    let bind_addr = format!("0.0.0.0:{port}");
     push_log(
         "INFO",
         &format!(
-            "Spotifast webOS diagnostic log server starting on 0.0.0.0:{LOG_SERVER_PORT} (LAN: http://{}:{LOG_SERVER_PORT}/)",
-            detect_lan_ip()
+            "Spotifast webOS diagnostic log server starting on {bind_addr} (LAN: http://{}:{port}/)",
+            detect_lan_ip(),
+            server_port()
         ),
     );
     log_runtime_env();
 
-    let _ = std::thread::Builder::new()
-        .name("webos-log-http".to_string())
-        .spawn(run_server_loop);
+    match TcpListener::bind(&bind_addr) {
+        Ok(listener) => {
+            push_log("INFO", &format!("HTTP log server listening on {bind_addr}"));
+            let _ = std::thread::Builder::new()
+                .name("webos-log-http".to_string())
+                .spawn(move || run_server_loop(listener));
+        }
+        Err(e) => {
+            push_log(
+                "ERROR",
+                &format!("Failed to bind HTTP log server on {bind_addr}: {e}"),
+            );
+        }
+    }
 }
 
 fn log_runtime_env() {
@@ -174,7 +274,7 @@ pub fn hold_on_fatal_error(duration: Duration) {
     push_log(
         "INFO",
         &format!(
-            "Holding process alive for {}s so logs remain readable at http://{}:{LOG_SERVER_PORT}/",
+            "Holding process alive for {}s so logs remain readable at http://{}:{}/",
             duration.as_secs(),
             detect_lan_ip()
         ),
@@ -182,22 +282,7 @@ pub fn hold_on_fatal_error(duration: Duration) {
     std::thread::sleep(duration);
 }
 
-fn run_server_loop() {
-    let bind_addr = format!("0.0.0.0:{LOG_SERVER_PORT}");
-    let listener = match TcpListener::bind(&bind_addr) {
-        Ok(l) => {
-            push_log("INFO", &format!("HTTP log server listening on {bind_addr}"));
-            l
-        }
-        Err(e) => {
-            push_log(
-                "ERROR",
-                &format!("Failed to bind HTTP log server on {bind_addr}: {e}"),
-            );
-            return;
-        }
-    };
-
+fn run_server_loop(listener: TcpListener) {
     for stream in listener.incoming().flatten() {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -241,12 +326,42 @@ fn handle_client(mut stream: TcpStream) {
     let _ = stream.flush();
 }
 
+fn signal_banner_text() -> Option<String> {
+    let sig = CRASH_SIGNAL.load(Ordering::SeqCst);
+    if sig == 0 {
+        return None;
+    }
+    let sig_name = match sig {
+        libc::SIGSEGV => "SIGSEGV (11)",
+        libc::SIGABRT => "SIGABRT (6)",
+        libc::SIGILL => "SIGILL (4)",
+        libc::SIGBUS => "SIGBUS (7)",
+        libc::SIGFPE => "SIGFPE (8)",
+        _ => "SIGNAL",
+    };
+    let step_idx = LAST_STEP_ID.load(Ordering::SeqCst);
+    let step = STEP_NAMES.get(step_idx).copied().unwrap_or("unknown");
+    Some(format!(
+        "FATAL SIGNAL {sig_name} (code={sig}) at checkpoint {step}"
+    ))
+}
+
 fn render_plain_logs() -> String {
     let guard = state().lock().unwrap_or_else(|e| e.into_inner());
     let mut out = String::new();
+    if let Some(sig_msg) = signal_banner_text() {
+        out.push_str(&format!("[CRASH] {sig_msg}\n"));
+    }
     for line in &guard.lines {
         out.push_str(line);
         out.push('\n');
+    }
+    if let Some(prev) = &guard.previous_crash_log {
+        out.push_str("\n=== PREVIOUS RUN LOG ===\n");
+        out.push_str(prev);
+        if !prev.ends_with('\n') {
+            out.push('\n');
+        }
     }
     out
 }
@@ -270,13 +385,17 @@ fn json_escape(s: &str) -> String {
 fn render_status_json() -> String {
     let guard = state().lock().unwrap_or_else(|e| e.into_inner());
     let uptime = guard.started_at.elapsed().as_secs_f64();
-    let fatal = match &guard.fatal_error {
-        Some(f) => format!("\"{}\"", json_escape(f)),
+    let fatal_opt = signal_banner_text().or_else(|| guard.fatal_error.clone());
+    let fatal = match fatal_opt {
+        Some(f) => format!("\"{}\"", json_escape(&f)),
         None => "null".to_string(),
     };
+    let step_idx = LAST_STEP_ID.load(Ordering::SeqCst);
+    let step = STEP_NAMES.get(step_idx).copied().unwrap_or("unknown");
     format!(
-        "{{\"status\":\"{}\",\"uptime_secs\":{uptime:.2},\"log_lines\":{},\"fatal_error\":{fatal}}}\n",
+        "{{\"status\":\"{}\",\"checkpoint\":\"{}\",\"uptime_secs\":{uptime:.2},\"log_lines\":{},\"fatal_error\":{fatal}}}\n",
         json_escape(&guard.status),
+        json_escape(step),
         guard.lines.len()
     )
 }
@@ -288,7 +407,7 @@ fn html_escape(s: &str) -> String {
 }
 
 fn render_html_page() -> String {
-    let (status, fatal, logs_text, uptime) = {
+    let (status, fatal, logs_text, prev_log, uptime) = {
         let guard = state().lock().unwrap_or_else(|e| e.into_inner());
         let mut txt = String::new();
         for line in &guard.lines {
@@ -297,8 +416,9 @@ fn render_html_page() -> String {
         }
         (
             guard.status.clone(),
-            guard.fatal_error.clone(),
+            signal_banner_text().or_else(|| guard.fatal_error.clone()),
             txt,
+            guard.previous_crash_log.clone(),
             guard.started_at.elapsed().as_secs(),
         )
     };
@@ -308,6 +428,11 @@ fn render_html_page() -> String {
             "<div class=\"fatal\"><strong>FATAL ERROR:</strong> {}</div>",
             html_escape(&err)
         ),
+        None => String::new(),
+    };
+
+    let prev_block = match prev_log {
+        Some(p) => format!("<h2>Previous Run Log</h2><pre>{}</pre>", html_escape(&p)),
         None => String::new(),
     };
 
@@ -322,6 +447,7 @@ fn render_html_page() -> String {
 <style>
   body {{ background:#111; color:#e6e6e6; font-family:monospace; margin:16px; }}
   h1 {{ color:#1DB954; font-size:18px; margin:0 0 8px; }}
+  h2 {{ color:#aaa; font-size:14px; margin:16px 0 6px; }}
   .meta {{ color:#aaa; margin-bottom:12px; font-size:13px; }}
   .meta a {{ color:#1DB954; margin-left:12px; }}
   .fatal {{ background:#4a1010; border:1px solid #ff5555; color:#ffdddd; padding:10px; margin-bottom:12px; border-radius:4px; }}
@@ -333,12 +459,14 @@ fn render_html_page() -> String {
 <div class="meta">Status: <strong>{}</strong> | Uptime: {}s | Auto-refresh: 3s <a href="/logs.txt">Raw logs.txt</a> <a href="/status.json">status.json</a></div>
 {}
 <pre>{}</pre>
+{}
 </body>
 </html>"#,
         html_escape(&status),
         uptime,
         fatal_banner,
-        html_escape(&logs_text)
+        html_escape(&logs_text),
+        prev_block
     )
 }
 

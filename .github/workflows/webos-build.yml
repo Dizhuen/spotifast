@@ -127,6 +127,7 @@ jobs:
             file \
             pkg-config \
             python3 \
+            qemu-user \
             xz-utils
           npm install -g @webos-tools/cli@3.2.6
           ares-package --version
@@ -209,6 +210,14 @@ jobs:
             --binary target/armv7-unknown-linux-gnueabi/release/spotifast \
             --sysroot "${WEBOS_SYSROOT:?WEBOS_SYSROOT must be set by webos-env.sh}" \
             --json-out dist/webos-binary-metrics.json
+
+      - name: Run ARMv7 QEMU runtime smoke tests (EGL 1.4, SDL failure, SIGSEGV survival)
+        env:
+          WEBOS_SDK_DIR: ${{ runner.temp }}/webos-sdk
+        run: |
+          set -euo pipefail
+          source packaging/webos/webos-env.sh
+          bash packaging/webos/smoke-test-qemu.sh target/armv7-unknown-linux-gnueabi/release/spotifast
 
       - name: Package .ipk via ares-package and verify contents
         env:
