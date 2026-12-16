@@ -15,6 +15,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const LOG_SERVER_PORT: u16 = 8787;
+pub const WEBOS_PORT_VERSION: &str = env!("SPOTIFAST_WEBOS_VERSION");
+pub const UPSTREAM_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn server_port() -> u16 {
     std::env::var("SPOTIFAST_LOG_PORT")
@@ -224,6 +226,11 @@ pub fn start() {
         prev_hook(info);
     }));
 
+    push_log(
+        "VERSION",
+        &format!("Spotifast webOS v{WEBOS_PORT_VERSION} (upstream v{UPSTREAM_VERSION})"),
+    );
+
     let port = server_port();
     let bind_addr = format!("0.0.0.0:{port}");
     push_log(
@@ -407,7 +414,9 @@ fn render_status_json() -> String {
     let step = STEP_NAMES.get(step_idx).copied().unwrap_or("unknown");
     let telemetry = guard.telemetry_json.as_deref().unwrap_or("null");
     format!(
-        "{{\"status\":\"{}\",\"checkpoint\":\"{}\",\"uptime_secs\":{uptime:.2},\"log_lines\":{},\"fatal_error\":{fatal},\"telemetry\":{telemetry}}}\n",
+        "{{\"version\":\"{}\",\"upstream_version\":\"{}\",\"status\":\"{}\",\"checkpoint\":\"{}\",\"uptime_secs\":{uptime:.2},\"log_lines\":{},\"fatal_error\":{fatal},\"telemetry\":{telemetry}}}\n",
+        json_escape(WEBOS_PORT_VERSION),
+        json_escape(UPSTREAM_VERSION),
         json_escape(&guard.status),
         json_escape(step),
         guard.lines.len()
@@ -469,13 +478,16 @@ fn render_html_page() -> String {
 </style>
 </head>
 <body>
-<h1>Spotifast LG webOS 3.5 — Live Diagnostic Logs</h1>
-<div class="meta">Status: <strong>{}</strong> | Uptime: {}s | Auto-refresh: 3s <a href="/logs.txt">Raw logs.txt</a> <a href="/status.json">status.json</a></div>
+<h1>Spotifast LG webOS 3.5 v{} — Live Diagnostic Logs</h1>
+<div class="meta">Version: <strong>v{}</strong> (upstream v{}) | Status: <strong>{}</strong> | Uptime: {}s | Auto-refresh: 3s <a href="/logs.txt">Raw logs.txt</a> <a href="/status.json">status.json</a></div>
 {}
 <pre>{}</pre>
 {}
 </body>
 </html>"#,
+        html_escape(WEBOS_PORT_VERSION),
+        html_escape(WEBOS_PORT_VERSION),
+        html_escape(UPSTREAM_VERSION),
         html_escape(&status),
         uptime,
         fatal_banner,
@@ -495,6 +507,7 @@ mod tests {
         assert!(plain.contains("unit test log line"));
         let json = render_status_json();
         assert!(json.contains("\"status\""));
+        assert!(json.contains(&format!("\"version\":\"{WEBOS_PORT_VERSION}\"")));
         let html = render_html_page();
         assert!(html.contains("Spotifast LG webOS 3.5"));
     }

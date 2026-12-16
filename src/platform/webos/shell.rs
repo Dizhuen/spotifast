@@ -25,10 +25,10 @@ use crate::platform::webos::display::{
     SDL_APP_DIDENTERBACKGROUND, SDL_APP_DIDENTERFOREGROUND, SDL_APP_LOWMEMORY, SDL_APP_TERMINATING,
     SDL_APP_WILLENTERBACKGROUND, SDL_APP_WILLENTERFOREGROUND, SDL_KEYDOWN, SDL_KEYUP,
     SDL_MOUSEBUTTONDOWN, SDL_MOUSEBUTTONUP, SDL_MOUSEMOTION, SDL_MOUSEWHEEL, SDL_QUIT,
-    SDL_RENDER_DEVICE_RESET, SDL_RENDER_TARGETS_RESET, SDL_WINDOWEVENT, SDL_WINDOWEVENT_CLOSE,
-    SDL_WINDOWEVENT_EXPOSED, SDL_WINDOWEVENT_FOCUS_GAINED, SDL_WINDOWEVENT_FOCUS_LOST,
-    SDL_WINDOWEVENT_HIDDEN, SDL_WINDOWEVENT_MINIMIZED, SDL_WINDOWEVENT_RESIZED,
-    SDL_WINDOWEVENT_RESTORED, SDL_WINDOWEVENT_SIZE_CHANGED, WebOsWindow,
+    SDL_RENDER_DEVICE_RESET, SDL_RENDER_TARGETS_RESET, SDL_TEXTINPUT, SDL_WINDOWEVENT,
+    SDL_WINDOWEVENT_CLOSE, SDL_WINDOWEVENT_EXPOSED, SDL_WINDOWEVENT_FOCUS_GAINED,
+    SDL_WINDOWEVENT_FOCUS_LOST, SDL_WINDOWEVENT_HIDDEN, SDL_WINDOWEVENT_MINIMIZED,
+    SDL_WINDOWEVENT_RESIZED, SDL_WINDOWEVENT_RESTORED, SDL_WINDOWEVENT_SIZE_CHANGED, WebOsWindow,
     configure_webos_wayland_env, map_pointer_to_egui,
 };
 use crate::platform::webos::gles_renderer::{
@@ -504,12 +504,28 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                     SDL_KEYDOWN | SDL_KEYUP => {
                         let key = unsafe { ev.key };
                         let pressed = unsafe { ev.r#type } == SDL_KEYDOWN;
-                        if let Some(action) = TvInputAdapter::map_scancode(key.scancode, false) {
+                        let mapped = TvInputAdapter::map_scancode(key.scancode, false);
+                        let egui_key = mapped.and_then(TvInputAdapter::to_egui_key);
+                        let kind = if pressed { "KEY_DOWN" } else { "KEY_UP" };
+                        log_server::push_log(
+                            "REMOTE",
+                            &format!(
+                                "{kind} scancode={} (0x{:x}) sym={} (0x{:x}) mod=0x{:x} state={} repeat={} mapped={mapped:?} egui={egui_key:?}",
+                                key.scancode,
+                                key.scancode as u32,
+                                key.sym,
+                                key.sym as u32,
+                                key.r#mod,
+                                key.state,
+                                key.repeat,
+                            ),
+                        );
+                        if let Some(action) = mapped {
                             if pressed {
                                 tv_ui.handle_action(action);
                                 got_input_or_wake = true;
                             }
-                            if let Some(egui_key) = TvInputAdapter::to_egui_key(action) {
+                            if let Some(egui_key) = egui_key {
                                 events_buf.push(egui::Event::Key {
                                     key: egui_key,
                                     physical_key: Some(egui_key),
@@ -521,6 +537,19 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                    SDL_TEXTINPUT => {
+                        let txt = unsafe { ev.text };
+                        let nul = txt
+                            .text
+                            .iter()
+                            .position(|&b| b == 0)
+                            .unwrap_or(txt.text.len());
+                        let s = String::from_utf8_lossy(&txt.text[..nul]);
+                        log_server::push_log(
+                            "REMOTE",
+                            &format!("TEXT_INPUT text={s:?} bytes={:02x?}", &txt.text[..nul]),
+                        );
+                    }
                     SDL_MOUSEMOTION => {
                         let m = unsafe { ev.motion };
                         let pos = map_pointer_to_egui(m.x, m.y, current_win_size, &current_metrics);
@@ -530,6 +559,14 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                     SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
                         let b = unsafe { ev.button };
                         let pressed = unsafe { ev.r#type } == SDL_MOUSEBUTTONDOWN;
+                        let kind = if pressed { "MOUSE_DOWN" } else { "MOUSE_UP" };
+                        log_server::push_log(
+                            "REMOTE",
+                            &format!(
+                                "{kind} button={} clicks={} pos=({}, {})",
+                                b.button, b.clicks, b.x, b.y
+                            ),
+                        );
                         if b.button == 1 {
                             let pos =
                                 map_pointer_to_egui(b.x, b.y, current_win_size, &current_metrics);
@@ -544,6 +581,10 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     SDL_MOUSEWHEEL => {
                         let w = unsafe { ev.wheel };
+                        log_server::push_log(
+                            "REMOTE",
+                            &format!("MOUSE_WHEEL x={} y={} direction={}", w.x, w.y, w.direction),
+                        );
                         events_buf.push(egui::Event::MouseWheel {
                             unit: egui::MouseWheelUnit::Line,
                             delta: egui::vec2(w.x as f32, w.y as f32),
@@ -556,7 +597,20 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                     ev_type if wake_event_type != 0 && ev_type == wake_event_type => {
                         got_input_or_wake = true;
                     }
-                    _ => {}
+                    other => {
+                        let raw = unsafe { ev.padding };
+                        let w0 = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                        let w1 = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                        let w2 = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                        let w3 = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
+                        let w4 = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+                        log_server::push_log(
+                            "REMOTE",
+                            &format!(
+                                "SDL_EVENT type=0x{other:x} ({other}) words=[0x{w0:08x}, 0x{w1:08x}, 0x{w2:08x}, 0x{w3:08x}, 0x{w4:08x}]"
+                            ),
+                        );
+                    }
                 }
                 if unsafe { (window.sdl().poll_event)(&mut ev) } == 0 {
                     break;

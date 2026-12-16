@@ -104,6 +104,7 @@ pub union SdlEvent {
     pub r#type: u32,
     pub window: SdlWindowEvent,
     pub key: SdlKeyboardEvent,
+    pub text: SdlTextInputEvent,
     pub motion: SdlMouseMotionEvent,
     pub button: SdlMouseButtonEvent,
     pub wheel: SdlMouseWheelEvent,
@@ -144,6 +145,15 @@ pub struct SdlKeyboardEvent {
     pub sym: i32,
     pub r#mod: u16,
     pub unused: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SdlTextInputEvent {
+    pub r#type: u32,
+    pub timestamp: u32,
+    pub window_id: u32,
+    pub text: [u8; 32],
 }
 
 #[repr(C)]

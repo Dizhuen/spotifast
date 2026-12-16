@@ -70,6 +70,10 @@ GL_ARM_shader_framebuffer_fetch_depth_stencil GL_OES_mapbuffer GL_KHR_no_error
 - **Failure mode:** `egui_glow` uploads `u32` index buffers and calls `glDrawElements(..., GL_UNSIGNED_INT, 0)`. Because Mali-400 MP lacks `GL_OES_element_index_uint`, every draw call fails with `GL_INVALID_ENUM` (blank screen).
 - **Rule:** Keep the `glBufferData(GL_ELEMENT_ARRAY_BUFFER, ...)` and `glDrawElements` shims in `src/platform/webos/shell.rs` that automatically downcast `u32` -> `u16` (`GL_UNSIGNED_SHORT`) whenever `GL_OES_element_index_uint` is absent. Keep per-mesh vertex counts under `65535`.
 
+### 2.6. Sandboxed `jailer`: Missing `/dev/urandom` (`ENOENT`) & Linux 3.10 Missing `SYS_getrandom` (`ENOSYS`)
+- **Failure mode:** On real LG webOS 3.5 TVs running Linux 3.10.19 inside the webOS app `jailer`, `SYS_getrandom` returns `ENOSYS` and `/dev/urandom` may be absent (`ENOENT`, os error 2). `rand-0.9` / `getrandom-0.3` (`ThreadRng`, e.g., `tv_auth::generate_lan_token`) panics on boot with `could not initialize ThreadRng: No such file or directory (os error 2)`, and `getrandom-0.2` (`ring` / `rustls` / `librespot`) hits the same failure path.
+- **Rule:** `packaging/webos/glibc_compat.c` MUST provide an exported `getrandom()` shim (via `-Wl,--dynamic-list=webos_dynsym.list` so `dlsym(RTLD_DEFAULT, "getrandom")` finds it) and `__wrap_syscall` (`-DWEBOS_WRAP_SYSCALL` + `-Wl,--wrap=syscall`) intercepting `SYS_getrandom` (`384` on ARM). When kernel `SYS_getrandom`, `/dev/urandom`, and `/dev/random` are unavailable, it falls back to a thread-safe RFC 8439 ChaCha20 CSPRNG seeded from kernel `AT_RANDOM` (`getauxval`), `/proc/sys/kernel/random/uuid`, `/proc/sys/kernel/random/boot_id`, `/proc/uptime`, `/proc/self/stat`, `/etc/machine-id`, `gettimeofday()` (`GLIBC_2.4`), PID/PPID/TID, and ASLR addresses, ratcheting the key after every call.
+
 ---
 
 ## 3. Packaging & Linker Constraints (`.ipk`)

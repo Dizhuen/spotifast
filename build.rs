@@ -43,6 +43,7 @@ fn glew_library(lib: &std::path::Path) -> Option<&'static str> {
 }
 
 fn main() {
+    emit_webos_port_version();
     #[cfg(feature = "soloist-native-audio")]
     native_soloist_audio();
     webos_glibc_compat();
@@ -154,6 +155,7 @@ fn webos_glibc_compat() {
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-DWEBOS_WRAP_SYSCALL",
             "-march=armv7-a",
             "-mfpu=neon-vfpv3",
             "-mfloat-abi=softfp",
@@ -169,7 +171,48 @@ fn webos_glibc_compat() {
         "`{cc}` failed to compile {source} with status {status}"
     );
 
+    // Export `getrandom` in the binary's dynamic symbol table so `getrandom-0.3`
+    // (`rand-0.9` / `ThreadRng`) discovers our ChaCha20-backed shim via
+    // `dlsym(RTLD_DEFAULT, "getrandom")` on glibc 2.12.2 / Linux 3.10.
+    let dynsym_list = out_dir.join("webos_dynsym.list");
+    std::fs::write(
+        &dynsym_list,
+        "{
+    getrandom;
+};
+",
+    )
+    .unwrap_or_else(|error| panic!("failed to write {}: {error}", dynsym_list.display()));
+
     // Link as a trailing linker argument so it follows libstd and satisfies
     // symbols such as `getauxval` referenced by Rust std on ARMv7 Linux.
     println!("cargo:rustc-link-arg={}", obj.display());
+    println!(
+        "cargo:rustc-link-arg=-Wl,--dynamic-list={}",
+        dynsym_list.display()
+    );
+    // Intercept direct `syscall(SYS_getrandom, ...)` calls from `getrandom-0.2`
+    // (`ring` / `rustls` / `librespot`) when `/dev/urandom` is missing in the
+    // webOS 3.5 app jailer sandbox.
+    println!("cargo:rustc-link-arg=-Wl,--wrap=syscall");
+}
+
+fn emit_webos_port_version() {
+    let appinfo_path = "packaging/webos/appinfo.json";
+    println!("cargo:rerun-if-changed={appinfo_path}");
+    let version = std::fs::read_to_string(appinfo_path)
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let trimmed = line.trim();
+                let rest = trimmed.strip_prefix(r#""version""#)?;
+                let rest = rest.trim_start().strip_prefix(':')?;
+                let rest = rest.trim_start().strip_prefix('"')?;
+                let end = rest.find('"')?;
+                let val = rest[..end].trim();
+                (!val.is_empty()).then(|| val.to_string())
+            })
+        })
+        .unwrap_or_else(|| "0.0.1".to_string());
+    println!("cargo:rustc-env=SPOTIFAST_WEBOS_VERSION={version}");
 }

@@ -75,9 +75,17 @@ if [ -z "$BINARY_PATH" ] || [ ! -f "$BINARY_PATH" ]; then
 fi
 
 if [ -z "$VERSION" ]; then
-    VERSION="$(python3 - "$REPO_ROOT/Cargo.toml" <<'PY'
-import re, sys
-with open(sys.argv[1], "r", encoding="utf-8") as f:
+    VERSION="$(python3 - "$SCRIPT_DIR/appinfo.json" "$REPO_ROOT/Cargo.toml" <<'PY'
+import json, re, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        ver = str(json.load(f).get("version", "")).strip()
+        if ver:
+            print(ver)
+            sys.exit(0)
+except Exception:
+    pass
+with open(sys.argv[2], "r", encoding="utf-8") as f:
     in_pkg = False
     for line in f:
         s = line.strip()
