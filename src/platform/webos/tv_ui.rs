@@ -2782,195 +2782,57 @@ fn render_player_sheet(
 ) {
     paint_player_atmosphere_mesh(ui.painter(), sheet_rect, track.accent_rgb);
 
-    let pad_x = 64.0;
-    let pad_top = 48.0;
+    let pad_x = 72.0;
+    let pad_top = 56.0;
     let pad_bottom = 36.0;
     let inner = Rect::from_min_max(
         Pos2::new(sheet_rect.left() + pad_x, sheet_rect.top() + pad_top),
         Pos2::new(sheet_rect.right() - pad_x, sheet_rect.bottom() - pad_bottom),
     );
 
-    // Clean top status bar (no ugly drag handle): left Now Playing pill, right Hi-Fi quality pill.
-    let top_pill = Rect::from_min_size(inner.min, Vec2::new(324.0, 30.0));
-    ui.painter().rect_filled(
-        top_pill,
-        CornerRadius::same(15),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-    );
-    ui.painter().circle_filled(
-        Pos2::new(top_pill.left() + 16.0, top_pill.center().y),
-        4.0,
-        TV_FOCUS_GREEN,
-    );
-    ui.painter().text(
-        Pos2::new(top_pill.left() + 28.0, top_pill.center().y),
-        Align2::LEFT_CENTER,
-        "СЕЙЧАС ИГРАЕТ · LATE NIGHT FOCUS",
-        theme::semibold(11.5),
-        palette.text,
-    );
-
-    let hifi_pill = Rect::from_min_size(
-        Pos2::new(inner.right() - 134.0, inner.top()),
-        Vec2::new(134.0, 30.0),
-    );
-    ui.painter().rect_filled(
-        hifi_pill,
-        CornerRadius::same(15),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-    );
-    ui.painter().text(
-        hifi_pill.center(),
-        Align2::CENTER_CENTER,
-        "48 кГц · Hi-Fi",
-        theme::medium(12.0),
-        TV_FOCUS_GREEN,
-    );
-
-    // Main 2-column zone between top pills and bottom options bar.
+    // Main 2-column zone above the bottom action bar.
     let options_h = 42.0;
     let options_y = inner.bottom() - options_h * 0.5;
-    let main_top = top_pill.bottom() + 22.0;
-    let main_bottom = inner.bottom() - options_h - 32.0;
+    let main_top = inner.top();
+    let main_bottom = inner.bottom() - options_h - 36.0;
     let main_h = (main_bottom - main_top).max(280.0);
 
-    // Left column (~380px): soft multi-layer glow + 350x350 rounded album art.
-    let left_col_w = 380.0;
-    let cover_size = (main_h * 0.78).clamp(240.0, 350.0);
-    let cover_center = Pos2::new(
-        inner.left() + left_col_w * 0.5 - 8.0,
-        main_top + main_h * 0.5,
-    );
+    // Left column: clean rounded album cover with subtle drop shadow.
+    let left_col_w = 384.0;
+    let cover_size = (main_h * 0.72).clamp(240.0, 360.0);
+    let cover_center = Pos2::new(inner.left() + left_col_w * 0.5, main_top + main_h * 0.5);
     let cover_rect = Rect::from_center_size(cover_center, Vec2::splat(cover_size));
 
-    for (expand, alpha) in [(30.0, 16u8), (18.0, 26u8), (7.0, 42u8)] {
-        let glow_color = Color32::from_rgba_unmultiplied(
-            track.accent_rgb[0],
-            track.accent_rgb[1],
-            track.accent_rgb[2],
-            alpha,
-        );
-        ui.painter().rect_filled(
-            cover_rect.expand(expand),
-            CornerRadius::same(28),
-            glow_color,
-        );
-    }
     ui.painter().rect_filled(
         cover_rect.translate(Vec2::new(0.0, 14.0)).expand(4.0),
         CornerRadius::same(22),
-        Color32::from_black_alpha(130),
+        Color32::from_black_alpha(120),
     );
     paint_rounded_cover(ui, cover_rect, cover.id(), 20.0);
 
-    // Right column (~720px): aligned vertically with cover, zero empty void.
-    let right_left = inner.left() + left_col_w + 28.0;
+    // Right column: strictly track info, seek bar, and transport controls, vertically centered.
+    let right_left = inner.left() + left_col_w + 48.0;
     let right_w = (inner.right() - right_left).max(360.0);
-    let right_top = cover_rect.top() - 10.0;
+    let content_h = 252.0;
+    let right_top = cover_center.y - content_h * 0.5;
 
     ui.painter().text(
         Pos2::new(right_left, right_top),
         Align2::LEFT_TOP,
         track.title,
-        theme::bold(38.0),
+        theme::bold(42.0),
         palette.text,
     );
     ui.painter().text(
-        Pos2::new(right_left, right_top + 48.0),
+        Pos2::new(right_left, right_top + 54.0),
         Align2::LEFT_TOP,
-        format!("{} · {} (2022)", track.artist, track.album),
-        theme::regular(20.0),
+        format!("{} · {}", track.artist, track.album),
+        theme::regular(22.0),
         palette.secondary,
     );
 
-    // Synced lyrics preview (3 lines with soft fade) + live mini-spectrum + NEON badge.
-    let lyrics_card = Rect::from_min_size(
-        Pos2::new(right_left, right_top + 88.0),
-        Vec2::new(right_w, 122.0),
-    );
-    ui.painter().rect_filled(
-        lyrics_card,
-        CornerRadius::same(16),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 13),
-    );
-    ui.painter().rect_stroke(
-        lyrics_card,
-        CornerRadius::same(16),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
-        egui::StrokeKind::Inside,
-    );
-
-    let dim_lyric = Color32::from_rgba_unmultiplied(255, 255, 255, 110);
-    let lyrics_x = lyrics_card.left() + 20.0;
-    ui.painter().text(
-        Pos2::new(lyrics_x, lyrics_card.top() + 20.0),
-        Align2::LEFT_TOP,
-        "Сквозь ночной неон плывёт тёплый аналоговый бас",
-        theme::regular(15.0),
-        dim_lyric,
-    );
-    ui.painter().text(
-        Pos2::new(lyrics_x, lyrics_card.top() + 48.0),
-        Align2::LEFT_TOP,
-        "Ритм замирает в тишине — остаётся только звук",
-        theme::semibold(18.0),
-        Color32::WHITE,
-    );
-    ui.painter().text(
-        Pos2::new(lyrics_x, lyrics_card.top() + 80.0),
-        Align2::LEFT_TOP,
-        "Каждый аккорд растворяется в мягком свете экрана",
-        theme::regular(15.0),
-        dim_lyric,
-    );
-
-    // Compact live spectrum (10 bars) + ARMv7 NEON badge on the right side of the card.
-    let spec_w = 216.0;
-    let spec_right = lyrics_card.right() - 18.0;
-    let spec_left = spec_right - spec_w;
-    let spec_base_y = lyrics_card.top() + 66.0;
-    let bar_count = 10usize;
-    let bar_w = 10.0;
-    let bar_gap = 8.0;
-    let spec_start_x = spec_right - (bar_count as f32 * bar_w + (bar_count - 1) as f32 * bar_gap);
-    for i in 0..bar_count {
-        let phase = state.eq_phase * 1.3 + i as f32 * 0.72;
-        let h = if state.is_playing {
-            12.0 + 34.0 * (0.5 + 0.5 * phase.sin())
-        } else {
-            10.0 + ((i % 3) as f32) * 4.0
-        };
-        let alpha = 155 + ((i * 10) as u8).min(100);
-        let r = Rect::from_min_size(
-            Pos2::new(spec_start_x + i as f32 * (bar_w + bar_gap), spec_base_y - h),
-            Vec2::new(bar_w, h),
-        );
-        ui.painter().rect_filled(
-            r,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, alpha),
-        );
-    }
-
-    let neon_badge = Rect::from_min_size(
-        Pos2::new(spec_left + 12.0, lyrics_card.bottom() - 38.0),
-        Vec2::new(spec_w - 12.0, 24.0),
-    );
-    ui.painter().rect_filled(
-        neon_badge,
-        CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-    );
-    ui.painter().text(
-        neon_badge.center(),
-        Align2::CENTER_CENTER,
-        "48 кГц s16le · ARMv7 NEON",
-        theme::medium(11.5),
-        palette.secondary,
-    );
-
-    // Row 0: Sleek SeekBar inside the right column.
-    let seek_y = lyrics_card.bottom() + 28.0;
+    // Row 0: SeekBar.
+    let seek_y = right_top + 124.0;
     let seek_focused = state.focus == TvFocusId::PlayerSeekBar;
     let bar_rect = Rect::from_min_size(Pos2::new(right_left, seek_y), Vec2::new(right_w, 6.0));
     ui.painter().rect_filled(
@@ -3018,8 +2880,8 @@ fn render_player_sheet(
         palette.secondary,
     );
 
-    // Row 1: Large Transport Row right below SeekBar (~28px below timecodes), centered in right column.
-    let row1_y = bar_rect.bottom() + 68.0;
+    // Row 1: Transport controls below SeekBar, centered in right column.
+    let row1_y = bar_rect.bottom() + 78.0;
     let transport = [
         (
             TvFocusId::PlayerShuffle,
