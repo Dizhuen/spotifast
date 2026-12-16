@@ -105,7 +105,7 @@ void SDL_GetWindowSize(void *window, int *w, int *h) {
 
 int SDL_PollEvent(void *event) {
     frame_count++;
-    if (frame_count >= 12) {
+    if (frame_count == 12) {
         memset(event, 0, 64);
         uint32_t quit = 0x100; /* SDL_QUIT */
         memcpy(event, &quit, sizeof(quit));
