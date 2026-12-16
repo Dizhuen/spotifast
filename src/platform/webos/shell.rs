@@ -411,9 +411,13 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let token_auth = Arc::clone(&companion);
                 let creds_auth = Arc::clone(&companion);
+                let persist_auth = Arc::clone(&companion);
                 let fetcher = AuthTokenFetcher {
                     fresh_web_token: Arc::new(move || token_auth.fresh_web_token()),
                     playback_credentials: Arc::new(move || creds_auth.playback_credentials()),
+                    on_playback_connected: Arc::new(move |creds| {
+                        persist_auth.persist_playback_credentials(creds);
+                    }),
                 };
                 let bridge = WebOsLiveBridge::start(http_live, cache_dir, fetcher, Some(on_change));
                 if tv_ui.auth_snapshot.can_sign_out() {

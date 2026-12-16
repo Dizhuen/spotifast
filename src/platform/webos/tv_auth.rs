@@ -318,6 +318,9 @@ enum WorkerCommand {
     GetPlaybackCreds {
         reply: mpsc::Sender<Option<Credentials>>,
     },
+    PersistPlaybackCreds {
+        creds: Credentials,
+    },
     Shutdown,
 }
 
@@ -465,6 +468,14 @@ impl TvAuthCompanion {
             .ok()?;
         rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
     }
+
+    /// Persists reusable `librespot` credentials to encrypted `Slot::Playback` after a
+    /// successful connection so Spotify Connect survives app restarts.
+    pub fn persist_playback_credentials(&self, creds: Credentials) {
+        let _ = self
+            .cmd_tx
+            .send(WorkerCommand::PersistPlaybackCreds { creds });
+    }
 }
 
 impl Drop for TvAuthCompanion {
@@ -593,6 +604,14 @@ fn run_auth_worker(
             WorkerCommand::GetPlaybackCreds { reply } => {
                 let creds = session.playback_credentials().cloned();
                 let _ = reply.send(creds);
+            }
+            WorkerCommand::PersistPlaybackCreds { creds } => {
+                rt.block_on(session.on_librespot_connected(creds, true));
+                log_server::push_log(
+                    "INFO",
+                    "[AUTH] Persisted reusable librespot playback credentials to Slot::Playback",
+                );
+                publish_snapshot(&session, &snapshot, &on_change);
             }
             WorkerCommand::Shutdown => break,
         }

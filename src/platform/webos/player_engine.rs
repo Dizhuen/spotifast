@@ -2133,18 +2133,28 @@ impl WebOsPlaybackEngine {
                 }
             }
             PlaybackCommand::Next => {
+                if let Some(runtime) = &self.runtime
+                    && let Some(spirc) = &runtime.spirc
+                {
+                    let _ = spirc.next();
+                    let mut state = lock_unpoisoned(&self.state);
+                    state.preloaded_uri = None;
+                    return Ok(CommandOutcome {
+                        transition: Some(TransitionKind::ManualInterrupt),
+                        gapless_action: None,
+                        requires_player_reload: false,
+                        reconnect_required: false,
+                    });
+                }
                 let action = lock_unpoisoned(&self.gapless).manual_next();
                 self.sink_bridge.request_seek_flush();
-                if let Some(runtime) = &self.runtime {
-                    if let Some(spirc) = &runtime.spirc {
-                        let _ = spirc.next();
-                    } else if let GaplessAction::LoadFresh {
+                if let Some(runtime) = &self.runtime
+                    && let GaplessAction::LoadFresh {
                         ref uri, start_ms, ..
                     } = action
-                        && let Ok(parsed) = SpotifyUri::from_uri(uri)
-                    {
-                        runtime.player.load(parsed, true, start_ms);
-                    }
+                    && let Ok(parsed) = SpotifyUri::from_uri(uri)
+                {
+                    runtime.player.load(parsed, true, start_ms);
                 }
                 let mut state = lock_unpoisoned(&self.state);
                 state.preloaded_uri = None;
@@ -2170,18 +2180,28 @@ impl WebOsPlaybackEngine {
                 })
             }
             PlaybackCommand::Previous => {
+                if let Some(runtime) = &self.runtime
+                    && let Some(spirc) = &runtime.spirc
+                {
+                    let _ = spirc.prev();
+                    let mut state = lock_unpoisoned(&self.state);
+                    state.preloaded_uri = None;
+                    return Ok(CommandOutcome {
+                        transition: Some(TransitionKind::ManualInterrupt),
+                        gapless_action: None,
+                        requires_player_reload: false,
+                        reconnect_required: false,
+                    });
+                }
                 let action = lock_unpoisoned(&self.gapless).manual_previous();
                 self.sink_bridge.request_seek_flush();
-                if let Some(runtime) = &self.runtime {
-                    if let Some(spirc) = &runtime.spirc {
-                        let _ = spirc.prev();
-                    } else if let GaplessAction::LoadFresh {
+                if let Some(runtime) = &self.runtime
+                    && let GaplessAction::LoadFresh {
                         ref uri, start_ms, ..
                     } = action
-                        && let Ok(parsed) = SpotifyUri::from_uri(uri)
-                    {
-                        runtime.player.load(parsed, true, start_ms);
-                    }
+                    && let Ok(parsed) = SpotifyUri::from_uri(uri)
+                {
+                    runtime.player.load(parsed, true, start_ms);
                 }
                 let mut state = lock_unpoisoned(&self.state);
                 state.preloaded_uri = None;

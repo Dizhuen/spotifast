@@ -1209,11 +1209,12 @@ impl Drop for SdlAudioHandle {
                 std::thread::yield_now();
             }
             (self.close_fn)(self.dev_id);
-            if let Some(quit_sub) = self.quit_sub_fn {
-                quit_sub(SDL_INIT_AUDIO);
-            }
+            // Never call SDL_QuitSubSystem(SDL_INIT_AUDIO) or dlclose(libSDL2) mid-process:
+            // libSDL2 is shared with the active Wayland/GLES2 window on LG webOS 3.5, and
+            // unloading or resetting its audio subsystem can destabilize webOS audiod/TV.
+            let _ = self.quit_sub_fn;
+            let _ = self.lib;
             drop(Box::from_raw(self.ctx_ptr));
-            libc::dlclose(self.lib);
         }
     }
 }
@@ -1820,6 +1821,17 @@ impl WebOsAudioOutput {
         self.focus.release_focus();
     }
 
+    /// Soft-flushes queued PCM on a track transition without pausing the SDL2
+    /// hardware device or releasing webOS audio focus. Rapid `SDL_PauseAudioDevice`
+    /// toggles during `Next`/`Previous` can destabilize webOS 3.5 `audiod`.
+    pub fn flush_for_track_change(&self) {
+        let _ = self.ring.request_flush();
+        self.backpressure.notify_all();
+        if let Some(tap) = &self.tap {
+            tap.clear();
+        }
+    }
+
     /// Marks a gapless track boundary without flushing, fading, or resetting DSP state.
     pub fn mark_track_boundary(&self) {
         self.track_boundaries.fetch_add(1, Ordering::Relaxed);
@@ -2095,7 +2107,7 @@ impl Sink for WebOsAudioSink {
     }
 
     fn stop(&mut self) -> SinkResult<()> {
-        self.output.stop_and_flush();
+        self.output.flush_for_track_change();
         // Reset producer fade to Silent so the next `start()` always ramps 0.0 -> 1.0.
         self.fade = TransportFade::Silent;
         self.eq.reset();
@@ -2464,8 +2476,12 @@ mod tests {
 
         sink.stop().expect("sink stop");
         let stopped = sink.telemetry();
-        assert!(stopped.paused);
-        assert_eq!(stopped.focus_state, AudioFocusState::Idle);
+        // Track-transition stop() soft-flushes without pausing the SDL2 hardware device
+        // so rapid Next/Previous never destabilizes webOS 3.5 audiod.
+        assert!(!stopped.paused);
+        sink.output().stop_and_flush();
+        assert!(sink.telemetry().paused);
+        assert_eq!(sink.telemetry().focus_state, AudioFocusState::Idle);
         assert_eq!(stopped.ring_buffered_ms, 0);
         assert!(sink.output().ring().is_empty());
         assert_eq!(stopped.flush_generation, 1);
