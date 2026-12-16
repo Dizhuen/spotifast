@@ -13,3 +13,4 @@ pub mod power;
 pub mod sealed_files;
 pub mod shell;
 pub mod tls;
+pub mod tv_ui;

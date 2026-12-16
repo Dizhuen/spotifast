@@ -19,7 +19,7 @@ pub use crate::platform::webos::gles_renderer::sanitize_gles100_shader_for_mali4
 
 use crate::platform::webos::assets::{
     DEFAULT_VRAM_BUDGET_BYTES, WebOsShowcaseInfo, WebOsTextureGuard, effective_max_texture_side,
-    install_webos_theme_and_fonts, render_webos_showcase_frame,
+    install_webos_theme_and_fonts,
 };
 use crate::platform::webos::display::{
     SDL_APP_DIDENTERBACKGROUND, SDL_APP_DIDENTERFOREGROUND, SDL_APP_LOWMEMORY, SDL_APP_TERMINATING,
@@ -42,6 +42,7 @@ use crate::platform::webos::lifecycle::{
 use crate::platform::webos::log_server;
 use crate::platform::webos::pacing::{FramePacer, FrameSample, RuntimeTelemetry};
 use crate::platform::webos::power::WebOsPower;
+use crate::platform::webos::tv_ui::{TvUiState, render_tv_ui};
 
 fn save_framebuffer_screenshot(gl: &glow::Context, width: i32, height: i32, path: &str) {
     let w = width.max(1) as usize;
@@ -369,6 +370,8 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     let mut events_buf: Vec<egui::Event> = Vec::new();
     let mut ev = SdlEvent { padding: [0u8; 64] };
     let mut last_telemetry_publish = Instant::now();
+    let mut tv_ui = TvUiState::from_env();
+    let mut last_tv_tick = Instant::now();
 
     while lifecycle.state() != LifecycleState::ShuttingDown {
         if is_termination_requested() {
@@ -473,17 +476,21 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                     SDL_KEYDOWN | SDL_KEYUP => {
                         let key = unsafe { ev.key };
                         let pressed = unsafe { ev.r#type } == SDL_KEYDOWN;
-                        if let Some(action) = TvInputAdapter::map_scancode(key.scancode, false)
-                            && let Some(egui_key) = TvInputAdapter::to_egui_key(action)
-                        {
-                            events_buf.push(egui::Event::Key {
-                                key: egui_key,
-                                physical_key: Some(egui_key),
-                                pressed,
-                                repeat: key.repeat != 0,
-                                modifiers: egui::Modifiers::NONE,
-                            });
-                            got_input_or_wake = true;
+                        if let Some(action) = TvInputAdapter::map_scancode(key.scancode, false) {
+                            if pressed {
+                                tv_ui.handle_action(action);
+                                got_input_or_wake = true;
+                            }
+                            if let Some(egui_key) = TvInputAdapter::to_egui_key(action) {
+                                events_buf.push(egui::Event::Key {
+                                    key: egui_key,
+                                    physical_key: Some(egui_key),
+                                    pressed,
+                                    repeat: key.repeat != 0,
+                                    modifiers: egui::Modifiers::NONE,
+                                });
+                                got_input_or_wake = true;
+                            }
                         }
                     }
                     SDL_MOUSEMOTION => {
@@ -602,9 +609,17 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
             guard: &texture_guard,
         };
 
+        let dt = last_tv_tick.elapsed().as_secs_f32();
+        last_tv_tick = Instant::now();
+        tv_ui.tick(dt);
+
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
-            render_webos_showcase_frame(ui, &palette, &showcase_info);
+            render_tv_ui(ui, &palette, &showcase_info, &mut tv_ui);
         });
+        if tv_ui.is_animating() {
+            egui_ctx.request_repaint();
+            pacer.mark_dirty();
+        }
 
         let repaint_delay = full_output
             .viewport_output
