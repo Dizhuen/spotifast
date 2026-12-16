@@ -753,10 +753,26 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if let Some(ref bridge) = live_bridge {
+            for (url, img) in bridge.drain_decoded_covers() {
+                if tv_ui.live_covers.len() >= 96
+                    && let Some(oldest_key) = tv_ui.live_covers.keys().next().cloned()
+                {
+                    tv_ui.live_covers.remove(&oldest_key);
+                }
+                let handle = egui_ctx.load_texture(
+                    format!("webos-live-cover-{}", tv_ui.live_covers.len()),
+                    img,
+                    crate::images::COVER_TEXTURE,
+                );
+                tv_ui.live_covers.insert(url, handle);
+            }
             tv_ui.live = bridge.snapshot();
             if let Some(ref np) = tv_ui.live.now_playing {
                 tv_ui.is_playing = np.is_playing;
                 tv_ui.progress_secs = np.position_ms / 1000;
+            }
+            if tv_ui.lyrics_open {
+                tv_ui.trigger_lyrics_fetch();
             }
         }
         let dt = last_tv_tick.elapsed().as_secs_f32();

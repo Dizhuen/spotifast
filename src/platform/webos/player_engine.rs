@@ -2007,6 +2007,14 @@ impl WebOsPlaybackEngine {
         lock_unpoisoned(&self.gapless).queue().to_vec()
     }
 
+    pub fn session(&self) -> Option<&Session> {
+        self.runtime.as_ref().map(|rt| &rt.session)
+    }
+
+    pub fn eq_handle(&self) -> SharedEq {
+        Arc::clone(&self.config.eq)
+    }
+
     pub fn gapless_metrics(&self) -> (u64, u64) {
         let gapless = lock_unpoisoned(&self.gapless);
         (gapless.gapless_transitions(), gapless.sink_resets())

@@ -9,27 +9,39 @@
 //! - Lazy, on-demand loading for library tabs (Albums, Artists, Podcasts) and
 //!   per-ID in-memory tracklist cache — repeated tab/playlist switches make 0 API calls.
 //! - Zero background Web API polling loops.
+//! - Multi-threaded Tokio runtime so `librespot`'s AP socket reader, `AudioKeyManager`,
+//!   and `Player` event loop stay continuously active between UI commands.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use egui::epaint::ColorImage;
+use image::imageops::FilterType;
 use librespot_core::authentication::Credentials;
 use librespot_core::session::Session;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha1::{Digest, Sha1};
 
 use crate::account_cache;
+use crate::eq::{self, EqSettings};
+use crate::lyrics::{self, Line as LyricLine, Lyrics, Query as LyricsQuery};
 use crate::platform::webos::log_server;
 use crate::platform::webos::player_engine::{EngineConfig, PlaybackCommand, WebOsPlaybackEngine};
+use librespot_core::{SpotifyUri, spotify_id::SpotifyId};
+use librespot_metadata::{Metadata as _, Track as SessionTrack, artist::Artist as SessionArtist};
 
 const SPOTIFY_API_BASE: &str = "https://api.spotify.com/v1";
 const RATE_LIMIT_RETRIES: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
+const MAX_LIKED_TRACKS_PAGINATED: usize = 500;
+const MAX_PLAYLIST_TRACKS_PAGINATED: usize = 200;
+const COVER_MAX_SIDE: u32 = 256;
 
 /// Kind of catalog card displayed on Home / Library / Sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +86,31 @@ impl LiveTrackItem {
     }
 }
 
+/// Live lyrics state for the full-screen player Lyrics panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveLyricsState {
+    pub uri: Option<String>,
+    pub loading: bool,
+    pub source: Option<String>,
+    pub synced: bool,
+    pub instrumental: bool,
+    pub lines: Vec<LyricLine>,
+    pub error: Option<String>,
+}
+
+impl LiveLyricsState {
+    #[must_use]
+    pub fn active_line(&self, position_ms: u32) -> Option<usize> {
+        if !self.synced || self.lines.is_empty() {
+            return None;
+        }
+        let started = self
+            .lines
+            .partition_point(|line| line.at_ms.is_some_and(|at| at <= position_ms));
+        started.checked_sub(1)
+    }
+}
+
 /// Persisted account-scoped catalog snapshot (stored via `crate::account_cache`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedCatalog {
@@ -84,6 +121,8 @@ struct PersistedCatalog {
     artists: Vec<LiveCardItem>,
     podcasts: Vec<LiveCardItem>,
     saved_tracks: Vec<LiveTrackItem>,
+    #[serde(default)]
+    saved_tracks_total: usize,
 }
 
 /// Live playback state reflected in the droplet tab and full-screen player sheet.
@@ -98,10 +137,11 @@ pub struct LiveNowPlaying {
     pub is_playing: bool,
     pub local_audio_active: bool,
     pub status_hint: Option<String>,
+    pub image_url: Option<String>,
 }
 
 /// Thread-safe snapshot of real Spotify account data rendered by `tv_ui.rs`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveCatalogSnapshot {
     pub signed_in: bool,
     pub loading: bool,
@@ -113,9 +153,20 @@ pub struct LiveCatalogSnapshot {
     pub artists: Vec<LiveCardItem>,
     pub podcasts: Vec<LiveCardItem>,
     pub saved_tracks: Vec<LiveTrackItem>,
+    pub saved_tracks_total: usize,
+    pub active_context_kind: Option<LiveItemKind>,
+    pub active_context_id: Option<String>,
+    pub active_context_uri: Option<String>,
+    pub active_context_image_url: Option<String>,
+    pub active_context_saved: bool,
     pub active_list_title: String,
     pub active_list_subtitle: String,
     pub active_tracks: Vec<LiveTrackItem>,
+    pub queue_tracks: Vec<LiveTrackItem>,
+    pub queue_index: usize,
+    pub liked_uris: HashSet<String>,
+    pub lyrics: LiveLyricsState,
+    pub eq: EqSettings,
     pub now_playing: Option<LiveNowPlaying>,
 }
 
@@ -138,20 +189,27 @@ pub enum LiveCommand {
     OpenLikedSongs,
     OpenPlaylist {
         id: String,
+        uri: String,
         title: String,
         subtitle: String,
+        image_url: Option<String>,
     },
     OpenAlbum {
         id: String,
+        uri: String,
         title: String,
         subtitle: String,
+        image_url: Option<String>,
     },
     OpenArtist {
         id: String,
+        uri: String,
         name: String,
+        image_url: Option<String>,
     },
     PlayTracks {
         uris: Vec<String>,
+        tracks: Vec<LiveTrackItem>,
         start_index: usize,
         track: LiveTrackItem,
     },
@@ -159,6 +217,22 @@ pub enum LiveCommand {
     NextTrack,
     PrevTrack,
     SeekRelativeMs(i64),
+    SetShuffle(bool),
+    SetRepeat(bool),
+    ToggleSaveActiveContext,
+    ToggleLikeTrack {
+        uri: String,
+        track: Option<LiveTrackItem>,
+    },
+    FetchLyrics {
+        uri: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration_ms: u32,
+    },
+    UpdateEq(EqSettings),
+    RequestCover(String),
     ClearSession,
 }
 
@@ -262,6 +336,29 @@ impl QuotaTransport {
         }
     }
 
+    async fn delete_empty(&mut self, token: &str, path: &str) -> Result<(), String> {
+        self.wait_cooldown().await;
+        let url = format!("{SPOTIFY_API_BASE}{path}");
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| format!("network error: {e}"))?;
+        if resp.status().as_u16() == 429 {
+            let wait = parse_retry_after(resp.headers());
+            self.cooldown_until = Instant::now() + wait;
+            return Err("Rate limited (429)".to_string());
+        }
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {}", resp.status().as_u16()))
+        }
+    }
+
     async fn post_empty(&mut self, token: &str, path: &str) -> Result<(), String> {
         self.wait_cooldown().await;
         let url = format!("{SPOTIFY_API_BASE}{path}");
@@ -334,8 +431,11 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
 pub struct WebOsLiveBridge {
     snapshot: Arc<Mutex<LiveCatalogSnapshot>>,
     cmd_tx: mpsc::Sender<LiveCommand>,
+    cover_tx: mpsc::Sender<String>,
+    decoded_covers: Arc<Mutex<Vec<(String, ColorImage)>>>,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    cover_worker: Option<JoinHandle<()>>,
 }
 
 impl WebOsLiveBridge {
@@ -348,21 +448,42 @@ impl WebOsLiveBridge {
     ) -> Self {
         let snapshot = Arc::new(Mutex::new(LiveCatalogSnapshot::default()));
         let (cmd_tx, cmd_rx) = mpsc::channel::<LiveCommand>();
+        let (cover_tx, cover_rx) = mpsc::channel::<String>();
+        let decoded_covers = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let snap_worker = Arc::clone(&snapshot);
         let shutdown_worker = Arc::clone(&shutdown);
+        let http_worker = http.clone();
+        let cache_worker = cache_dir.clone();
+        let on_change_worker = on_change.clone();
         let worker = thread::Builder::new()
             .name("webos-live-bridge".to_string())
             .spawn(move || {
                 run_live_worker(
-                    http,
-                    cache_dir,
+                    http_worker,
+                    cache_worker,
                     auth,
                     snap_worker,
-                    on_change,
+                    on_change_worker,
                     cmd_rx,
                     shutdown_worker,
+                );
+            })
+            .ok();
+
+        let decoded_ref = Arc::clone(&decoded_covers);
+        let shutdown_cover = Arc::clone(&shutdown);
+        let cover_worker = thread::Builder::new()
+            .name("webos-cover-loader".to_string())
+            .spawn(move || {
+                run_cover_worker(
+                    http,
+                    cache_dir.join("covers"),
+                    cover_rx,
+                    decoded_ref,
+                    on_change,
+                    shutdown_cover,
                 );
             })
             .ok();
@@ -370,8 +491,11 @@ impl WebOsLiveBridge {
         Self {
             snapshot,
             cmd_tx,
+            cover_tx,
+            decoded_covers,
             shutdown,
             worker,
+            cover_worker,
         }
     }
 
@@ -384,7 +508,19 @@ impl WebOsLiveBridge {
     }
 
     pub fn send(&self, cmd: LiveCommand) {
-        let _ = self.cmd_tx.send(cmd);
+        if let LiveCommand::RequestCover(url) = cmd {
+            let _ = self.cover_tx.send(url);
+        } else {
+            let _ = self.cmd_tx.send(cmd);
+        }
+    }
+
+    pub fn drain_decoded_covers(&self) -> Vec<(String, ColorImage)> {
+        let mut g = self
+            .decoded_covers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
     }
 }
 
@@ -393,6 +529,9 @@ impl Drop for WebOsLiveBridge {
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(LiveCommand::ClearSession);
         if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.cover_worker.take() {
             let _ = handle.join();
         }
     }
@@ -412,6 +551,103 @@ fn update_snapshot(
     }
 }
 
+fn run_cover_worker(
+    http: reqwest::Client,
+    covers_dir: PathBuf,
+    cover_rx: mpsc::Receiver<String>,
+    decoded_covers: Arc<Mutex<Vec<(String, ColorImage)>>>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&covers_dir);
+    let mut seen: HashSet<String> = HashSet::new();
+
+    while !shutdown.load(Ordering::SeqCst) {
+        let url = match cover_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(u) => u,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if url.trim().is_empty() || !seen.insert(url.clone()) {
+            continue;
+        }
+        if let Some(img) = rt.block_on(load_or_fetch_cover(&http, &covers_dir, &url)) {
+            {
+                let mut g = decoded_covers.lock().unwrap_or_else(|e| e.into_inner());
+                g.push((url, img));
+            }
+            if let Some(ref cb) = on_change {
+                cb();
+            }
+        }
+    }
+}
+
+fn cover_cache_path(covers_dir: &Path, url: &str) -> PathBuf {
+    let hash = Sha1::digest(url.as_bytes());
+    let mut hex = String::with_capacity(40);
+    for b in hash {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+    }
+    covers_dir.join(format!("{hex}.rgba"))
+}
+
+async fn load_or_fetch_cover(
+    http: &reqwest::Client,
+    covers_dir: &Path,
+    url: &str,
+) -> Option<ColorImage> {
+    let path = cover_cache_path(covers_dir, url);
+    if let Ok(bytes) = tokio::fs::read(&path).await
+        && bytes.len() >= 8
+    {
+        let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let h = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let expected = 8 + w.saturating_mul(h).saturating_mul(4);
+        if w > 0 && h > 0 && bytes.len() == expected {
+            return Some(ColorImage::from_rgba_unmultiplied([w, h], &bytes[8..]));
+        }
+    }
+
+    let resp = http
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let raw = resp.bytes().await.ok()?;
+    let dyn_img = image::load_from_memory(&raw).ok()?;
+    let resized = if dyn_img.width() > COVER_MAX_SIDE || dyn_img.height() > COVER_MAX_SIDE {
+        dyn_img.resize(COVER_MAX_SIDE, COVER_MAX_SIDE, FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let pixels = rgba.into_raw();
+
+    let mut disk = Vec::with_capacity(8 + pixels.len());
+    disk.extend_from_slice(&w.to_le_bytes());
+    disk.extend_from_slice(&h.to_le_bytes());
+    disk.extend_from_slice(&pixels);
+    let _ = tokio::fs::write(&path, &disk).await;
+
+    Some(ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        &pixels,
+    ))
+}
+
 fn run_live_worker(
     http: reqwest::Client,
     cache_dir: PathBuf,
@@ -421,7 +657,10 @@ fn run_live_worker(
     cmd_rx: mpsc::Receiver<LiveCommand>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
+    // Multi-threaded runtime keeps librespot's AP socket reader, AudioKeyManager,
+    // and Player tasks alive continuously even while this worker waits on cmd_rx.
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
     {
@@ -436,17 +675,21 @@ fn run_live_worker(
     };
 
     let cache_path = cache_dir.join("webos_live_catalog.json");
-    let mut transport = QuotaTransport::new(http);
+    let lyrics_cache_dir = cache_dir.join("lyrics");
+    let _ = std::fs::create_dir_all(&lyrics_cache_dir);
+
+    let mut transport = QuotaTransport::new(http.clone());
     let mut local_engine: Option<WebOsPlaybackEngine> = None;
     let mut tracklist_cache: HashMap<String, Vec<LiveTrackItem>> = HashMap::new();
     let mut loaded_albums = false;
     let mut loaded_artists = false;
     let mut loaded_podcasts = false;
+    let mut liked_fully_paginated = false;
     let mut last_refresh_at: Option<Instant> = None;
     let mut active_account_id: Option<String> = None;
 
     while !shutdown.load(Ordering::SeqCst) {
-        let cmd = match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+        let cmd = match cmd_rx.recv_timeout(Duration::from_millis(450)) {
             Ok(cmd) => cmd,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(ref engine) = local_engine
@@ -481,6 +724,7 @@ fn run_live_worker(
                 loaded_albums = false;
                 loaded_artists = false;
                 loaded_podcasts = false;
+                liked_fully_paginated = false;
                 last_refresh_at = None;
                 active_account_id = None;
                 update_snapshot(&snapshot, &on_change, |s| {
@@ -493,7 +737,6 @@ fn run_live_worker(
             } => {
                 if let Some(ref acc) = account_id {
                     active_account_id = Some(acc.clone());
-                    // 1. Instant account-scoped disk cache restore (0 API calls), matching upstream `account_cache`.
                     if let Some(cached) =
                         rt.block_on(account_cache::read::<PersistedCatalog>(&cache_path, acc))
                     {
@@ -510,6 +753,8 @@ fn run_live_worker(
                         loaded_albums = !cached.albums.is_empty();
                         loaded_artists = !cached.artists.is_empty();
                         loaded_podcasts = !cached.podcasts.is_empty();
+                        liked_fully_paginated = cached.saved_tracks_total > 0
+                            && cached.saved_tracks.len() >= cached.saved_tracks_total;
                         update_snapshot(&snapshot, &on_change, |s| {
                             s.signed_in = true;
                             s.display_name = cached.display_name.or_else(|| display_name.clone());
@@ -518,11 +763,18 @@ fn run_live_worker(
                             s.albums = cached.albums;
                             s.artists = cached.artists;
                             s.podcasts = cached.podcasts;
+                            s.saved_tracks_total = cached.saved_tracks_total;
+                            s.liked_uris =
+                                cached.saved_tracks.iter().map(|t| t.uri.clone()).collect();
                             if s.active_tracks.is_empty() && !cached.saved_tracks.is_empty() {
+                                s.active_context_kind = Some(LiveItemKind::LikedSongs);
+                                s.active_context_id = Some("liked".to_string());
+                                s.active_context_uri =
+                                    Some("spotify:collection:tracks".to_string());
                                 s.active_list_title = "Любимые треки".to_string();
                                 s.active_list_subtitle = format!(
                                     "Ваша медиатека • {} треков",
-                                    cached.saved_tracks.len()
+                                    cached.saved_tracks_total.max(cached.saved_tracks.len())
                                 );
                                 s.active_tracks = cached.saved_tracks.clone();
                             }
@@ -531,7 +783,6 @@ fn run_live_worker(
                     }
                 }
 
-                // Respect minimum refresh interval to avoid burning Spotify Web API quota.
                 if let Some(last) = last_refresh_at
                     && last.elapsed() < MIN_REFRESH_INTERVAL
                 {
@@ -596,7 +847,7 @@ fn run_live_worker(
                 match section {
                     LiveLibrarySection::Albums => {
                         if let Ok(val) =
-                            rt.block_on(transport.get_json(&token, "/me/albums?limit=20"))
+                            rt.block_on(transport.get_json(&token, "/me/albums?limit=30"))
                         {
                             let albums = parse_saved_albums(&val);
                             loaded_albums = true;
@@ -609,7 +860,7 @@ fn run_live_worker(
                     }
                     LiveLibrarySection::Artists => {
                         if let Ok(val) = rt.block_on(
-                            transport.get_json(&token, "/me/following?type=artist&limit=20"),
+                            transport.get_json(&token, "/me/following?type=artist&limit=30"),
                         ) {
                             let artists = parse_followed_artists(&val);
                             loaded_artists = true;
@@ -622,7 +873,7 @@ fn run_live_worker(
                     }
                     LiveLibrarySection::Podcasts => {
                         if let Ok(val) =
-                            rt.block_on(transport.get_json(&token, "/me/shows?limit=20"))
+                            rt.block_on(transport.get_json(&token, "/me/shows?limit=30"))
                         {
                             let shows = parse_saved_shows(&val);
                             loaded_podcasts = true;
@@ -639,27 +890,85 @@ fn run_live_worker(
                 }
             }
             LiveCommand::OpenLikedSongs => {
-                let tracks = snapshot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .saved_tracks
-                    .clone();
-                let count = tracks.len();
+                let (mut tracks, total) = {
+                    let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    (g.saved_tracks.clone(), g.saved_tracks_total)
+                };
                 update_snapshot(&snapshot, &on_change, |s| {
+                    s.active_context_kind = Some(LiveItemKind::LikedSongs);
+                    s.active_context_id = Some("liked".to_string());
+                    s.active_context_uri = Some("spotify:collection:tracks".to_string());
+                    s.active_context_image_url = None;
+                    s.active_context_saved = true;
                     s.active_list_title = "Любимые треки".to_string();
-                    s.active_list_subtitle = format!("Ваша медиатека • {count} треков");
-                    s.active_tracks = tracks;
+                    s.active_list_subtitle =
+                        format!("Ваша медиатека • {} треков", total.max(tracks.len()));
+                    s.active_tracks = tracks.clone();
                 });
+
+                if !liked_fully_paginated
+                    && tracks.len() < total.min(MAX_LIKED_TRACKS_PAGINATED)
+                    && let Ok(token) = (auth.fresh_web_token)()
+                {
+                    let mut offset = tracks.len();
+                    let target = total.min(MAX_LIKED_TRACKS_PAGINATED);
+                    while offset < target && !shutdown.load(Ordering::SeqCst) {
+                        let path = format!("/me/tracks?limit=50&offset={offset}");
+                        match rt.block_on(transport.get_json(&token, &path)) {
+                            Ok(val) => {
+                                let page = parse_saved_tracks(&val);
+                                if page.is_empty() {
+                                    break;
+                                }
+                                offset += page.len();
+                                tracks.extend(page);
+                                update_snapshot(&snapshot, &on_change, |s| {
+                                    for tr in &tracks {
+                                        s.liked_uris.insert(tr.uri.clone());
+                                    }
+                                    s.saved_tracks = tracks.clone();
+                                    if s.active_context_kind == Some(LiveItemKind::LikedSongs) {
+                                        s.active_tracks = tracks.clone();
+                                        s.active_list_subtitle = format!(
+                                            "Ваша медиатека • {} треков",
+                                            total.max(tracks.len())
+                                        );
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                log_server::push_log(
+                                    "WARN",
+                                    &format!(
+                                        "[LIVE] Liked tracks pagination stopped at {offset}: {e}"
+                                    ),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    liked_fully_paginated = tracks.len() >= target;
+                    if let Some(ref acc) = active_account_id {
+                        persist_snapshot(&rt, &cache_path, acc, &snapshot);
+                    }
+                }
             }
             LiveCommand::OpenPlaylist {
                 id,
+                uri,
                 title,
                 subtitle,
+                image_url,
             } => {
                 let cache_key = format!("playlist:{id}");
                 if let Some(cached) = tracklist_cache.get(&cache_key).cloned() {
                     let n = cached.len();
                     update_snapshot(&snapshot, &on_change, |s| {
+                        s.active_context_kind = Some(LiveItemKind::Playlist);
+                        s.active_context_id = Some(id.clone());
+                        s.active_context_uri = Some(uri.clone());
+                        s.active_context_image_url = image_url.clone();
+                        s.active_context_saved = s.playlists.iter().any(|p| p.id == id);
                         s.active_list_title = title;
                         s.active_list_subtitle = format!("{subtitle} • {n} треков");
                         s.active_tracks = cached;
@@ -667,6 +976,11 @@ fn run_live_worker(
                     continue;
                 }
                 update_snapshot(&snapshot, &on_change, |s| {
+                    s.active_context_kind = Some(LiveItemKind::Playlist);
+                    s.active_context_id = Some(id.clone());
+                    s.active_context_uri = Some(uri.clone());
+                    s.active_context_image_url = image_url.clone();
+                    s.active_context_saved = s.playlists.iter().any(|p| p.id == id);
                     s.active_list_title = title.clone();
                     s.active_list_subtitle = format!("{subtitle} • Загрузка...");
                     s.active_tracks.clear();
@@ -692,13 +1006,20 @@ fn run_live_worker(
             }
             LiveCommand::OpenAlbum {
                 id,
+                uri,
                 title,
                 subtitle,
+                image_url,
             } => {
                 let cache_key = format!("album:{id}");
                 if let Some(cached) = tracklist_cache.get(&cache_key).cloned() {
                     let n = cached.len();
                     update_snapshot(&snapshot, &on_change, |s| {
+                        s.active_context_kind = Some(LiveItemKind::Album);
+                        s.active_context_id = Some(id.clone());
+                        s.active_context_uri = Some(uri.clone());
+                        s.active_context_image_url = image_url.clone();
+                        s.active_context_saved = s.albums.iter().any(|a| a.id == id);
                         s.active_list_title = title;
                         s.active_list_subtitle = format!("{subtitle} • {n} треков");
                         s.active_tracks = cached;
@@ -706,12 +1027,23 @@ fn run_live_worker(
                     continue;
                 }
                 update_snapshot(&snapshot, &on_change, |s| {
+                    s.active_context_kind = Some(LiveItemKind::Album);
+                    s.active_context_id = Some(id.clone());
+                    s.active_context_uri = Some(uri.clone());
+                    s.active_context_image_url = image_url.clone();
+                    s.active_context_saved = s.albums.iter().any(|a| a.id == id);
                     s.active_list_title = title.clone();
                     s.active_list_subtitle = format!("{subtitle} • Загрузка...");
                     s.active_tracks.clear();
                 });
                 if let Ok(token) = (auth.fresh_web_token)() {
-                    match rt.block_on(fetch_album_tracks(&mut transport, &token, &id, &title)) {
+                    match rt.block_on(fetch_album_tracks(
+                        &mut transport,
+                        &token,
+                        &id,
+                        &title,
+                        image_url.as_deref(),
+                    )) {
                         Ok(list) => {
                             let n = list.len();
                             tracklist_cache.insert(cache_key, list.clone());
@@ -729,11 +1061,21 @@ fn run_live_worker(
                     }
                 }
             }
-            LiveCommand::OpenArtist { id, name } => {
+            LiveCommand::OpenArtist {
+                id,
+                uri,
+                name,
+                image_url,
+            } => {
                 let cache_key = format!("artist:{id}");
                 if let Some(cached) = tracklist_cache.get(&cache_key).cloned() {
                     let n = cached.len();
                     update_snapshot(&snapshot, &on_change, |s| {
+                        s.active_context_kind = Some(LiveItemKind::Artist);
+                        s.active_context_id = Some(id.clone());
+                        s.active_context_uri = Some(uri.clone());
+                        s.active_context_image_url = image_url.clone();
+                        s.active_context_saved = s.artists.iter().any(|a| a.id == id);
                         s.active_list_title = name;
                         s.active_list_subtitle = format!("Популярные треки • {n}");
                         s.active_tracks = cached;
@@ -741,31 +1083,55 @@ fn run_live_worker(
                     continue;
                 }
                 update_snapshot(&snapshot, &on_change, |s| {
+                    s.active_context_kind = Some(LiveItemKind::Artist);
+                    s.active_context_id = Some(id.clone());
+                    s.active_context_uri = Some(uri.clone());
+                    s.active_context_image_url = image_url.clone();
+                    s.active_context_saved = s.artists.iter().any(|a| a.id == id);
                     s.active_list_title = name.clone();
                     s.active_list_subtitle = "Популярные треки • Загрузка...".to_string();
                     s.active_tracks.clear();
                 });
-                if let Ok(token) = (auth.fresh_web_token)() {
-                    match rt.block_on(fetch_artist_top_tracks(&mut transport, &token, &id)) {
-                        Ok(list) => {
-                            let n = list.len();
-                            tracklist_cache.insert(cache_key, list.clone());
-                            update_snapshot(&snapshot, &on_change, |s| {
-                                s.active_list_title = name;
-                                s.active_list_subtitle = format!("Популярные треки • {n}");
-                                s.active_tracks = list;
-                            });
-                        }
-                        Err(e) => {
-                            update_snapshot(&snapshot, &on_change, |s| {
-                                s.active_list_subtitle = format!("Ошибка загрузки: {e}");
-                            });
-                        }
+
+                let mut loaded_list: Result<Vec<LiveTrackItem>, String> =
+                    Err("Сессия не готова".to_string());
+                if let Some(session) = local_engine.as_ref().and_then(|e| e.session())
+                    && let Ok(mapped) =
+                        rt.block_on(fetch_artist_top_tracks_via_session(session, &id))
+                    && !mapped.is_empty()
+                {
+                    loaded_list = Ok(mapped);
+                }
+                if loaded_list.is_err()
+                    && let Ok(token) = (auth.fresh_web_token)()
+                {
+                    loaded_list = rt.block_on(fetch_artist_top_tracks_with_fallback(
+                        &mut transport,
+                        &token,
+                        &id,
+                    ));
+                }
+
+                match loaded_list {
+                    Ok(list) => {
+                        let n = list.len();
+                        tracklist_cache.insert(cache_key, list.clone());
+                        update_snapshot(&snapshot, &on_change, |s| {
+                            s.active_list_title = name;
+                            s.active_list_subtitle = format!("Популярные треки • {n}");
+                            s.active_tracks = list;
+                        });
+                    }
+                    Err(e) => {
+                        update_snapshot(&snapshot, &on_change, |s| {
+                            s.active_list_subtitle = format!("Ошибка загрузки: {e}");
+                        });
                     }
                 }
             }
             LiveCommand::PlayTracks {
                 uris,
+                tracks,
                 start_index,
                 track,
             } => {
@@ -822,6 +1188,8 @@ fn run_live_worker(
                 }
 
                 update_snapshot(&snapshot, &on_change, |s| {
+                    s.queue_tracks = tracks;
+                    s.queue_index = start_index;
                     s.now_playing = Some(LiveNowPlaying {
                         uri: Some(track.uri),
                         title: track.title,
@@ -832,6 +1200,7 @@ fn run_live_worker(
                         is_playing: true,
                         local_audio_active: played_locally,
                         status_hint,
+                        image_url: track.image_url,
                     });
                 });
             }
@@ -875,6 +1244,27 @@ fn run_live_worker(
                 } else if let Ok(token) = (auth.fresh_web_token)() {
                     let _ = rt.block_on(transport.post_empty(&token, "/me/player/next"));
                 }
+                update_snapshot(&snapshot, &on_change, |s| {
+                    if !s.queue_tracks.is_empty() {
+                        s.queue_index = (s.queue_index + 1) % s.queue_tracks.len();
+                        if let Some(tr) = s.queue_tracks.get(s.queue_index).cloned() {
+                            s.now_playing = Some(LiveNowPlaying {
+                                uri: Some(tr.uri),
+                                title: tr.title,
+                                artist: tr.artist,
+                                album: tr.album,
+                                duration_ms: tr.duration_ms.max(1000),
+                                position_ms: 0,
+                                is_playing: true,
+                                local_audio_active: local_engine
+                                    .as_ref()
+                                    .is_some_and(|e| e.has_live_player()),
+                                status_hint: None,
+                                image_url: tr.image_url,
+                            });
+                        }
+                    }
+                });
             }
             LiveCommand::PrevTrack => {
                 if let Some(ref mut engine) = local_engine
@@ -884,6 +1274,28 @@ fn run_live_worker(
                 } else if let Ok(token) = (auth.fresh_web_token)() {
                     let _ = rt.block_on(transport.post_empty(&token, "/me/player/previous"));
                 }
+                update_snapshot(&snapshot, &on_change, |s| {
+                    if !s.queue_tracks.is_empty() {
+                        s.queue_index =
+                            (s.queue_index + s.queue_tracks.len() - 1) % s.queue_tracks.len();
+                        if let Some(tr) = s.queue_tracks.get(s.queue_index).cloned() {
+                            s.now_playing = Some(LiveNowPlaying {
+                                uri: Some(tr.uri),
+                                title: tr.title,
+                                artist: tr.artist,
+                                album: tr.album,
+                                duration_ms: tr.duration_ms.max(1000),
+                                position_ms: 0,
+                                is_playing: true,
+                                local_audio_active: local_engine
+                                    .as_ref()
+                                    .is_some_and(|e| e.has_live_player()),
+                                status_hint: None,
+                                image_url: tr.image_url,
+                            });
+                        }
+                    }
+                });
             }
             LiveCommand::SeekRelativeMs(delta) => {
                 let target_ms = snapshot
@@ -915,13 +1327,156 @@ fn run_live_worker(
                     }
                 });
             }
+            LiveCommand::SetShuffle(enabled) => {
+                if let Some(ref mut engine) = local_engine {
+                    let _ = engine.execute_command(PlaybackCommand::SetShuffle(enabled));
+                }
+            }
+            LiveCommand::SetRepeat(enabled) => {
+                if let Some(ref mut engine) = local_engine {
+                    use crate::platform::webos::player_engine::RepeatMode;
+                    let _ = engine.execute_command(PlaybackCommand::SetRepeat(if enabled {
+                        RepeatMode::Context
+                    } else {
+                        RepeatMode::Off
+                    }));
+                }
+            }
+            LiveCommand::ToggleSaveActiveContext => {
+                let (kind, id, uri, was_saved) = {
+                    let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        g.active_context_kind,
+                        g.active_context_id.clone(),
+                        g.active_context_uri.clone(),
+                        g.active_context_saved,
+                    )
+                };
+                if let (Some(kind), Some(id), Some(uri)) = (kind, id, uri)
+                    && kind != LiveItemKind::LikedSongs
+                    && let Ok(token) = (auth.fresh_web_token)()
+                {
+                    let res = match kind {
+                        LiveItemKind::Artist => {
+                            let path = format!("/me/following?type=artist&ids={id}");
+                            if was_saved {
+                                rt.block_on(transport.delete_empty(&token, &path))
+                            } else {
+                                rt.block_on(transport.put_empty(&token, &path))
+                            }
+                        }
+                        _ => {
+                            let path = format!("/me/library?uris={uri}");
+                            if was_saved {
+                                rt.block_on(transport.delete_empty(&token, &path))
+                            } else {
+                                rt.block_on(transport.put_empty(&token, &path))
+                            }
+                        }
+                    };
+                    if res.is_ok() {
+                        update_snapshot(&snapshot, &on_change, |s| {
+                            s.active_context_saved = !was_saved;
+                        });
+                    }
+                }
+            }
+            LiveCommand::ToggleLikeTrack { uri, track } => {
+                let was_liked = snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .liked_uris
+                    .contains(&uri);
+                if let Ok(token) = (auth.fresh_web_token)() {
+                    let path = format!("/me/library?uris={uri}");
+                    let res = if was_liked {
+                        rt.block_on(transport.delete_empty(&token, &path))
+                    } else {
+                        rt.block_on(transport.put_empty(&token, &path))
+                    };
+                    if res.is_ok() {
+                        update_snapshot(&snapshot, &on_change, |s| {
+                            if was_liked {
+                                s.liked_uris.remove(&uri);
+                                s.saved_tracks.retain(|t| t.uri != uri);
+                            } else {
+                                s.liked_uris.insert(uri.clone());
+                                if let Some(tr) = track {
+                                    s.saved_tracks.insert(0, tr);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            LiveCommand::FetchLyrics {
+                uri,
+                title,
+                artist,
+                album,
+                duration_ms,
+            } => {
+                update_snapshot(&snapshot, &on_change, |s| {
+                    s.lyrics = LiveLyricsState {
+                        uri: Some(uri.clone()),
+                        loading: true,
+                        source: None,
+                        synced: false,
+                        instrumental: false,
+                        lines: Vec::new(),
+                        error: None,
+                    };
+                });
+                let session_ref = local_engine.as_ref().and_then(|e| e.session());
+                let result = rt.block_on(fetch_lyrics_cascade(
+                    &http,
+                    &lyrics_cache_dir,
+                    session_ref,
+                    &uri,
+                    &LyricsQuery {
+                        artist,
+                        title,
+                        album,
+                        duration_ms,
+                    },
+                ));
+                update_snapshot(&snapshot, &on_change, |s| {
+                    s.lyrics.loading = false;
+                    match result {
+                        Ok(Some((source, lyr))) => {
+                            s.lyrics.source = Some(source);
+                            s.lyrics.synced = lyr.synced;
+                            s.lyrics.instrumental = lyr.instrumental;
+                            s.lyrics.lines = lyr.lines;
+                        }
+                        Ok(None) => {
+                            s.lyrics.error = Some("Текст не найден".to_string());
+                        }
+                        Err(e) => {
+                            s.lyrics.error = Some(e);
+                        }
+                    }
+                });
+            }
+            LiveCommand::UpdateEq(settings) => {
+                if let Some(ref engine) = local_engine {
+                    let handle = engine.eq_handle();
+                    if let Ok(mut g) = handle.lock() {
+                        *g = settings;
+                    }
+                }
+                update_snapshot(&snapshot, &on_change, |s| {
+                    s.eq = settings;
+                });
+            }
+            LiveCommand::RequestCover(_) => {}
         }
     }
 }
 
 fn persist_snapshot(
     rt: &tokio::runtime::Runtime,
-    path: &std::path::Path,
+    path: &Path,
     account_id: &str,
     snapshot: &Arc<Mutex<LiveCatalogSnapshot>>,
 ) {
@@ -935,6 +1490,7 @@ fn persist_snapshot(
             artists: g.artists.clone(),
             podcasts: g.podcasts.clone(),
             saved_tracks: g.saved_tracks.clone(),
+            saved_tracks_total: g.saved_tracks_total,
         }
     };
     let cache = account_cache::Cache::new(account_id.to_string(), persisted);
@@ -950,7 +1506,10 @@ async fn try_start_local_engine(
     creds: Credentials,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Option<WebOsPlaybackEngine> {
-    let config = EngineConfig::default();
+    let config = EngineConfig {
+        eq: eq::shared(),
+        ..EngineConfig::default()
+    };
     let session_cfg = config.build_session_config(None);
     let cache = config.open_cache().ok();
     let session = Session::new(session_cfg, cache);
@@ -1003,11 +1562,17 @@ async fn refresh_core_catalog(
     );
 
     let playlists_res = transport.get_json(token, "/me/playlists?limit=20").await;
-    let saved_res = transport.get_json(token, "/me/tracks?limit=30").await;
+    let saved_res = transport.get_json(token, "/me/tracks?limit=50").await;
     let recent_res = transport
         .get_json(token, "/me/player/recently-played?limit=16")
         .await;
 
+    let saved_total = saved_res
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("total"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
     let saved_tracks = saved_res
         .as_ref()
         .ok()
@@ -1019,7 +1584,7 @@ async fn refresh_core_catalog(
         id: "liked".to_string(),
         uri: "spotify:collection:tracks".to_string(),
         title: "Любимые треки".to_string(),
-        subtitle: format!("{} треков", saved_tracks.len()),
+        subtitle: format!("{} треков", saved_total.max(saved_tracks.len())),
         image_url: None,
         kind: LiveItemKind::LikedSongs,
     });
@@ -1061,10 +1626,11 @@ async fn refresh_core_catalog(
     log_server::push_log(
         "INFO",
         &format!(
-            "[LIVE] Core catalog synced: user={:?} playlists={} liked_tracks={} home_cards={}",
+            "[LIVE] Core catalog synced: user={:?} playlists={} liked_tracks={}/{} home_cards={}",
             display_name,
             playlists.len(),
             saved_tracks.len(),
+            saved_total.max(saved_tracks.len()),
             home_cards.len(),
         ),
     );
@@ -1078,9 +1644,20 @@ async fn refresh_core_catalog(
         }
         s.home_cards = home_cards;
         s.playlists = playlists;
+        s.saved_tracks_total = saved_total.max(saved_tracks.len());
+        for tr in &saved_tracks {
+            s.liked_uris.insert(tr.uri.clone());
+        }
         if s.active_tracks.is_empty() && !saved_tracks.is_empty() {
+            s.active_context_kind = Some(LiveItemKind::LikedSongs);
+            s.active_context_id = Some("liked".to_string());
+            s.active_context_uri = Some("spotify:collection:tracks".to_string());
+            s.active_context_saved = true;
             s.active_list_title = "Любимые треки".to_string();
-            s.active_list_subtitle = format!("Ваша медиатека • {} треков", saved_tracks.len());
+            s.active_list_subtitle = format!(
+                "Ваша медиатека • {} треков",
+                s.saved_tracks_total.max(saved_tracks.len())
+            );
             s.active_tracks = saved_tracks.clone();
         }
         s.saved_tracks = saved_tracks;
@@ -1092,10 +1669,24 @@ async fn fetch_playlist_tracks(
     token: &str,
     playlist_id: &str,
 ) -> Result<Vec<LiveTrackItem>, String> {
-    let val = transport
-        .get_json(token, &format!("/playlists/{playlist_id}/tracks?limit=30"))
-        .await?;
-    Ok(parse_saved_tracks(&val))
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < MAX_PLAYLIST_TRACKS_PAGINATED {
+        let val = transport
+            .get_json(
+                token,
+                &format!("/playlists/{playlist_id}/tracks?limit=50&offset={offset}"),
+            )
+            .await?;
+        let page = parse_saved_tracks(&val);
+        let n = page.len();
+        out.extend(page);
+        if n < 50 || val.get("next").and_then(Value::as_str).is_none() {
+            break;
+        }
+        offset += n;
+    }
+    Ok(out)
 }
 
 async fn fetch_album_tracks(
@@ -1103,47 +1694,409 @@ async fn fetch_album_tracks(
     token: &str,
     album_id: &str,
     album_name: &str,
+    album_image_url: Option<&str>,
 ) -> Result<Vec<LiveTrackItem>, String> {
-    let val = transport
-        .get_json(token, &format!("/albums/{album_id}/tracks?limit=30"))
-        .await?;
     let mut out = Vec::new();
-    if let Some(items) = val.get("items").and_then(Value::as_array) {
-        for item in items {
-            if let Some(mut track) = parse_track_object(item) {
-                if track.album.is_empty() {
-                    track.album = album_name.to_string();
+    let mut offset = 0usize;
+    while offset < MAX_PLAYLIST_TRACKS_PAGINATED {
+        let val = transport
+            .get_json(
+                token,
+                &format!("/albums/{album_id}/tracks?limit=50&offset={offset}"),
+            )
+            .await?;
+        let mut count = 0usize;
+        if let Some(items) = val.get("items").and_then(Value::as_array) {
+            for item in items {
+                if let Some(mut track) = parse_track_object(item) {
+                    if track.album.is_empty() {
+                        track.album = album_name.to_string();
+                    }
+                    if track.image_url.is_none() {
+                        track.image_url = album_image_url.map(ToOwned::to_owned);
+                    }
+                    out.push(track);
+                    count += 1;
                 }
-                out.push(track);
             }
+        }
+        if count < 50 || val.get("next").and_then(Value::as_str).is_none() {
+            break;
+        }
+        offset += count;
+    }
+    Ok(out)
+}
+
+async fn fetch_artist_top_tracks_via_session(
+    session: &Session,
+    artist_id: &str,
+) -> Result<Vec<LiveTrackItem>, String> {
+    let id = SpotifyId::from_base62(artist_id).map_err(|e| format!("bad id: {e}"))?;
+    let uri = SpotifyUri::Artist { id };
+    let artist = SessionArtist::get(session, &uri)
+        .await
+        .map_err(|e| format!("session artist: {e}"))?;
+    let country = session.country();
+    let top = artist
+        .top_tracks
+        .iter()
+        .find(|t| t.country == country)
+        .or_else(|| artist.top_tracks.iter().find(|t| t.country == "ZZ"))
+        .ok_or_else(|| "no top tracks".to_string())?;
+    let mut out = Vec::new();
+    for track_uri in top.tracks.iter().take(15) {
+        if let Ok(tr) = SessionTrack::get(session, track_uri).await {
+            let artists = tr
+                .artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let img = tr
+                .album
+                .covers
+                .first()
+                .map(|c| format!("https://i.scdn.co/image/{}", c.id));
+            out.push(LiveTrackItem {
+                uri: track_uri.to_uri(),
+                title: tr.name,
+                artist: artists,
+                album: tr.album.name,
+                duration_ms: tr.duration.max(0) as u32,
+                image_url: img,
+            });
         }
     }
     Ok(out)
 }
 
-async fn fetch_artist_top_tracks(
+async fn fetch_artist_top_tracks_with_fallback(
     transport: &mut QuotaTransport,
     token: &str,
     artist_id: &str,
 ) -> Result<Vec<LiveTrackItem>, String> {
-    let val = transport
-        .get_json(token, &format!("/artists/{artist_id}/top-tracks"))
+    // 1. Try /artists/{id}/top-tracks?market=from_token
+    if let Ok(val) = transport
+        .get_json(
+            token,
+            &format!("/artists/{artist_id}/top-tracks?market=from_token"),
+        )
+        .await
+    {
+        let mut out = Vec::new();
+        if let Some(tracks) = val.get("tracks").and_then(Value::as_array) {
+            for item in tracks {
+                if let Some(track) = parse_track_object(item) {
+                    out.push(track);
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+
+    // 2. Fallback: fetch artist's albums and load tracks from top releases
+    let albums_val = transport
+        .get_json(
+            token,
+            &format!("/artists/{artist_id}/albums?include_groups=album,single&limit=5"),
+        )
         .await?;
-    let mut out = Vec::new();
-    if let Some(tracks) = val.get("tracks").and_then(Value::as_array) {
-        for item in tracks {
-            if let Some(track) = parse_track_object(item) {
-                out.push(track);
+    let mut tracks = Vec::new();
+    if let Some(items) = albums_val.get("items").and_then(Value::as_array) {
+        for alb in items.iter().take(2) {
+            let Some(alb_id) = alb.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let alb_name = alb.get("name").and_then(Value::as_str).unwrap_or("");
+            let alb_img = first_image_url(alb);
+            if let Ok(alb_tracks) =
+                fetch_album_tracks(transport, token, alb_id, alb_name, alb_img.as_deref()).await
+            {
+                tracks.extend(alb_tracks);
+                if tracks.len() >= 15 {
+                    break;
+                }
             }
         }
     }
-    Ok(out)
+    if tracks.is_empty() {
+        Err("Треки исполнителя недоступны".to_string())
+    } else {
+        Ok(tracks)
+    }
+}
+
+async fn fetch_lyrics_cascade(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    session: Option<&Session>,
+    uri: &str,
+    query: &LyricsQuery,
+) -> Result<Option<(String, Lyrics)>, String> {
+    // 1. Spotify color-lyrics via playback session (if available)
+    if let Some(sess) = session
+        && let Some(track_id) = uri.strip_prefix("spotify:track:")
+        && let Ok(login) = sess.login5().auth_token().await
+        && let Ok(client_token) = sess.spclient().client_token().await
+    {
+        let url = format!(
+            "https://spclient.wg.spotify.com/color-lyrics/v2/track/{track_id}?format=json&vocalRemoval=false&market=from_token"
+        );
+        if let Ok(resp) = http
+            .get(&url)
+            .bearer_auth(&login.access_token)
+            .header("client-token", &client_token)
+            .header("app-platform", "WebPlayer")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(json) = resp.json::<Value>().await
+            && let Some(lyr) = lyrics::from_spotify(&json)
+        {
+            return Ok(Some(("Spotify".to_string(), lyr)));
+        }
+    }
+
+    // 2. LRCLIB (upstream Spotifast primary external lyrics provider, disk cached)
+    if let Ok(Some(lyr)) = lyrics::fetch(http, cache_dir, query).await {
+        return Ok(Some(("LRCLIB".to_string(), lyr)));
+    }
+
+    // 3. Genius (public search + HTML lyrics container scrape)
+    if let Some(lyr) = fetch_genius_lyrics(http, &query.artist, &query.title).await {
+        return Ok(Some(("Genius".to_string(), lyr)));
+    }
+
+    // 4. Musixmatch (best-effort desktop API / fallback gracefully if captcha/rate-limited)
+    if let Some(lyr) = fetch_musixmatch_lyrics(http, &query.artist, &query.title).await {
+        return Ok(Some(("Musixmatch".to_string(), lyr)));
+    }
+
+    // 5. Lyrics.ovh plain-text fallback
+    if let Some(lyr) = fetch_lyrics_ovh(http, &query.artist, &query.title).await {
+        return Ok(Some(("Lyrics.ovh".to_string(), lyr)));
+    }
+
+    Ok(None)
+}
+
+async fn fetch_genius_lyrics(http: &reqwest::Client, artist: &str, title: &str) -> Option<Lyrics> {
+    let q = format!("{artist} {title}");
+    let resp = http
+        .get("https://genius.com/api/search/multi")
+        .query(&[("q", q.as_str())])
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36",
+        )
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<Value>().await.ok()?;
+    let sections = json.pointer("/response/sections")?.as_array()?;
+    let mut song_url: Option<String> = None;
+    for sec in sections {
+        if sec.get("type").and_then(Value::as_str) == Some("song")
+            && let Some(hits) = sec.get("hits").and_then(Value::as_array)
+            && let Some(first) = hits.first()
+            && let Some(url) = first.pointer("/result/url").and_then(Value::as_str)
+        {
+            song_url = Some(url.to_string());
+            break;
+        }
+    }
+    let page_url = song_url?;
+    let html_resp = http
+        .get(&page_url)
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36",
+        )
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !html_resp.status().is_success() {
+        return None;
+    }
+    let html = html_resp.text().await.ok()?;
+    let lines = extract_genius_lines(&html);
+    if lines.is_empty() {
+        None
+    } else {
+        Some(Lyrics {
+            lines,
+            synced: false,
+            instrumental: false,
+        })
+    }
+}
+
+fn extract_genius_lines(html: &str) -> Vec<LyricLine> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("data-lyrics-container=\"true\"") {
+        let after_attr = &rest[pos..];
+        let Some(gt) = after_attr.find('>') else {
+            break;
+        };
+        let content_start = &after_attr[gt + 1..];
+        let end = content_start
+            .find("</div>")
+            .unwrap_or(content_start.len().min(16_384));
+        let raw_block = &content_start[..end];
+        let normalized = raw_block
+            .replace("<br/>", "\n")
+            .replace("<br />", "\n")
+            .replace("<br>", "\n");
+        let stripped = strip_html_tags(&normalized);
+        for line in stripped.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                out.push(LyricLine {
+                    at_ms: None,
+                    text: decode_basic_entities(trimmed),
+                });
+            }
+        }
+        rest = &content_start[end..];
+    }
+    out
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn decode_basic_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+async fn fetch_musixmatch_lyrics(
+    http: &reqwest::Client,
+    artist: &str,
+    title: &str,
+) -> Option<Lyrics> {
+    let resp = http
+        .get("https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get")
+        .query(&[
+            ("format", "json"),
+            ("namespace", "lyrics_richsynched"),
+            ("subtitle_format", "mxm"),
+            ("app_id", "web-desktop-app-v1.0"),
+            ("q_track", title),
+            ("q_artist", artist),
+        ])
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36",
+        )
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<Value>().await.ok()?;
+    let body = json
+        .pointer("/message/body/macro_calls/track.lyrics.get/message/body/lyrics/lyrics_body")
+        .and_then(Value::as_str)?;
+    let lines: Vec<LyricLine> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains("*******"))
+        .map(|l| LyricLine {
+            at_ms: None,
+            text: l.to_string(),
+        })
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(Lyrics {
+            lines,
+            synced: false,
+            instrumental: false,
+        })
+    }
+}
+
+async fn fetch_lyrics_ovh(http: &reqwest::Client, artist: &str, title: &str) -> Option<Lyrics> {
+    let primary_artist = artist.split(',').next().unwrap_or(artist).trim();
+    let resp = http
+        .get(format!(
+            "https://api.lyrics.ovh/v1/{}/{}",
+            urlencoding::encode(primary_artist),
+            urlencoding::encode(title)
+        ))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<Value>().await.ok()?;
+    let raw = json.get("lyrics").and_then(Value::as_str)?;
+    let lines: Vec<LyricLine> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| LyricLine {
+            at_ms: None,
+            text: l.to_string(),
+        })
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(Lyrics {
+            lines,
+            synced: false,
+            instrumental: false,
+        })
+    }
 }
 
 fn first_image_url(val: &Value) -> Option<String> {
     val.get("images")
         .and_then(Value::as_array)
-        .and_then(|arr| arr.last().or_else(|| arr.first()))
+        .and_then(|arr| {
+            // Prefer medium ~300px image if available, else first/last
+            arr.iter()
+                .find(|img| {
+                    img.get("width")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|w| (160..=400).contains(&w))
+                })
+                .or_else(|| arr.first())
+                .or_else(|| arr.last())
+        })
         .and_then(|img| img.get("url"))
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
@@ -1414,5 +2367,14 @@ mod tests {
         assert_eq!(parse_retry_after(&h), MAX_RETRY_AFTER);
         h.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
         assert_eq!(parse_retry_after(&h), Duration::from_secs(7));
+    }
+
+    #[test]
+    fn extracts_genius_lyrics_blocks_cleanly() {
+        let html = r#"<div data-lyrics-container="true">Line one<br/>Line &amp; two</div>"#;
+        let lines = extract_genius_lines(html);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "Line one");
+        assert_eq!(lines[1].text, "Line & two");
     }
 }
