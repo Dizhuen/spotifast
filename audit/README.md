@@ -41,3 +41,21 @@
 | 1 | Кусок 5 | `FAIL` | Синхронизированы встроенный JSON в `index.html`, точные метрики (`191 002` LOC в `src/*.rs`, `2 119` тестов, `22 P0 / 6 P1` 1-к-1 с Куском 3). |
 | 2 | Кусок 5 | `FAIL` | Внедрены XSS-безопасные `esc()`/`safeHref()` в `index.html`, заменена битая ссылка `u.total_loc` на `u.src_rs_loc`, актуализирован Critic Gate Log в `README.md`. |
 | 3 | Кусок 5 | `PASS` | Подтверждены 100% синхронизация `index.html` и `progress.json`, XSS-экранирование, валидный HTML/JS и все метрики/ссылки. |
+---
+
+## Фаза 1: Кросс-сборка, Platform Abstraction, официальный `.ipk` (`ares-package`) и CI — `PASS`
+
+- **Зелёный прогон GitHub Actions:** [`#49766089923`](https://github.com/Dizhuen/spotifast/actions/runs/49766089923) (ветка `webos-3.5-port`, коммит `3e5e505`):
+  - `Desktop regression (fast)`: **`success`** (`4m 38s`, оптимизировано с `lld` + `Swatinem/rust-cache`, без тяжёлой C++ пересборки `projectM`).
+  - `webOS 3.5 build & verify`: **`success`** (`9m 00s`, кросс-сборка ARMv7, `clippy -D warnings`, проверка дерева зависимостей, `verify-binary.py`, упаковка через `@webos-tools/cli@3.2.6` `ares-package`, `verify-ipk.py`).
+- **Реальные метрики собранного ARMv7-бинарника и `.ipk`:**
+  - Пакет: `rocks.spotifast.app_0.18.0_arm.ipk` (`4 337 152` байт, SHA256 `b3925192f2ff21d546881428d56c5b5b02eb7dce193544c5a58bd5de92457d39`, `Architecture: arm`, `webOS-Package-Format-Version: 2`, `usr/palm/packages/rocks.spotifast.app/packageinfo.json`, `cacert.pem`).
+  - Бинарник `spotifast`: `4 730 620` байт (stripped), `ELF32 ARM EABI5 soft-float`, `DT_RPATH = $ORIGIN/lib` (`--disable-new-dtags`), `max GLIBC = 2.4` (`<= 2.12`), `0` `libstdc++`, `0` запрещённых desktop-библиотек, `0` неразрешённых `GLOBAL UND` символов (`7/7` гейтов `verify-binary.py`).
+  - Бандл `lib/libSDL2-2.0.so.0`: `1 289 920` байт, `ELF32 ARM EABI5 soft-float`, `max GLIBC = 2.9` (`<= 2.12`), `0` `libstdc++`, `0` X11/Wayland/PulseAudio/PipeWire зависимостей (`7/7` гейтов `verify-binary.py`).
+- **Critic Gate Log (Фаза 1):**
+  - Кусок 1 (SDK/toolchain/`glibc_compat.c`): Iter 1 `FAIL` (SDK `bin/` в начале `PATH` перекрывал host `cmake`) → Iter 2 `PASS`.
+  - Кусок 2 (Platform Abstraction + Cargo features): `PASS` (после переноса проверки в GitHub Actions и фикса `unused_mut` в `src/theme.rs:464`).
+  - Кусок 3 (`.ipk` упаковка): Iter 1 `PASS` → переведено на официальный `@webos-tools/cli@3.2.6` (`ares-package`), `Architecture: arm`, `packageinfo.json`, `main: "spotifast"`, `resolution: "1280x720"`, `requiredPermissions`, `cacert.pem` по образцу `RustTube`/`SpotiRust` → повторный слепой аудит `PASS`.
+  - Кусок 4 (`verify-binary.py`, 7 гейтов, 10 тестов): Iter 1 `FAIL` (`MUST_BUNDLE_LIBS` + RPATH) → Iter 2 `PASS`.
+  - Кусок 5 (`.github/workflows/webos-build.yml`, `.github/workflows/ci.yml` не тронут): Iter 1 `FAIL` (`release_tag`) → Iter 2 `PASS` → оптимизация `Desktop regression (fast)` + `ares-package` `PASS`.
+  - Холодный сквозной аудит реальных артефактов GitHub Actions: **`PASS`**.

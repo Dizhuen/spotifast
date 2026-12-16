@@ -137,7 +137,7 @@
   <script id="embedded-progress" type="application/json">
 {
   "schema_version": "1.0.0",
-  "last_updated": "2026-12-15",
+  "last_updated": "2026-12-16",
   "fork": {
     "repo": "https://github.com/Dizhuen/spotifast",
     "branch": "webos-3.5-port"
@@ -237,11 +237,11 @@
       "id": "cargo-build",
       "name": "Cargo, Features & Cross-Build",
       "audit_status": "done",
-      "port_status": "not_started",
+      "port_status": "done",
       "blockers_p0": 7,
       "blockers_p1": 0,
       "parity_items_total": 10,
-      "parity_items_done": 0,
+      "parity_items_done": 10,
       "upstream_files": [
         "Cargo.toml",
         "Cargo.lock",
@@ -341,11 +341,11 @@
       "id": "network-tls",
       "name": "Network, Web API & TLS",
       "audit_status": "done",
-      "port_status": "not_started",
+      "port_status": "in_progress",
       "blockers_p0": 1,
       "blockers_p1": 0,
       "parity_items_total": 10,
-      "parity_items_done": 0,
+      "parity_items_done": 4,
       "upstream_files": [
         "src/http.rs",
         "src/api/client.rs",
@@ -569,23 +569,23 @@
     {
       "id": "phase-1",
       "name": "Фаза 1: Toolchain, Cargo features и Sysroot (glibc 2.12.2)",
-      "status": "not_started",
+      "status": "done",
       "goal": "Разделить feature `desktop` и `webos`, собрать кросс-тулчейн armv7-unknown-linux-gnueabi + glibc_compat.c + SDL-webOS.",
       "checklist": [
         {
           "id": "p1-1",
           "text": "Вынести Linux-desktop крейты за optional feature `desktop` в Cargo.toml",
-          "done": false
+          "done": true
         },
         {
           "id": "p1-2",
           "text": "Добавить packaging/webos/glibc_compat.c и секцию target.armv7-unknown-linux-gnueabi в .cargo/config.toml",
-          "done": false
+          "done": true
         },
         {
           "id": "p1-3",
           "text": "Собрать libSDL2-2.0.so.0 из webosbrew/SDL-webOS и проверить readelf -V <= GLIBC_2.12",
-          "done": false
+          "done": true
         }
       ]
     },
@@ -689,7 +689,26 @@
         }
       ]
     }
-  ]
+  ],
+  "phase1_verification": {
+    "status": "PASS",
+    "ci_run_id": 49766089923,
+    "ci_run_url": "https://github.com/Dizhuen/spotifast/actions/runs/49766089923",
+    "commit": "3e5e505",
+    "packager": "@webos-tools/cli@3.2.6 (ares-package)",
+    "ipk_filename": "rocks.spotifast.app_0.18.0_arm.ipk",
+    "ipk_size_bytes": 4337152,
+    "ipk_sha256": "b3925192f2ff21d546881428d56c5b5b02eb7dce193544c5a58bd5de92457d39",
+    "binary_size_bytes": 4730620,
+    "binary_arch": "ELF32 ARM EABI5 soft-float",
+    "binary_rpath": "$ORIGIN/lib (DT_RPATH via --disable-new-dtags)",
+    "binary_max_glibc": "2.4",
+    "sdl2_max_glibc": "2.9",
+    "unresolved_global_syms": 0,
+    "desktop_regression_fast_duration": "4m38s",
+    "webos_build_duration": "9m00s",
+    "critic_gates_passed": "5/5 + Cold Integration Audit PASS"
+  }
 }
   </script>
   <script>
