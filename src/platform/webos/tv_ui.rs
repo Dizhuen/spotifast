@@ -720,9 +720,11 @@ impl TvUiState {
                     self.queue_cursor = 0;
                     self.pending_live_commands.push(LiveCommand::PlayTracks {
                         uris: vec![card.uri.clone()],
-                        tracks: vec![tr.clone()],
+                        tracks: std::sync::Arc::new(vec![tr.clone()]),
                         start_index: 0,
                         track: tr,
+                        is_liked_context: false,
+                        shuffle: false,
                     });
                 }
             }
@@ -731,10 +733,11 @@ impl TvUiState {
 
     fn play_live_track_at(&mut self, idx: usize) {
         let tracks = if !self.live.active_tracks.is_empty() {
-            self.live.active_tracks.clone()
+            std::sync::Arc::clone(&self.live.active_tracks)
         } else {
-            self.live.saved_tracks.clone()
+            std::sync::Arc::clone(&self.live.saved_tracks)
         };
+        let is_liked = self.active_is_liked_songs();
         if let Some(track) = tracks.get(idx).cloned() {
             let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
             self.current_track_idx = idx;
@@ -746,6 +749,8 @@ impl TvUiState {
                 tracks,
                 start_index: idx,
                 track,
+                is_liked_context: is_liked,
+                shuffle: self.shuffle,
             });
             if self.lyrics_open {
                 self.last_lyrics_uri = None;
@@ -756,14 +761,35 @@ impl TvUiState {
     fn play_active_shuffled(&mut self) {
         self.shuffle = true;
         if self.is_live_active() {
-            let mut tracks = if !self.live.active_tracks.is_empty() {
-                self.live.active_tracks.clone()
+            let is_liked = self.active_is_liked_songs();
+            let src_tracks = if !self.live.active_tracks.is_empty() {
+                std::sync::Arc::clone(&self.live.active_tracks)
             } else {
-                self.live.saved_tracks.clone()
+                std::sync::Arc::clone(&self.live.saved_tracks)
             };
-            if tracks.is_empty() {
+            if src_tracks.is_empty() {
                 return;
             }
+            if is_liked {
+                // Match upstream Spotifast: play `spotify:user:<id>:collection` with shuffle=true
+                // so librespot/Spirc shuffles the entire 800+ library natively with 0 Web API calls.
+                let uris: Vec<String> = src_tracks.iter().map(|t| t.uri.clone()).collect();
+                let first = src_tracks[0].clone();
+                self.current_track_idx = 0;
+                self.queue_cursor = 0;
+                self.progress_secs = 0;
+                self.is_playing = true;
+                self.pending_live_commands.push(LiveCommand::PlayTracks {
+                    uris,
+                    tracks: src_tracks,
+                    start_index: 0,
+                    track: first,
+                    is_liked_context: true,
+                    shuffle: true,
+                });
+                return;
+            }
+            let mut tracks = (*src_tracks).clone();
             // Deterministic lightweight shuffle seeded by progress + length so no rand dep needed
             let seed = (self.progress_secs as usize)
                 .wrapping_add(tracks.len() * 31)
@@ -779,13 +805,13 @@ impl TvUiState {
             self.queue_cursor = 0;
             self.progress_secs = 0;
             self.is_playing = true;
-            self.pending_live_commands
-                .push(LiveCommand::SetShuffle(true));
             self.pending_live_commands.push(LiveCommand::PlayTracks {
                 uris,
-                tracks,
+                tracks: std::sync::Arc::new(tracks),
                 start_index: 0,
                 track: first,
+                is_liked_context: false,
+                shuffle: true,
             });
         } else {
             self.current_track_idx = (self.current_track_idx + 3) % GRID_COUNT;
@@ -1014,6 +1040,16 @@ impl TvUiState {
                             self.focus = TvFocusId::GridCard(idx + 1);
                         } else if self.track_scroll_offset + GRID_COUNT < total {
                             self.track_scroll_offset += 1;
+                        }
+                        if self.page == TvPage::Playlist
+                            && self.is_live_active()
+                            && self.active_is_liked_songs()
+                            && !self.live.saved_tracks_syncing
+                            && total < self.live.saved_tracks_total
+                            && self.track_scroll_offset + GRID_COUNT + 10 >= total
+                        {
+                            self.pending_live_commands
+                                .push(LiveCommand::LoadMoreLikedSongs);
                         }
                     }
                     TvPage::Artist => {
@@ -1395,7 +1431,7 @@ impl TvUiState {
                 TvAction::Select => {
                     if self.queue_open {
                         if self.is_live_active() && !self.live.queue_tracks.is_empty() {
-                            let tracks = self.live.queue_tracks.clone();
+                            let tracks = std::sync::Arc::clone(&self.live.queue_tracks);
                             let idx = self.queue_cursor.min(tracks.len() - 1);
                             let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
                             let tr = tracks[idx].clone();
@@ -1407,6 +1443,8 @@ impl TvUiState {
                                 tracks,
                                 start_index: idx,
                                 track: tr,
+                                is_liked_context: false,
+                                shuffle: self.shuffle,
                             });
                         } else {
                             self.current_track_idx = self.queue_cursor % GRID_COUNT;
@@ -2970,7 +3008,19 @@ fn render_page_playlist(
     } else {
         "Late night focus".to_string()
     };
-    let pl_sub = if state.is_live_active() && !state.live.active_list_subtitle.is_empty() {
+    let pl_sub = if state.is_live_active()
+        && state.active_is_liked_songs()
+        && state.live.saved_tracks_syncing
+    {
+        format!(
+            "Ваша медиатека • {} / {} треков (подгрузка…)",
+            state.live.saved_tracks.len(),
+            state
+                .live
+                .saved_tracks_total
+                .max(state.live.saved_tracks.len())
+        )
+    } else if state.is_live_active() && !state.live.active_list_subtitle.is_empty() {
         truncate_chars(&state.live.active_list_subtitle, 48)
     } else if state.is_live_active() {
         format!(
@@ -3045,9 +3095,9 @@ fn render_page_playlist(
     let row_h = 48.0;
     if state.is_live_active() {
         let tracks = if !state.live.active_tracks.is_empty() {
-            state.live.active_tracks.clone()
+            std::sync::Arc::clone(&state.live.active_tracks)
         } else {
-            state.live.saved_tracks.clone()
+            std::sync::Arc::clone(&state.live.saved_tracks)
         };
         if tracks.is_empty() {
             let msg = if state.live.loading {
@@ -3298,7 +3348,7 @@ fn render_page_album(
     let list_top = header_rect.bottom() + 18.0;
     let row_h = 48.0;
     if state.is_live_active() {
-        let tracks = &state.live.active_tracks;
+        let tracks = std::sync::Arc::clone(&state.live.active_tracks);
         let scroll = state
             .track_scroll_offset
             .min(tracks.len().saturating_sub(1));
@@ -3507,7 +3557,7 @@ fn render_page_artist(
         palette.text,
     );
     if state.is_live_active() {
-        let tracks = state.live.active_tracks.clone();
+        let tracks = std::sync::Arc::clone(&state.live.active_tracks);
         let scroll = state
             .track_scroll_offset
             .min(tracks.len().saturating_sub(1));
@@ -5230,16 +5280,18 @@ mod tests {
         s.live.signed_in = true;
         s.live.active_context_kind = Some(LiveItemKind::LikedSongs);
         s.live.active_list_title = "Любимые треки".to_string();
-        s.live.active_tracks = (0..12)
-            .map(|i| LiveTrackItem {
-                uri: format!("spotify:track:{i}"),
-                title: format!("Track {i}"),
-                artist: "Artist".to_string(),
-                album: "Album".to_string(),
-                duration_ms: 180_000,
-                image_url: Some(format!("https://i.scdn.co/image/{i}")),
-            })
-            .collect();
+        s.live.active_tracks = std::sync::Arc::new(
+            (0..12)
+                .map(|i| LiveTrackItem {
+                    uri: format!("spotify:track:{i}"),
+                    title: format!("Track {i}"),
+                    artist: "Artist".to_string(),
+                    album: "Album".to_string(),
+                    duration_ms: 180_000,
+                    image_url: Some(format!("https://i.scdn.co/image/{i}")),
+                })
+                .collect(),
+        );
         s.page = TvPage::Playlist;
         s.focus = TvFocusId::ActionPlay;
         s.handle_action(TvAction::Right);
@@ -5282,5 +5334,53 @@ mod tests {
         assert!(s.queue_open);
         assert!(!s.eq_open);
         assert_eq!(s.focus, TvFocusId::PlayerPanel);
+    }
+
+    #[test]
+    fn liked_songs_850_triggers_lazy_load_near_end_and_shuffles_as_collection() {
+        let mut s = TvUiState::default();
+        s.live.signed_in = true;
+        s.live.active_context_kind = Some(LiveItemKind::LikedSongs);
+        s.live.active_list_title = "Любимые треки".to_string();
+        let page0 = std::sync::Arc::new(
+            (0..50)
+                .map(|i| LiveTrackItem {
+                    uri: format!("spotify:track:{i}"),
+                    title: format!("Song {i}"),
+                    artist: "Artist".to_string(),
+                    album: "Album".to_string(),
+                    duration_ms: 180_000,
+                    image_url: None,
+                })
+                .collect::<Vec<_>>(),
+        );
+        s.live.saved_tracks = std::sync::Arc::clone(&page0);
+        s.live.active_tracks = page0;
+        s.live.saved_tracks_total = 850;
+        s.page = TvPage::Playlist;
+
+        // Scrolling near the end of page 0 triggers LoadMoreLikedSongs lazily
+        s.track_scroll_offset = 34;
+        s.focus = TvFocusId::GridCard(7);
+        s.handle_action(TvAction::Down);
+        let cmds = std::mem::take(&mut s.pending_live_commands);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, LiveCommand::LoadMoreLikedSongs)),
+            "scrolling near end of 50/850 liked songs must request next page lazily"
+        );
+
+        // Pressing Shuffle on Liked Songs dispatches PlayTracks with is_liked_context=true, shuffle=true
+        s.focus = TvFocusId::ActionShuffle;
+        s.handle_action(TvAction::Select);
+        let play_cmds = std::mem::take(&mut s.pending_live_commands);
+        assert!(play_cmds.iter().any(|c| matches!(
+            c,
+            LiveCommand::PlayTracks {
+                is_liked_context: true,
+                shuffle: true,
+                ..
+            }
+        )));
     }
 }

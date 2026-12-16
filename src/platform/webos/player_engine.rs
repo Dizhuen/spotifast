@@ -1115,7 +1115,22 @@ pub enum PlaybackCommand {
     SetVolume(u16),
     SetShuffle(bool),
     SetRepeat(RepeatMode),
-    LoadUri { uri: String, start_ms: u32 },
+    LoadUri {
+        uri: String,
+        start_ms: u32,
+    },
+    LoadContext {
+        context_uri: String,
+        offset_uri: Option<String>,
+        start_ms: u32,
+        shuffle: bool,
+    },
+    LoadTracks {
+        uris: Vec<String>,
+        start_index: usize,
+        start_ms: u32,
+        shuffle: bool,
+    },
     PreloadNext(String),
     UpdateBitrate(u16),
     SetNormalisation(bool),
@@ -1975,6 +1990,12 @@ impl WebOsPlaybackEngine {
         self.runtime.is_some()
     }
 
+    pub fn has_spirc(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|rt| rt.spirc.is_some() && rt.spirc_active.load(Ordering::Acquire))
+    }
+
     pub fn has_event_loop(&self) -> bool {
         self.runtime
             .as_ref()
@@ -2299,6 +2320,115 @@ impl WebOsPlaybackEngine {
                 Ok(CommandOutcome {
                     transition: Some(TransitionKind::ManualInterrupt),
                     gapless_action: Some(action),
+                    requires_player_reload: false,
+                    reconnect_required: false,
+                })
+            }
+            PlaybackCommand::LoadContext {
+                context_uri,
+                offset_uri,
+                start_ms,
+                shuffle,
+            } => {
+                self.sink_bridge.request_seek_flush();
+                if let Some(runtime) = &self.runtime {
+                    if let Some(spirc) = &runtime.spirc {
+                        let repeat = lock_unpoisoned(&self.state).repeat_mode();
+                        let options = LoadRequestOptions {
+                            start_playing: true,
+                            seek_to: start_ms,
+                            playing_track: offset_uri.clone().map(PlayingTrack::Uri),
+                            context_options: Some(LoadContextOptions::Options(Options {
+                                shuffle,
+                                repeat: repeat == RepeatMode::Context,
+                                repeat_track: repeat == RepeatMode::Track,
+                            })),
+                        };
+                        let request = LoadRequest::from_context_uri(context_uri.clone(), options);
+                        let _ = spirc.activate();
+                        let _ = spirc.load(request);
+                    } else if let Some(ref uri) = offset_uri
+                        && let Ok(parsed) = SpotifyUri::from_uri(uri)
+                    {
+                        runtime.player.load(parsed, true, start_ms);
+                    }
+                }
+                lock_unpoisoned(&self.gapless).set_shuffle(shuffle);
+                let mut state = lock_unpoisoned(&self.state);
+                state.playback = Playback::Loading;
+                state.loading = true;
+                state.shuffle = shuffle;
+                state.loading_uri = offset_uri.clone();
+                state.track_uri = offset_uri;
+                state.is_local_track = false;
+                state.position_ms = start_ms;
+                state.position_updated_at = None;
+                state.preloaded_uri = None;
+                state.last_error = None;
+                Ok(CommandOutcome {
+                    transition: Some(TransitionKind::ManualInterrupt),
+                    gapless_action: None,
+                    requires_player_reload: false,
+                    reconnect_required: false,
+                })
+            }
+            PlaybackCommand::LoadTracks {
+                uris,
+                start_index,
+                start_ms,
+                shuffle,
+            } => {
+                if uris.is_empty() {
+                    return Ok(CommandOutcome::none());
+                }
+                let clamped = start_index.min(uris.len().saturating_sub(1));
+                let chosen_uri = uris[clamped].clone();
+                {
+                    let mut gapless = lock_unpoisoned(&self.gapless);
+                    gapless.set_queue(uris.clone(), clamped);
+                    gapless.set_shuffle(shuffle);
+                }
+                self.sink_bridge.request_seek_flush();
+                if let Some(runtime) = &self.runtime {
+                    if let Some(spirc) = &runtime.spirc {
+                        let repeat = lock_unpoisoned(&self.state).repeat_mode();
+                        // Match upstream Spotifast's `local_load`: load straight when
+                        // starting at a chosen row in a plain track list, then enable
+                        // shuffle right after so the chosen track plays first.
+                        let options = LoadRequestOptions {
+                            start_playing: true,
+                            seek_to: start_ms,
+                            playing_track: Some(PlayingTrack::Uri(chosen_uri.clone())),
+                            context_options: Some(LoadContextOptions::Options(Options {
+                                shuffle: false,
+                                repeat: repeat == RepeatMode::Context,
+                                repeat_track: repeat == RepeatMode::Track,
+                            })),
+                        };
+                        let request = LoadRequest::from_tracks(uris, options);
+                        let _ = spirc.activate();
+                        let _ = spirc.load(request);
+                        if shuffle {
+                            let _ = spirc.shuffle(true);
+                        }
+                    } else if let Ok(parsed) = SpotifyUri::from_uri(&chosen_uri) {
+                        runtime.player.load(parsed, true, start_ms);
+                    }
+                }
+                let mut state = lock_unpoisoned(&self.state);
+                state.playback = Playback::Loading;
+                state.loading = true;
+                state.shuffle = shuffle;
+                state.loading_uri = Some(chosen_uri.clone());
+                state.track_uri = Some(chosen_uri.clone());
+                state.is_local_track = chosen_uri.starts_with("spotify:local:");
+                state.position_ms = start_ms;
+                state.position_updated_at = None;
+                state.preloaded_uri = None;
+                state.last_error = None;
+                Ok(CommandOutcome {
+                    transition: Some(TransitionKind::ManualInterrupt),
+                    gapless_action: None,
                     requires_player_reload: false,
                     reconnect_required: false,
                 })

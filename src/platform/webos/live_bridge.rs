@@ -39,7 +39,10 @@ const SPOTIFY_API_BASE: &str = "https://api.spotify.com/v1";
 const RATE_LIMIT_RETRIES: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
-const MAX_LIKED_TRACKS_PAGINATED: usize = 500;
+const LIKED_CACHE_FRESH_SECS: i64 = 15 * 60;
+const LIKED_CHECKPOINT_STRIDE: usize = 500;
+const LIKED_PAGE_PACING: Duration = Duration::from_millis(1400);
+const CONNECT_MAX_URIS: usize = 100;
 const MAX_PLAYLIST_TRACKS_PAGINATED: usize = 200;
 const COVER_MAX_SIDE: u32 = 256;
 
@@ -123,6 +126,10 @@ struct PersistedCatalog {
     saved_tracks: Vec<LiveTrackItem>,
     #[serde(default)]
     saved_tracks_total: usize,
+    #[serde(default)]
+    saved_tracks_next_offset: Option<usize>,
+    #[serde(default)]
+    saved_tracks_refreshed_at: i64,
 }
 
 /// Live playback state reflected in the droplet tab and full-screen player sheet.
@@ -152,8 +159,9 @@ pub struct LiveCatalogSnapshot {
     pub albums: Vec<LiveCardItem>,
     pub artists: Vec<LiveCardItem>,
     pub podcasts: Vec<LiveCardItem>,
-    pub saved_tracks: Vec<LiveTrackItem>,
+    pub saved_tracks: Arc<Vec<LiveTrackItem>>,
     pub saved_tracks_total: usize,
+    pub saved_tracks_syncing: bool,
     pub active_context_kind: Option<LiveItemKind>,
     pub active_context_id: Option<String>,
     pub active_context_uri: Option<String>,
@@ -161,10 +169,10 @@ pub struct LiveCatalogSnapshot {
     pub active_context_saved: bool,
     pub active_list_title: String,
     pub active_list_subtitle: String,
-    pub active_tracks: Vec<LiveTrackItem>,
-    pub queue_tracks: Vec<LiveTrackItem>,
+    pub active_tracks: Arc<Vec<LiveTrackItem>>,
+    pub queue_tracks: Arc<Vec<LiveTrackItem>>,
     pub queue_index: usize,
-    pub liked_uris: HashSet<String>,
+    pub liked_uris: Arc<HashSet<String>>,
     pub lyrics: LiveLyricsState,
     pub eq: EqSettings,
     pub now_playing: Option<LiveNowPlaying>,
@@ -207,11 +215,14 @@ pub enum LiveCommand {
         name: String,
         image_url: Option<String>,
     },
+    LoadMoreLikedSongs,
     PlayTracks {
         uris: Vec<String>,
-        tracks: Vec<LiveTrackItem>,
+        tracks: Arc<Vec<LiveTrackItem>>,
         start_index: usize,
         track: LiveTrackItem,
+        is_liked_context: bool,
+        shuffle: bool,
     },
     TogglePlayPause,
     NextTrack,
@@ -391,9 +402,10 @@ impl QuotaTransport {
     ) -> Result<(), String> {
         self.wait_cooldown().await;
         let url = format!("{SPOTIFY_API_BASE}/me/player/play");
+        let (window, offset) = connect_play_window(uris, start_index);
         let body = serde_json::json!({
-            "uris": uris,
-            "offset": { "position": start_index.min(uris.len().saturating_sub(1)) }
+            "uris": window,
+            "offset": { "position": offset }
         });
         let resp = self
             .http
@@ -415,6 +427,140 @@ impl QuotaTransport {
             Err(format!("HTTP {}", resp.status().as_u16()))
         }
     }
+
+    async fn connect_play_context(
+        &mut self,
+        token: &str,
+        context_uri: &str,
+        offset_uri: Option<&str>,
+    ) -> Result<(), String> {
+        self.wait_cooldown().await;
+        let url = format!("{SPOTIFY_API_BASE}/me/player/play");
+        let body = if let Some(uri) = offset_uri {
+            serde_json::json!({
+                "context_uri": context_uri,
+                "offset": { "uri": uri }
+            })
+        } else {
+            serde_json::json!({
+                "context_uri": context_uri
+            })
+        };
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(token)
+            .json(&body)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| format!("network error: {e}"))?;
+        if resp.status().as_u16() == 429 {
+            let wait = parse_retry_after(resp.headers());
+            self.cooldown_until = Instant::now() + wait;
+            return Err("Rate limited (429)".to_string());
+        }
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {}", resp.status().as_u16()))
+        }
+    }
+}
+
+fn connect_play_window(uris: &[String], start_index: usize) -> (&[String], usize) {
+    if uris.len() <= CONNECT_MAX_URIS {
+        return (uris, start_index.min(uris.len().saturating_sub(1)));
+    }
+    let start = start_index.min(uris.len().saturating_sub(1));
+    let end = (start + CONNECT_MAX_URIS).min(uris.len());
+    (&uris[start..end], 0)
+}
+
+/// Merges a fresh page-0 prefix of `/me/tracks?limit=50` with previously cached
+/// Liked Songs so restarts reuse all 800+ cached tracks with zero extra API calls
+/// when unchanged, and cleanly prepend any newly liked songs without losing the tail.
+fn merge_liked_tracks_prefix(
+    existing: &[LiveTrackItem],
+    page0: Vec<LiveTrackItem>,
+    server_total: usize,
+) -> (Vec<LiveTrackItem>, bool) {
+    if existing.is_empty() {
+        let complete = server_total > 0 && page0.len() >= server_total;
+        return (page0, complete);
+    }
+    if existing.len() == server_total
+        && existing.first().map(|t| t.uri.as_str()) == page0.first().map(|t| t.uri.as_str())
+    {
+        return (existing.to_vec(), true);
+    }
+    let mut seen: HashSet<String> = HashSet::with_capacity(page0.len() + existing.len());
+    let mut merged = Vec::with_capacity(page0.len() + existing.len());
+    for tr in page0 {
+        if seen.insert(tr.uri.clone()) {
+            merged.push(tr);
+        }
+    }
+    let mut overlapped = false;
+    for tr in existing {
+        if seen.contains(&tr.uri) {
+            overlapped = true;
+            continue;
+        }
+        if seen.insert(tr.uri.clone()) {
+            merged.push(tr.clone());
+        }
+    }
+    if server_total > 0 && merged.len() > server_total {
+        merged.truncate(server_total);
+    }
+    let complete = overlapped && server_total > 0 && merged.len() >= server_total;
+    (merged, complete)
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn liked_cache_is_fresh(refreshed_at: i64, now_secs: i64) -> bool {
+    refreshed_at > 0 && (0..LIKED_CACHE_FRESH_SECS).contains(&now_secs.saturating_sub(refreshed_at))
+}
+
+fn liked_collection_uri(account_id: Option<&str>) -> Option<String> {
+    account_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("spotify:user:{id}:collection"))
+}
+
+async fn fetch_track_metadata_via_session(
+    session: &Session,
+    uri_str: &str,
+) -> Option<LiveTrackItem> {
+    let parsed = SpotifyUri::from_uri(uri_str).ok()?;
+    let tr = SessionTrack::get(session, &parsed).await.ok()?;
+    let artists = tr
+        .artists
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let img = tr
+        .album
+        .covers
+        .first()
+        .map(|c| format!("https://i.scdn.co/image/{}", c.id));
+    Some(LiveTrackItem {
+        uri: uri_str.to_string(),
+        title: tr.name,
+        artist: artists,
+        album: tr.album.name,
+        duration_ms: tr.duration.max(0) as u32,
+        image_url: img,
+    })
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
@@ -680,11 +826,15 @@ fn run_live_worker(
 
     let mut transport = QuotaTransport::new(http.clone());
     let mut local_engine: Option<WebOsPlaybackEngine> = None;
-    let mut tracklist_cache: HashMap<String, Vec<LiveTrackItem>> = HashMap::new();
+    let mut tracklist_cache: HashMap<String, Arc<Vec<LiveTrackItem>>> = HashMap::new();
     let mut loaded_albums = false;
     let mut loaded_artists = false;
     let mut loaded_podcasts = false;
-    let mut liked_fully_paginated = false;
+    let mut liked_next_offset: Option<usize> = None;
+    let mut liked_refreshed_at: i64 = 0;
+    let mut liked_saved_through: usize = 0;
+    let mut liked_more_requested = false;
+    let mut next_liked_page_at: Option<Instant> = None;
     let mut last_refresh_at: Option<Instant> = None;
     let mut active_account_id: Option<String> = None;
 
@@ -697,8 +847,51 @@ fn run_live_worker(
                 {
                     let st = engine.state_snapshot();
                     let pos = engine.effective_position_ms(Instant::now());
+                    let current_np_uri = snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .now_playing
+                        .as_ref()
+                        .and_then(|np| np.uri.clone());
+
+                    let resolved_new_track = if let Some(ref engine_uri) = st.track_uri
+                        && current_np_uri.as_deref() != Some(engine_uri.as_str())
+                    {
+                        let local_hit = {
+                            let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                            g.saved_tracks
+                                .iter()
+                                .find(|t| t.uri == *engine_uri)
+                                .or_else(|| g.queue_tracks.iter().find(|t| t.uri == *engine_uri))
+                                .or_else(|| g.active_tracks.iter().find(|t| t.uri == *engine_uri))
+                                .cloned()
+                        };
+                        if local_hit.is_some() {
+                            local_hit
+                        } else if let Some(session) = engine.session() {
+                            rt.block_on(fetch_track_metadata_via_session(session, engine_uri))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     update_snapshot(&snapshot, &on_change, |s| {
-                        if let Some(ref mut np) = s.now_playing {
+                        if let Some(tr) = resolved_new_track {
+                            s.now_playing = Some(LiveNowPlaying {
+                                uri: Some(tr.uri),
+                                title: tr.title,
+                                artist: tr.artist,
+                                album: tr.album,
+                                duration_ms: st.duration_ms.max(tr.duration_ms).max(1000),
+                                position_ms: pos,
+                                is_playing: st.playing,
+                                local_audio_active: true,
+                                status_hint: None,
+                                image_url: tr.image_url,
+                            });
+                        } else if let Some(ref mut np) = s.now_playing {
                             np.position_ms = pos;
                             np.is_playing = st.playing;
                             if st.duration_ms > 0 {
@@ -707,6 +900,99 @@ fn run_live_worker(
                             np.local_audio_active = true;
                         }
                     });
+                }
+
+                // Lazy, single-in-flight, paced pagination for Liked Songs (50 tracks per page)
+                // triggered when the user scrolls near the end of the loaded list.
+                if liked_more_requested
+                    && let Some(offset) = liked_next_offset
+                    && next_liked_page_at.is_none_or(|due| Instant::now() >= due)
+                {
+                    liked_more_requested = false;
+                    if let Ok(token) = (auth.fresh_web_token)() {
+                        let path = format!("/me/tracks?limit=50&offset={offset}");
+                        match rt.block_on(transport.get_json(&token, &path)) {
+                            Ok(val) => {
+                                let server_total =
+                                    val.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                let has_next = val.get("next").and_then(Value::as_str).is_some();
+                                let page = parse_saved_tracks(&val);
+                                let page_len = page.len();
+                                let new_len = {
+                                    let mut total_after = offset;
+                                    update_snapshot(&snapshot, &on_change, |s| {
+                                        let saved = Arc::make_mut(&mut s.saved_tracks);
+                                        let liked_set = Arc::make_mut(&mut s.liked_uris);
+                                        for tr in page {
+                                            if liked_set.insert(tr.uri.clone()) {
+                                                saved.push(tr);
+                                            }
+                                        }
+                                        total_after = saved.len();
+                                        if server_total > 0 {
+                                            s.saved_tracks_total = server_total.max(total_after);
+                                        }
+                                        s.saved_tracks_syncing = false;
+                                        if s.active_context_kind == Some(LiveItemKind::LikedSongs) {
+                                            s.active_tracks = Arc::clone(&s.saved_tracks);
+                                            s.active_list_subtitle = format!(
+                                                "Ваша медиатека • {} треков",
+                                                s.saved_tracks_total.max(total_after)
+                                            );
+                                        }
+                                    });
+                                    total_after
+                                };
+                                let next_off = offset + page_len;
+                                liked_next_offset = if has_next
+                                    && page_len > 0
+                                    && next_off < server_total.max(next_off + 1)
+                                {
+                                    Some(next_off)
+                                } else {
+                                    None
+                                };
+                                next_liked_page_at = Some(Instant::now() + LIKED_PAGE_PACING);
+                                log_server::push_log(
+                                    "INFO",
+                                    &format!(
+                                        "[LIVE] Lazy-loaded Liked Songs page offset={offset} (+{page_len} -> {new_len}/{server_total}, next={liked_next_offset:?})"
+                                    ),
+                                );
+                                // Match upstream Spotifast checkpoint cadence: persist every 500 tracks or on completion.
+                                let should_checkpoint = liked_next_offset.is_none()
+                                    || new_len.saturating_sub(liked_saved_through)
+                                        >= LIKED_CHECKPOINT_STRIDE;
+                                if should_checkpoint && let Some(ref acc) = active_account_id {
+                                    liked_saved_through = new_len;
+                                    persist_snapshot(
+                                        &rt,
+                                        &cache_path,
+                                        acc,
+                                        &snapshot,
+                                        liked_next_offset,
+                                        liked_refreshed_at,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                next_liked_page_at = Some(Instant::now() + Duration::from_secs(5));
+                                update_snapshot(&snapshot, &on_change, |s| {
+                                    s.saved_tracks_syncing = false;
+                                });
+                                log_server::push_log(
+                                    "WARN",
+                                    &format!(
+                                        "[LIVE] Liked Songs lazy page failed at offset={offset}: {e}"
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        update_snapshot(&snapshot, &on_change, |s| {
+                            s.saved_tracks_syncing = false;
+                        });
+                    }
                 }
                 continue;
             }
@@ -724,7 +1010,11 @@ fn run_live_worker(
                 loaded_albums = false;
                 loaded_artists = false;
                 loaded_podcasts = false;
-                liked_fully_paginated = false;
+                liked_next_offset = None;
+                liked_refreshed_at = 0;
+                liked_saved_through = 0;
+                liked_more_requested = false;
+                next_liked_page_at = None;
                 last_refresh_at = None;
                 active_account_id = None;
                 update_snapshot(&snapshot, &on_change, |s| {
@@ -753,8 +1043,18 @@ fn run_live_worker(
                         loaded_albums = !cached.albums.is_empty();
                         loaded_artists = !cached.artists.is_empty();
                         loaded_podcasts = !cached.podcasts.is_empty();
-                        liked_fully_paginated = cached.saved_tracks_total > 0
-                            && cached.saved_tracks.len() >= cached.saved_tracks_total;
+                        let restored_len = cached.saved_tracks.len();
+                        let restored_total = cached.saved_tracks_total.max(restored_len);
+                        liked_refreshed_at = cached.saved_tracks_refreshed_at;
+                        liked_saved_through = restored_len;
+                        liked_next_offset = cached
+                            .saved_tracks_next_offset
+                            .or_else(|| (restored_len < restored_total).then_some(restored_len));
+                        let liked_uri = liked_collection_uri(Some(acc))
+                            .unwrap_or_else(|| "spotify:collection:tracks".to_string());
+                        let saved_arc = Arc::new(cached.saved_tracks);
+                        let liked_set: HashSet<String> =
+                            saved_arc.iter().map(|t| t.uri.clone()).collect();
                         update_snapshot(&snapshot, &on_change, |s| {
                             s.signed_in = true;
                             s.display_name = cached.display_name.or_else(|| display_name.clone());
@@ -763,22 +1063,19 @@ fn run_live_worker(
                             s.albums = cached.albums;
                             s.artists = cached.artists;
                             s.podcasts = cached.podcasts;
-                            s.saved_tracks_total = cached.saved_tracks_total;
-                            s.liked_uris =
-                                cached.saved_tracks.iter().map(|t| t.uri.clone()).collect();
-                            if s.active_tracks.is_empty() && !cached.saved_tracks.is_empty() {
+                            s.saved_tracks_total = restored_total;
+                            s.liked_uris = Arc::new(liked_set);
+                            if s.active_tracks.is_empty() && !saved_arc.is_empty() {
                                 s.active_context_kind = Some(LiveItemKind::LikedSongs);
                                 s.active_context_id = Some("liked".to_string());
-                                s.active_context_uri =
-                                    Some("spotify:collection:tracks".to_string());
+                                s.active_context_uri = Some(liked_uri.clone());
+                                s.active_context_saved = true;
                                 s.active_list_title = "Любимые треки".to_string();
-                                s.active_list_subtitle = format!(
-                                    "Ваша медиатека • {} треков",
-                                    cached.saved_tracks_total.max(cached.saved_tracks.len())
-                                );
-                                s.active_tracks = cached.saved_tracks.clone();
+                                s.active_list_subtitle =
+                                    format!("Ваша медиатека • {} треков", restored_total);
+                                s.active_tracks = Arc::clone(&saved_arc);
                             }
-                            s.saved_tracks = cached.saved_tracks;
+                            s.saved_tracks = saved_arc;
                         });
                     }
                 }
@@ -813,17 +1110,42 @@ fn run_live_worker(
                     }
                 };
 
-                rt.block_on(refresh_core_catalog(
+                let now_secs = now_unix_secs();
+                let skip_liked_fetch = liked_cache_is_fresh(liked_refreshed_at, now_secs)
+                    && !snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .saved_tracks
+                        .is_empty();
+                let refreshed_liked_next = rt.block_on(refresh_core_catalog(
                     &mut transport,
                     &token,
                     &snapshot,
                     &on_change,
                     display_name,
+                    active_account_id.as_deref(),
+                    skip_liked_fetch,
                 ));
+                if !skip_liked_fetch {
+                    liked_next_offset = refreshed_liked_next;
+                    liked_refreshed_at = now_secs;
+                    liked_saved_through = snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .saved_tracks
+                        .len();
+                }
                 last_refresh_at = Some(Instant::now());
 
                 if let Some(ref acc) = active_account_id {
-                    persist_snapshot(&rt, &cache_path, acc, &snapshot);
+                    persist_snapshot(
+                        &rt,
+                        &cache_path,
+                        acc,
+                        &snapshot,
+                        liked_next_offset,
+                        liked_refreshed_at,
+                    );
                 }
 
                 if local_engine.is_none()
@@ -886,71 +1208,41 @@ fn run_live_worker(
                     }
                 }
                 if let Some(ref acc) = active_account_id {
-                    persist_snapshot(&rt, &cache_path, acc, &snapshot);
+                    persist_snapshot(
+                        &rt,
+                        &cache_path,
+                        acc,
+                        &snapshot,
+                        liked_next_offset,
+                        liked_refreshed_at,
+                    );
                 }
             }
             LiveCommand::OpenLikedSongs => {
-                let (mut tracks, total) = {
+                let (tracks, total) = {
                     let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                    (g.saved_tracks.clone(), g.saved_tracks_total)
+                    (Arc::clone(&g.saved_tracks), g.saved_tracks_total)
                 };
+                let ctx_uri = liked_collection_uri(active_account_id.as_deref())
+                    .unwrap_or_else(|| "spotify:collection:tracks".to_string());
                 update_snapshot(&snapshot, &on_change, |s| {
                     s.active_context_kind = Some(LiveItemKind::LikedSongs);
                     s.active_context_id = Some("liked".to_string());
-                    s.active_context_uri = Some("spotify:collection:tracks".to_string());
+                    s.active_context_uri = Some(ctx_uri);
                     s.active_context_image_url = None;
                     s.active_context_saved = true;
                     s.active_list_title = "Любимые треки".to_string();
                     s.active_list_subtitle =
                         format!("Ваша медиатека • {} треков", total.max(tracks.len()));
-                    s.active_tracks = tracks.clone();
+                    s.active_tracks = tracks;
                 });
-
-                if !liked_fully_paginated
-                    && tracks.len() < total.min(MAX_LIKED_TRACKS_PAGINATED)
-                    && let Ok(token) = (auth.fresh_web_token)()
-                {
-                    let mut offset = tracks.len();
-                    let target = total.min(MAX_LIKED_TRACKS_PAGINATED);
-                    while offset < target && !shutdown.load(Ordering::SeqCst) {
-                        let path = format!("/me/tracks?limit=50&offset={offset}");
-                        match rt.block_on(transport.get_json(&token, &path)) {
-                            Ok(val) => {
-                                let page = parse_saved_tracks(&val);
-                                if page.is_empty() {
-                                    break;
-                                }
-                                offset += page.len();
-                                tracks.extend(page);
-                                update_snapshot(&snapshot, &on_change, |s| {
-                                    for tr in &tracks {
-                                        s.liked_uris.insert(tr.uri.clone());
-                                    }
-                                    s.saved_tracks = tracks.clone();
-                                    if s.active_context_kind == Some(LiveItemKind::LikedSongs) {
-                                        s.active_tracks = tracks.clone();
-                                        s.active_list_subtitle = format!(
-                                            "Ваша медиатека • {} треков",
-                                            total.max(tracks.len())
-                                        );
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                log_server::push_log(
-                                    "WARN",
-                                    &format!(
-                                        "[LIVE] Liked tracks pagination stopped at {offset}: {e}"
-                                    ),
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    liked_fully_paginated = tracks.len() >= target;
-                    if let Some(ref acc) = active_account_id {
-                        persist_snapshot(&rt, &cache_path, acc, &snapshot);
-                    }
+            }
+            LiveCommand::LoadMoreLikedSongs => {
+                if liked_next_offset.is_some() && !liked_more_requested {
+                    liked_more_requested = true;
+                    update_snapshot(&snapshot, &on_change, |s| {
+                        s.saved_tracks_syncing = true;
+                    });
                 }
             }
             LiveCommand::OpenPlaylist {
@@ -983,13 +1275,14 @@ fn run_live_worker(
                     s.active_context_saved = s.playlists.iter().any(|p| p.id == id);
                     s.active_list_title = title.clone();
                     s.active_list_subtitle = format!("{subtitle} • Загрузка...");
-                    s.active_tracks.clear();
+                    s.active_tracks = Arc::new(Vec::new());
                 });
                 if let Ok(token) = (auth.fresh_web_token)() {
                     match rt.block_on(fetch_playlist_tracks(&mut transport, &token, &id)) {
                         Ok(list) => {
                             let n = list.len();
-                            tracklist_cache.insert(cache_key, list.clone());
+                            let list = Arc::new(list);
+                            tracklist_cache.insert(cache_key, Arc::clone(&list));
                             update_snapshot(&snapshot, &on_change, |s| {
                                 s.active_list_title = title;
                                 s.active_list_subtitle = format!("{subtitle} • {n} треков");
@@ -1034,7 +1327,7 @@ fn run_live_worker(
                     s.active_context_saved = s.albums.iter().any(|a| a.id == id);
                     s.active_list_title = title.clone();
                     s.active_list_subtitle = format!("{subtitle} • Загрузка...");
-                    s.active_tracks.clear();
+                    s.active_tracks = Arc::new(Vec::new());
                 });
                 if let Ok(token) = (auth.fresh_web_token)() {
                     match rt.block_on(fetch_album_tracks(
@@ -1046,7 +1339,8 @@ fn run_live_worker(
                     )) {
                         Ok(list) => {
                             let n = list.len();
-                            tracklist_cache.insert(cache_key, list.clone());
+                            let list = Arc::new(list);
+                            tracklist_cache.insert(cache_key, Arc::clone(&list));
                             update_snapshot(&snapshot, &on_change, |s| {
                                 s.active_list_title = title;
                                 s.active_list_subtitle = format!("{subtitle} • {n} треков");
@@ -1090,7 +1384,7 @@ fn run_live_worker(
                     s.active_context_saved = s.artists.iter().any(|a| a.id == id);
                     s.active_list_title = name.clone();
                     s.active_list_subtitle = "Популярные треки • Загрузка...".to_string();
-                    s.active_tracks.clear();
+                    s.active_tracks = Arc::new(Vec::new());
                 });
 
                 let mut loaded_list: Result<Vec<LiveTrackItem>, String> =
@@ -1115,7 +1409,8 @@ fn run_live_worker(
                 match loaded_list {
                     Ok(list) => {
                         let n = list.len();
-                        tracklist_cache.insert(cache_key, list.clone());
+                        let list = Arc::new(list);
+                        tracklist_cache.insert(cache_key, Arc::clone(&list));
                         update_snapshot(&snapshot, &on_change, |s| {
                             s.active_list_title = name;
                             s.active_list_subtitle = format!("Популярные треки • {n}");
@@ -1134,6 +1429,8 @@ fn run_live_worker(
                 tracks,
                 start_index,
                 track,
+                is_liked_context,
+                shuffle,
             } => {
                 if local_engine.is_none()
                     && let Some(creds) = (auth.playback_credentials)()
@@ -1143,20 +1440,44 @@ fn run_live_worker(
 
                 let mut played_locally = false;
                 let mut status_hint: Option<String> = None;
+                let collection_ctx = if is_liked_context {
+                    liked_collection_uri(active_account_id.as_deref())
+                } else {
+                    None
+                };
 
                 if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
                 {
-                    engine.set_queue(uris.clone(), start_index);
-                    match engine.execute_command(PlaybackCommand::LoadUri {
-                        uri: track.uri.clone(),
-                        start_ms: 0,
-                    }) {
+                    let cmd = if let Some(ref ctx_uri) = collection_ctx
+                        && engine.has_spirc()
+                    {
+                        PlaybackCommand::LoadContext {
+                            context_uri: ctx_uri.clone(),
+                            offset_uri: (!shuffle && !track.uri.is_empty())
+                                .then(|| track.uri.clone()),
+                            start_ms: 0,
+                            shuffle,
+                        }
+                    } else {
+                        PlaybackCommand::LoadTracks {
+                            uris: uris.clone(),
+                            start_index,
+                            start_ms: 0,
+                            shuffle,
+                        }
+                    };
+                    match engine.execute_command(cmd) {
                         Ok(_) => {
                             played_locally = true;
                             log_server::push_log(
                                 "INFO",
-                                &format!("[LIVE] Playing locally on TV: {}", track.title),
+                                &format!(
+                                    "[LIVE] Playing locally on TV (context={} shuffle={}): {}",
+                                    collection_ctx.as_deref().unwrap_or("tracks"),
+                                    shuffle,
+                                    track.title
+                                ),
                             );
                         }
                         Err(e) => {
@@ -1170,7 +1491,16 @@ fn run_live_worker(
                 }
 
                 if !played_locally && let Ok(token) = (auth.fresh_web_token)() {
-                    match rt.block_on(transport.connect_play_uris(&token, &uris, start_index)) {
+                    let connect_res = if let Some(ref ctx_uri) = collection_ctx {
+                        rt.block_on(transport.connect_play_context(
+                            &token,
+                            ctx_uri,
+                            (!shuffle && !track.uri.is_empty()).then_some(track.uri.as_str()),
+                        ))
+                    } else {
+                        rt.block_on(transport.connect_play_uris(&token, &uris, start_index))
+                    };
+                    match connect_res {
                         Ok(()) => {
                             status_hint = Some("Воспроизведение через Spotify Connect".into());
                         }
@@ -1397,13 +1727,22 @@ fn run_live_worker(
                     if res.is_ok() {
                         update_snapshot(&snapshot, &on_change, |s| {
                             if was_liked {
-                                s.liked_uris.remove(&uri);
-                                s.saved_tracks.retain(|t| t.uri != uri);
+                                Arc::make_mut(&mut s.liked_uris).remove(&uri);
+                                Arc::make_mut(&mut s.saved_tracks).retain(|t| t.uri != uri);
+                                s.saved_tracks_total = s.saved_tracks_total.saturating_sub(1);
                             } else {
-                                s.liked_uris.insert(uri.clone());
+                                Arc::make_mut(&mut s.liked_uris).insert(uri.clone());
                                 if let Some(tr) = track {
-                                    s.saved_tracks.insert(0, tr);
+                                    Arc::make_mut(&mut s.saved_tracks).insert(0, tr);
+                                    s.saved_tracks_total = s.saved_tracks_total.saturating_add(1);
                                 }
+                            }
+                            if s.active_context_kind == Some(LiveItemKind::LikedSongs) {
+                                s.active_tracks = Arc::clone(&s.saved_tracks);
+                                s.active_list_subtitle = format!(
+                                    "Ваша медиатека • {} треков",
+                                    s.saved_tracks_total.max(s.saved_tracks.len())
+                                );
                             }
                         });
                     }
@@ -1479,6 +1818,8 @@ fn persist_snapshot(
     path: &Path,
     account_id: &str,
     snapshot: &Arc<Mutex<LiveCatalogSnapshot>>,
+    saved_tracks_next_offset: Option<usize>,
+    saved_tracks_refreshed_at: i64,
 ) {
     let persisted = {
         let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1489,8 +1830,10 @@ fn persist_snapshot(
             albums: g.albums.clone(),
             artists: g.artists.clone(),
             podcasts: g.podcasts.clone(),
-            saved_tracks: g.saved_tracks.clone(),
+            saved_tracks: (*g.saved_tracks).clone(),
             saved_tracks_total: g.saved_tracks_total,
+            saved_tracks_next_offset,
+            saved_tracks_refreshed_at,
         }
     };
     let cache = account_cache::Cache::new(account_id.to_string(), persisted);
@@ -1510,22 +1853,43 @@ async fn try_start_local_engine(
         eq: eq::shared(),
         ..EngineConfig::default()
     };
+    let mut engine = WebOsPlaybackEngine::new(config.clone());
+    if let Some(ref cb) = on_change {
+        let cb = Arc::clone(cb);
+        engine.set_notify(Some(Arc::new(move |_| cb())));
+    }
+    match engine.connect(creds.clone(), None).await {
+        Ok(()) => {
+            log_server::push_log(
+                "INFO",
+                "[LIVE] Local webOS librespot + Spirc player started (48 kHz SDL2, native context queue)",
+            );
+            return Some(engine);
+        }
+        Err(e) => {
+            log_server::push_log(
+                "WARN",
+                &format!("[LIVE] Spirc connect failed ({e}); falling back to direct local player"),
+            );
+        }
+    }
+
     let session_cfg = config.build_session_config(None);
     let cache = config.open_cache().ok();
     let session = Session::new(session_cfg, cache);
     match session.connect(creds, true).await {
         Ok(()) => {
-            let mut engine = WebOsPlaybackEngine::new(config);
+            let mut fallback_engine = WebOsPlaybackEngine::new(config);
             if let Some(cb) = on_change {
-                engine.set_notify(Some(Arc::new(move |_| cb())));
+                fallback_engine.set_notify(Some(Arc::new(move |_| cb())));
             }
-            match engine.start_local_player(session) {
+            match fallback_engine.start_local_player(session) {
                 Ok(_) => {
                     log_server::push_log(
                         "INFO",
                         "[LIVE] Local webOS librespot audio player started (48 kHz SDL2)",
                     );
-                    Some(engine)
+                    Some(fallback_engine)
                 }
                 Err(e) => {
                     log_server::push_log(
@@ -1555,36 +1919,58 @@ async fn refresh_core_catalog(
     snapshot: &Arc<Mutex<LiveCatalogSnapshot>>,
     on_change: &Option<Arc<dyn Fn() + Send + Sync>>,
     display_name: Option<String>,
-) {
+    account_id: Option<&str>,
+    skip_liked_fetch: bool,
+) -> Option<usize> {
     log_server::push_log(
         "INFO",
-        "[LIVE] Fetching core Spotify catalog (3 quota-friendly requests)...",
+        if skip_liked_fetch {
+            "[LIVE] Fetching core Spotify catalog (2 requests; Liked Songs fresh in 15m cache)..."
+        } else {
+            "[LIVE] Fetching core Spotify catalog (3 quota-friendly requests)..."
+        },
     );
 
     let playlists_res = transport.get_json(token, "/me/playlists?limit=20").await;
-    let saved_res = transport.get_json(token, "/me/tracks?limit=50").await;
+    let saved_res = if skip_liked_fetch {
+        None
+    } else {
+        Some(transport.get_json(token, "/me/tracks?limit=50").await)
+    };
     let recent_res = transport
         .get_json(token, "/me/player/recently-played?limit=16")
         .await;
 
-    let saved_total = saved_res
-        .as_ref()
-        .ok()
-        .and_then(|v| v.get("total"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let saved_tracks = saved_res
-        .as_ref()
-        .ok()
-        .map(parse_saved_tracks)
-        .unwrap_or_default();
+    let (existing_saved, existing_total) = {
+        let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        (Arc::clone(&g.saved_tracks), g.saved_tracks_total)
+    };
 
+    let (merged_saved, saved_total, next_offset) = if let Some(Ok(ref val)) = saved_res {
+        let server_total = val.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let page0 = parse_saved_tracks(val);
+        let (merged, complete) = merge_liked_tracks_prefix(&existing_saved, page0, server_total);
+        let eff_total = server_total.max(merged.len());
+        let next = if !complete && merged.len() < eff_total {
+            Some(merged.len())
+        } else {
+            None
+        };
+        (Arc::new(merged), eff_total, next)
+    } else {
+        let eff_total = existing_total.max(existing_saved.len());
+        let next = (existing_saved.len() < eff_total).then_some(existing_saved.len());
+        (existing_saved, eff_total, next)
+    };
+
+    let liked_uri =
+        liked_collection_uri(account_id).unwrap_or_else(|| "spotify:collection:tracks".to_string());
     let mut playlists = Vec::new();
     playlists.push(LiveCardItem {
         id: "liked".to_string(),
-        uri: "spotify:collection:tracks".to_string(),
+        uri: liked_uri.clone(),
         title: "Любимые треки".to_string(),
-        subtitle: format!("{} треков", saved_total.max(saved_tracks.len())),
+        subtitle: format!("{} треков", saved_total),
         image_url: None,
         kind: LiveItemKind::LikedSongs,
     });
@@ -1617,7 +2003,8 @@ async fn refresh_core_catalog(
         home_cards.push(card.clone());
     }
 
-    let err = if playlists_res.is_err() && saved_res.is_err() && recent_res.is_err() {
+    let saved_failed = saved_res.as_ref().is_some_and(Result::is_err);
+    let err = if playlists_res.is_err() && saved_failed && recent_res.is_err() {
         playlists_res.err()
     } else {
         None
@@ -1626,15 +2013,17 @@ async fn refresh_core_catalog(
     log_server::push_log(
         "INFO",
         &format!(
-            "[LIVE] Core catalog synced: user={:?} playlists={} liked_tracks={}/{} home_cards={}",
+            "[LIVE] Core catalog synced: user={:?} playlists={} liked_tracks={}/{} next_offset={:?} home_cards={}",
             display_name,
             playlists.len(),
-            saved_tracks.len(),
-            saved_total.max(saved_tracks.len()),
+            merged_saved.len(),
+            saved_total,
+            next_offset,
             home_cards.len(),
         ),
     );
 
+    let liked_set: HashSet<String> = merged_saved.iter().map(|t| t.uri.clone()).collect();
     update_snapshot(snapshot, on_change, |s| {
         s.signed_in = true;
         s.loading = false;
@@ -1644,24 +2033,23 @@ async fn refresh_core_catalog(
         }
         s.home_cards = home_cards;
         s.playlists = playlists;
-        s.saved_tracks_total = saved_total.max(saved_tracks.len());
-        for tr in &saved_tracks {
-            s.liked_uris.insert(tr.uri.clone());
-        }
-        if s.active_tracks.is_empty() && !saved_tracks.is_empty() {
+        s.saved_tracks_total = saved_total;
+        s.liked_uris = Arc::new(liked_set);
+        if (s.active_tracks.is_empty() || s.active_context_kind == Some(LiveItemKind::LikedSongs))
+            && !merged_saved.is_empty()
+        {
             s.active_context_kind = Some(LiveItemKind::LikedSongs);
             s.active_context_id = Some("liked".to_string());
-            s.active_context_uri = Some("spotify:collection:tracks".to_string());
+            s.active_context_uri = Some(liked_uri);
             s.active_context_saved = true;
             s.active_list_title = "Любимые треки".to_string();
-            s.active_list_subtitle = format!(
-                "Ваша медиатека • {} треков",
-                s.saved_tracks_total.max(saved_tracks.len())
-            );
-            s.active_tracks = saved_tracks.clone();
+            s.active_list_subtitle = format!("Ваша медиатека • {} треков", saved_total);
+            s.active_tracks = Arc::clone(&merged_saved);
         }
-        s.saved_tracks = saved_tracks;
+        s.saved_tracks = merged_saved;
     });
+
+    next_offset
 }
 
 async fn fetch_playlist_tracks(
@@ -2324,6 +2712,70 @@ fn parse_recent_cards(val: &Value) -> Vec<LiveCardItem> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn liked_prefix_merge_preserves_850_cached_tracks_with_zero_extra_pages() {
+        let make = |n: usize| LiveTrackItem {
+            uri: format!("spotify:track:{n}"),
+            title: format!("Song {n}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 180_000,
+            image_url: None,
+        };
+        let cached: Vec<LiveTrackItem> = (0..850).map(make).collect();
+        let page0: Vec<LiveTrackItem> = (0..50).map(make).collect();
+        let (merged, complete) = merge_liked_tracks_prefix(&cached, page0, 850);
+        assert!(complete);
+        assert_eq!(merged.len(), 850);
+        assert_eq!(merged[0].uri, "spotify:track:0");
+        assert_eq!(merged[849].uri, "spotify:track:849");
+    }
+
+    #[test]
+    fn liked_prefix_merge_prepends_new_likes_without_dropping_cached_tail() {
+        let make = |n: usize| LiveTrackItem {
+            uri: format!("spotify:track:{n}"),
+            title: format!("Song {n}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 180_000,
+            image_url: None,
+        };
+        let cached: Vec<LiveTrackItem> = (0..850).map(make).collect();
+        let mut page0 = vec![make(9001), make(9002)];
+        page0.extend((0..48).map(make));
+        let (merged, complete) = merge_liked_tracks_prefix(&cached, page0, 852);
+        assert!(complete);
+        assert_eq!(merged.len(), 852);
+        assert_eq!(merged[0].uri, "spotify:track:9001");
+        assert_eq!(merged[1].uri, "spotify:track:9002");
+        assert_eq!(merged[2].uri, "spotify:track:0");
+        assert_eq!(merged[851].uri, "spotify:track:849");
+    }
+
+    #[test]
+    fn connect_play_window_caps_large_queues_to_100_uris() {
+        let uris: Vec<String> = (0..850).map(|i| format!("spotify:track:{i}")).collect();
+        let (win, offset) = connect_play_window(&uris, 420);
+        assert_eq!(win.len(), 100);
+        assert_eq!(offset, 0);
+        assert_eq!(win[0], "spotify:track:420");
+        assert_eq!(win[99], "spotify:track:519");
+    }
+
+    #[test]
+    fn liked_cache_freshness_and_collection_uri_match_upstream() {
+        assert!(liked_cache_is_fresh(10_000, 10_001));
+        assert!(liked_cache_is_fresh(10_000, 10_899));
+        assert!(!liked_cache_is_fresh(10_000, 10_900));
+        assert!(!liked_cache_is_fresh(0, 10_000));
+        assert_eq!(
+            liked_collection_uri(Some("alice")).as_deref(),
+            Some("spotify:user:alice:collection")
+        );
+        assert_eq!(liked_collection_uri(Some("   ")), None);
+    }
+
     use super::*;
 
     #[test]
