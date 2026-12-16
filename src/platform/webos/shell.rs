@@ -193,39 +193,14 @@ fn last_dlerror() -> String {
 }
 
 impl Sdl2Api {
-    fn load() -> Result<Self, String> {
-        let mut candidates: Vec<String> = Vec::new();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            candidates.push(dir.join("lib/libSDL2-2.0.so.0").display().to_string());
-        }
-        candidates.push("libSDL2-2.0.so.0".to_string());
-        candidates.push("libSDL2.so".to_string());
-
+    fn load_from_path(cand: &str) -> Result<Self, String> {
+        let c_cand = CString::new(cand).map_err(|e| format!("invalid path {cand}: {e}"))?;
         unsafe {
-            let mut lib = std::ptr::null_mut();
-            let mut errors = Vec::new();
-            for cand in &candidates {
-                let Ok(c_cand) = CString::new(cand.as_str()) else {
-                    continue;
-                };
-                let _ = libc::dlerror();
-                let handle = libc::dlopen(c_cand.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                if !handle.is_null() {
-                    log_server::push_log("INFO", &format!("Loaded SDL2 from: {cand}"));
-                    lib = handle;
-                    break;
-                }
-                let err = last_dlerror();
-                log_server::push_log("WARN", &format!("dlopen({cand}) failed: {err}"));
-                errors.push(format!("{cand}: {err}"));
-            }
+            let _ = libc::dlerror();
+            let lib = libc::dlopen(c_cand.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
             if lib.is_null() {
-                return Err(format!(
-                    "unable to load libSDL2-2.0.so.0 ({})",
-                    errors.join("; ")
-                ));
+                let err = last_dlerror();
+                return Err(format!("dlopen({cand}) failed: {err}"));
             }
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {{
@@ -337,21 +312,70 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn sdl2_candidate_paths() -> Vec<String> {
+    // Prefer LG webOS 3.5's native system SDL2 first: it is built against the TV's
+    // wl_webos_shell + libwayland-egl stack, whereas buildroot-nc4's bundled SDL2
+    // reports "wayland not available" on stock webOS 3.5 firmware.
+    let mut candidates = vec![
+        "/usr/lib/libSDL2-2.0.so.0".to_string(),
+        "/usr/lib/libSDL2.so".to_string(),
+        "libSDL2-2.0.so.0".to_string(),
+        "libSDL2.so".to_string(),
+    ];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("lib/libSDL2-2.0.so.0").display().to_string());
+    }
+    candidates
+}
+
 fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
-    let sdl = Sdl2Api::load().map_err(std::io::Error::other)?;
-    for (k, v) in webos_sdl_hints() {
-        let ck = CString::new(k)?;
-        let cv = CString::new(v)?;
-        unsafe {
-            (sdl.set_hint)(ck.as_ptr(), cv.as_ptr());
+    let mut sdl_opt: Option<Sdl2Api> = None;
+    let mut init_errors: Vec<String> = Vec::new();
+
+    for cand in sdl2_candidate_paths() {
+        let api = match Sdl2Api::load_from_path(&cand) {
+            Ok(a) => {
+                log_server::push_log("INFO", &format!("Loaded SDL2 from: {cand}"));
+                a
+            }
+            Err(e) => {
+                log_server::push_log("WARN", &e);
+                init_errors.push(e);
+                continue;
+            }
+        };
+        for (k, v) in webos_sdl_hints() {
+            let ck = CString::new(k)?;
+            let cv = CString::new(v)?;
+            unsafe {
+                (api.set_hint)(ck.as_ptr(), cv.as_ptr());
+            }
         }
+        log_server::push_log(
+            "INFO",
+            &format!("Calling SDL_Init(SDL_INIT_VIDEO) on {cand}..."),
+        );
+        if unsafe { (api.init)(SDL_INIT_VIDEO) } == 0 {
+            log_server::push_log(
+                "INFO",
+                &format!("SDL_Init(SDL_INIT_VIDEO) succeeded via {cand}"),
+            );
+            sdl_opt = Some(api);
+            break;
+        }
+        let err = api.last_error();
+        log_server::push_log("WARN", &format!("SDL_Init failed on {cand}: {err}"));
+        init_errors.push(format!("{cand}: SDL_Init failed: {err}"));
     }
 
-    log_server::push_log("INFO", "Calling SDL_Init(SDL_INIT_VIDEO)...");
-    if unsafe { (sdl.init)(SDL_INIT_VIDEO) } != 0 {
-        return Err(format!("SDL_Init(SDL_INIT_VIDEO) failed: {}", sdl.last_error()).into());
-    }
-    log_server::push_log("INFO", "SDL_Init(SDL_INIT_VIDEO) succeeded");
+    let sdl = sdl_opt.ok_or_else(|| {
+        format!(
+            "SDL_Init(SDL_INIT_VIDEO) failed on all candidates: {}",
+            init_errors.join(" | ")
+        )
+    })?;
 
     let mut window: *mut c_void = std::ptr::null_mut();
     let mut gl_ctx: *mut c_void = std::ptr::null_mut();
