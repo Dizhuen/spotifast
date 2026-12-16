@@ -91,7 +91,7 @@ def check_webos_workflow() -> None:
     for expected_cmd in [
         "python3 .github/scripts/check-dependency-sources.py",
         "cargo fmt --all --check",
-        "cargo clippy --locked --no-default-features --features desktop --lib --bins -- -D warnings -A dead_code",
+        "cargo clippy --locked --no-default-features --features desktop --lib --bins -- -D warnings -A dead_code -A unused_imports",
         "cargo test --locked --no-default-features --features desktop --lib",
     ]:
         assert_true(expected_cmd in j1_runs, f"desktop-regression missing command: {expected_cmd}")
