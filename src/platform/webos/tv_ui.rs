@@ -381,7 +381,6 @@ pub struct TvUiState {
     pub eq_open: bool,
     pub current_track_idx: usize,
     pub progress_secs: u32,
-    pub eq_phase: f32,
 }
 
 impl Default for TvUiState {
@@ -405,7 +404,6 @@ impl Default for TvUiState {
             eq_open: false,
             current_track_idx: 0, // Rosewood — Bonobo
             progress_secs: 83,    // 01:23 / 03:00
-            eq_phase: 0.0,
         }
     }
 }
@@ -475,9 +473,6 @@ impl TvUiState {
 
     pub fn tick(&mut self, dt_secs: f32) {
         let dt = dt_secs.clamp(0.0, 0.1);
-        if self.is_playing {
-            self.eq_phase = (self.eq_phase + dt * 4.5) % std::f32::consts::TAU;
-        }
         let diff = self.target_progress - self.player_sheet_progress;
         if diff.abs() <= 0.001 {
             self.player_sheet_progress = self.target_progress;
@@ -710,7 +705,7 @@ impl TvUiState {
                 }
                 TvFocusId::GridCard(idx) => {
                     if self.page == TvPage::Settings {
-                        self.settings_category = (idx as usize) % 6;
+                        self.settings_category = (idx as usize) % 5;
                     } else {
                         self.current_track_idx = idx as usize % GRID_COUNT;
                         self.progress_secs = 0;
@@ -1344,16 +1339,6 @@ fn render_original_sidebar(
         theme::semibold(14.5),
         palette.text,
     );
-    for (i, ic) in [Icon::Search, Icon::Plus, Icon::LayoutGrid, Icon::PanelLeft]
-        .iter()
-        .enumerate()
-    {
-        let r = Rect::from_center_size(
-            Pos2::new(rect.right() - pad_x - 8.0 - (3 - i) as f32 * 22.0, lib_y),
-            Vec2::splat(16.0),
-        );
-        theme::paint_icon(ui, *ic, r, 14.0, palette.secondary);
-    }
 
     // Filter chips in 2x2 rows so Cyrillic labels never clip or overlap.
     let chip_row1_y = lib_y + 22.0;
@@ -1444,29 +1429,8 @@ fn render_original_sidebar(
         cx2 += w + 8.0;
     }
 
-    // Sort pill: "v Недавние".
-    let sort_y = chip_row2_y + 32.0;
-    let sort_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + pad_x, sort_y),
-        Vec2::new(108.0, 24.0),
-    );
-    ui.painter()
-        .rect_filled(sort_rect, CornerRadius::same(12), palette.surface);
-    let chev_rect = Rect::from_center_size(
-        Pos2::new(sort_rect.left() + 14.0, sort_rect.center().y),
-        Vec2::splat(13.0),
-    );
-    theme::paint_icon(ui, Icon::ChevronDown, chev_rect, 12.0, palette.secondary);
-    ui.painter().text(
-        Pos2::new(sort_rect.left() + 26.0, sort_rect.center().y),
-        Align2::LEFT_CENTER,
-        "Недавние",
-        theme::medium(12.0),
-        palette.text,
-    );
-
     // Library list down to the bottom of the screen.
-    let list_top = sort_y + 34.0;
+    let list_top = chip_row2_y + 36.0;
     let row_h = 54.0;
     for (idx, entry) in LIBRARY_ENTRIES.iter().enumerate() {
         let y = list_top + idx as f32 * row_h;
@@ -1692,23 +1656,7 @@ fn render_player_droplet_tab(
     );
     paint_rounded_cover(ui, cover_rect, cover.id(), 12.0);
 
-    let eq_x = cover_rect.right() + 10.0;
-    let eq_base_y = rect.center().y + 7.0;
-    for bar in 0..3 {
-        let phase = state.eq_phase + bar as f32 * 1.4;
-        let h = if state.is_playing {
-            6.0 + 9.0 * (0.5 + 0.5 * phase.sin())
-        } else {
-            5.0
-        };
-        let bar_rect = Rect::from_min_size(
-            Pos2::new(eq_x + bar as f32 * 5.0, eq_base_y - h),
-            Vec2::new(3.0, h),
-        );
-        ui.painter().rect_filled(bar_rect, 1.5, TV_FOCUS_GREEN);
-    }
-
-    let text_x = eq_x + 20.0;
+    let text_x = cover_rect.right() + 12.0;
     ui.painter().text(
         Pos2::new(text_x, rect.center().y - 9.0),
         Align2::LEFT_CENTER,
@@ -1722,17 +1670,6 @@ fn render_player_droplet_tab(
         track.artist,
         theme::regular(12.0),
         palette.secondary,
-    );
-    ui.painter().text(
-        Pos2::new(rect.right() - 14.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        "ОК ↗",
-        theme::semibold(12.0),
-        if focused {
-            TV_FOCUS_GREEN
-        } else {
-            palette.secondary
-        },
     );
 }
 
@@ -1890,7 +1827,7 @@ fn render_page_playlist(
     ui.painter().text(
         Pos2::new(meta_x, rect.top() + 88.0),
         Align2::LEFT_TOP,
-        "Carmine · 8 треков · 33 мин · 48 кГц Hi-Fi",
+        "8 треков · 33 мин",
         theme::regular(14.0),
         palette.secondary,
     );
@@ -2363,24 +2300,25 @@ fn render_page_artist(
         ui.painter()
             .rect_filled(card_rect, CornerRadius::same(10), palette.surface);
         paint_focus_ring(ui.painter(), card_rect, CornerRadius::same(10), focused);
-        let art_side = (card_h - 58.0).clamp(48.0, 96.0);
+        let art_side = (card_h - 68.0).clamp(48.0, 76.0);
         let art_rect = Rect::from_min_size(
-            Pos2::new(card_rect.left() + 12.0, card_rect.top() + 10.0),
+            Pos2::new(card_rect.left() + 12.0, card_rect.top() + 12.0),
             Vec2::splat(art_side),
         );
         paint_rounded_cover(ui, art_rect, covers[*cover_idx % covers.len()].id(), 8.0);
-        ui.painter().text(
-            Pos2::new(art_rect.right() + 12.0, art_rect.top() + 14.0),
+        let clipped = ui.painter().with_clip_rect(card_rect.shrink(8.0));
+        clipped.text(
+            Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 10.0),
             Align2::LEFT_TOP,
             *title,
-            theme::semibold(14.5),
+            theme::semibold(14.0),
             palette.text,
         );
-        ui.painter().text(
-            Pos2::new(art_rect.right() + 12.0, art_rect.top() + 36.0),
+        clipped.text(
+            Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 30.0),
             Align2::LEFT_TOP,
             *year,
-            theme::regular(12.5),
+            theme::regular(12.0),
             palette.secondary,
         );
     }
@@ -2649,10 +2587,9 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState,
     let cat_w = 240.0;
     let categories = [
         "Воспроизведение",
-        "Аудио и эквалайзер",
-        "Экран и ТВ",
-        "Аккаунт и QR",
-        "Хранилище",
+        "Аудио",
+        "Экран",
+        "Аккаунт",
         "О приложении",
     ];
     for (idx, cat) in categories.iter().enumerate() {
@@ -2690,81 +2627,53 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState,
     let detail_rect = Rect::from_min_max(Pos2::new(rect.left() + cat_w + 24.0, body_top), rect.max);
     ui.painter()
         .rect_filled(detail_rect, CornerRadius::same(14), palette.surface);
-    let rows = [
-        ("Аудиовывод", "SDL2 / PulseAudio 48 кГц s16le", true),
-        (
-            "0% ЦП на паузе",
-            "ВКЛ — Поток мгновенно ставится на паузу в простое",
-            true,
-        ),
-        (
-            "ARMv7 NEON f32 + FTZ",
-            "ВКЛ — Аппаратное обнуление денормалей",
-            true,
-        ),
-        (
-            "10-полосный эквалайзер",
-            "Ровный · Акустический профиль ТВ",
-            false,
-        ),
-        (
-            "Нормализация громкости",
-            "ВКЛ — Выравнивание −14 LUFS",
-            true,
-        ),
-        (
-            "Аппаратный GLES 2.0",
-            "Разбиение мешей u16 · Текстуры до 2048 px",
-            true,
-        ),
-    ];
-    for (idx, (k, v, on)) in rows.iter().enumerate() {
+
+    let play_state = if state.is_playing {
+        "Воспроизведение"
+    } else {
+        "Пауза"
+    };
+    let shuffle_state = if state.shuffle { "Вкл" } else { "Выкл" };
+    let repeat_state = if state.repeat { "Вкл" } else { "Выкл" };
+
+    let rows: Vec<(&str, &str)> = match state.settings_category {
+        1 => vec![("Формат вывода", "48 кГц, 16-бит стерео")],
+        2 => vec![("Разрешение", "1280 × 720"), ("Тема", "Тёмная")],
+        3 => vec![("Spotify", "Не подключён")],
+        4 => vec![
+            ("Приложение", "Spotifast 0.18.0"),
+            ("Платформа", "LG webOS 3.5"),
+        ],
+        _ => vec![
+            ("Статус", play_state),
+            ("Перемешивание", shuffle_state),
+            ("Повтор", repeat_state),
+        ],
+    };
+
+    for (idx, (k, v)) in rows.iter().enumerate() {
         let row_rect = Rect::from_min_size(
             Pos2::new(
                 detail_rect.left() + 20.0,
-                detail_rect.top() + 20.0 + idx as f32 * 76.0,
+                detail_rect.top() + 20.0 + idx as f32 * 68.0,
             ),
-            Vec2::new(detail_rect.width() - 40.0, 62.0),
+            Vec2::new(detail_rect.width() - 40.0, 56.0),
         );
         ui.painter()
             .rect_filled(row_rect, CornerRadius::same(10), palette.panel);
         ui.painter().text(
-            Pos2::new(row_rect.left() + 18.0, row_rect.center().y - 10.0),
+            Pos2::new(row_rect.left() + 18.0, row_rect.center().y),
             Align2::LEFT_CENTER,
             *k,
             theme::semibold(15.0),
             palette.text,
         );
         ui.painter().text(
-            Pos2::new(row_rect.left() + 18.0, row_rect.center().y + 11.0),
-            Align2::LEFT_CENTER,
+            Pos2::new(row_rect.right() - 18.0, row_rect.center().y),
+            Align2::RIGHT_CENTER,
             *v,
-            theme::regular(13.0),
+            theme::regular(14.5),
             palette.secondary,
-        );
-        let pill = Rect::from_center_size(
-            Pos2::new(row_rect.right() - 46.0, row_rect.center().y),
-            Vec2::new(60.0, 26.0),
-        );
-        ui.painter().rect_filled(
-            pill,
-            CornerRadius::same(13),
-            if *on {
-                TV_FOCUS_GREEN
-            } else {
-                palette.surface_active
-            },
-        );
-        ui.painter().text(
-            pill.center(),
-            Align2::CENTER_CENTER,
-            if *on { "ВКЛ" } else { "ВЫКЛ" },
-            theme::bold(11.5),
-            if *on {
-                Color32::from_rgb(0x0A, 0x14, 0x0E)
-            } else {
-                palette.text
-            },
         );
     }
 }
