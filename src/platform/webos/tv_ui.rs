@@ -1141,6 +1141,58 @@ fn paint_vertical_gradient_sheet(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+fn paint_player_atmosphere_mesh(painter: &egui::Painter, rect: Rect, accent: [u8; 3]) {
+    let base_dark = Color32::from_rgb(0x0B, 0x0D, 0x11);
+    painter.rect_filled(rect, CornerRadius::ZERO, base_dark);
+
+    // Emerald-blue halo around the cover in the upper-left third, fading smoothly
+    // into velvety #12171D and #0B0D11 with no banding.
+    let halo = Color32::from_rgb(
+        (u16::from(accent[0]) / 4 + 14).min(255) as u8,
+        (u16::from(accent[1]) / 3 + 38).min(255) as u8,
+        (u16::from(accent[2]) / 3 + 42).min(255) as u8,
+    );
+    let halo_soft = Color32::from_rgb(
+        (u16::from(accent[0]) / 6 + 14).min(255) as u8,
+        (u16::from(accent[1]) / 5 + 26).min(255) as u8,
+        (u16::from(accent[2]) / 4 + 34).min(255) as u8,
+    );
+    let velvet = Color32::from_rgb(0x12, 0x17, 0x1D);
+    let deep = Color32::from_rgb(0x0E, 0x12, 0x17);
+
+    let xs = [0.0_f32, 0.30, 0.68, 1.0];
+    let ys = [0.0_f32, 0.34, 0.72, 1.0];
+    let grid_colors: [[Color32; 4]; 4] = [
+        [halo, halo, velvet, deep],
+        [halo, halo_soft, velvet, deep],
+        [deep, velvet, base_dark, base_dark],
+        [base_dark, base_dark, base_dark, base_dark],
+    ];
+
+    let mut mesh = Mesh::default();
+    for (iy, yf) in ys.iter().enumerate() {
+        let y = rect.top() + rect.height() * *yf;
+        for (ix, xf) in xs.iter().enumerate() {
+            let x = rect.left() + rect.width() * *xf;
+            mesh.vertices.push(Vertex {
+                pos: Pos2::new(x, y),
+                uv: Pos2::ZERO,
+                color: grid_colors[iy][ix],
+            });
+        }
+    }
+    for iy in 0..3u32 {
+        for ix in 0..3u32 {
+            let i0 = iy * 4 + ix;
+            let i1 = i0 + 1;
+            let i2 = i0 + 4;
+            let i3 = i2 + 1;
+            mesh.indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// Renders the complete 10-foot LG webOS 3.5 TV UI:
 /// - Original Spotifast left library sidebar (`#121417`, NO logo, clean to the bottom).
 /// - Clean bottom edge (NO key legend, NO GLES/URL debug footer, NO bottom player bar).
@@ -2725,94 +2777,206 @@ fn render_player_sheet(
     track: TvTrackItem,
     cover: &TextureHandle,
     sheet_rect: Rect,
-    margin_x: f32,
-    margin_y: f32,
+    _margin_x: f32,
+    _margin_y: f32,
 ) {
-    paint_vertical_gradient_sheet(ui.painter(), sheet_rect, track.accent_rgb, 24);
+    paint_player_atmosphere_mesh(ui.painter(), sheet_rect, track.accent_rgb);
 
-    let handle_rect = Rect::from_center_size(
-        Pos2::new(sheet_rect.center().x, sheet_rect.top() + 14.0),
-        Vec2::new(64.0, 5.0),
-    );
-    ui.painter().rect_filled(
-        handle_rect,
-        2.5,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 90),
-    );
-
+    let pad_x = 64.0;
+    let pad_top = 48.0;
+    let pad_bottom = 36.0;
     let inner = Rect::from_min_max(
-        Pos2::new(
-            sheet_rect.left() + margin_x,
-            sheet_rect.top() + margin_y + 16.0,
-        ),
-        Pos2::new(
-            sheet_rect.right() - margin_x,
-            sheet_rect.bottom() - margin_y,
-        ),
+        Pos2::new(sheet_rect.left() + pad_x, sheet_rect.top() + pad_top),
+        Pos2::new(sheet_rect.right() - pad_x, sheet_rect.bottom() - pad_bottom),
     );
 
-    let cover_size = (inner.height() * 0.38).clamp(170.0, 244.0);
-    let hero_y = inner.top() + 6.0;
-    let cover_rect = Rect::from_min_size(
-        Pos2::new(inner.left() + 24.0, hero_y),
-        Vec2::splat(cover_size),
-    );
+    // Clean top status bar (no ugly drag handle): left Now Playing pill, right Hi-Fi quality pill.
+    let top_pill = Rect::from_min_size(inner.min, Vec2::new(324.0, 30.0));
     ui.painter().rect_filled(
-        cover_rect.translate(Vec2::new(0.0, 10.0)).expand(4.0),
-        CornerRadius::same(20),
-        Color32::from_black_alpha(110),
+        top_pill,
+        CornerRadius::same(15),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
     );
-    paint_rounded_cover(ui, cover_rect, cover.id(), 18.0);
-
-    let meta_left = cover_rect.right() + 40.0;
-    ui.painter().text(
-        Pos2::new(meta_left, hero_y + 16.0),
-        Align2::LEFT_TOP,
-        "СЕЙЧАС ИГРАЕТ · LG WEBOS 3.5",
-        theme::semibold(13.0),
+    ui.painter().circle_filled(
+        Pos2::new(top_pill.left() + 16.0, top_pill.center().y),
+        4.0,
         TV_FOCUS_GREEN,
     );
     ui.painter().text(
-        Pos2::new(meta_left, hero_y + 44.0),
+        Pos2::new(top_pill.left() + 28.0, top_pill.center().y),
+        Align2::LEFT_CENTER,
+        "СЕЙЧАС ИГРАЕТ · LATE NIGHT FOCUS",
+        theme::semibold(11.5),
+        palette.text,
+    );
+
+    let hifi_pill = Rect::from_min_size(
+        Pos2::new(inner.right() - 134.0, inner.top()),
+        Vec2::new(134.0, 30.0),
+    );
+    ui.painter().rect_filled(
+        hifi_pill,
+        CornerRadius::same(15),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+    );
+    ui.painter().text(
+        hifi_pill.center(),
+        Align2::CENTER_CENTER,
+        "48 кГц · Hi-Fi",
+        theme::medium(12.0),
+        TV_FOCUS_GREEN,
+    );
+
+    // Main 2-column zone between top pills and bottom options bar.
+    let options_h = 42.0;
+    let options_y = inner.bottom() - options_h * 0.5;
+    let main_top = top_pill.bottom() + 22.0;
+    let main_bottom = inner.bottom() - options_h - 32.0;
+    let main_h = (main_bottom - main_top).max(280.0);
+
+    // Left column (~380px): soft multi-layer glow + 350x350 rounded album art.
+    let left_col_w = 380.0;
+    let cover_size = (main_h * 0.78).clamp(240.0, 350.0);
+    let cover_center = Pos2::new(
+        inner.left() + left_col_w * 0.5 - 8.0,
+        main_top + main_h * 0.5,
+    );
+    let cover_rect = Rect::from_center_size(cover_center, Vec2::splat(cover_size));
+
+    for (expand, alpha) in [(30.0, 16u8), (18.0, 26u8), (7.0, 42u8)] {
+        let glow_color = Color32::from_rgba_unmultiplied(
+            track.accent_rgb[0],
+            track.accent_rgb[1],
+            track.accent_rgb[2],
+            alpha,
+        );
+        ui.painter().rect_filled(
+            cover_rect.expand(expand),
+            CornerRadius::same(28),
+            glow_color,
+        );
+    }
+    ui.painter().rect_filled(
+        cover_rect.translate(Vec2::new(0.0, 14.0)).expand(4.0),
+        CornerRadius::same(22),
+        Color32::from_black_alpha(130),
+    );
+    paint_rounded_cover(ui, cover_rect, cover.id(), 20.0);
+
+    // Right column (~720px): aligned vertically with cover, zero empty void.
+    let right_left = inner.left() + left_col_w + 28.0;
+    let right_w = (inner.right() - right_left).max(360.0);
+    let right_top = cover_rect.top() - 10.0;
+
+    ui.painter().text(
+        Pos2::new(right_left, right_top),
         Align2::LEFT_TOP,
         track.title,
-        theme::bold(34.0),
+        theme::bold(38.0),
         palette.text,
     );
     ui.painter().text(
-        Pos2::new(meta_left, hero_y + 92.0),
+        Pos2::new(right_left, right_top + 48.0),
         Align2::LEFT_TOP,
-        format!("{} · {}", track.artist, track.album),
-        theme::regular(19.0),
+        format!("{} · {} (2022)", track.artist, track.album),
+        theme::regular(20.0),
         palette.secondary,
     );
 
-    let badge_rect =
-        Rect::from_min_size(Pos2::new(meta_left, hero_y + 138.0), Vec2::new(260.0, 32.0));
-    ui.painter().rect_filled(
-        badge_rect,
-        CornerRadius::same(16),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+    // Synced lyrics preview (3 lines with soft fade) + live mini-spectrum + NEON badge.
+    let lyrics_card = Rect::from_min_size(
+        Pos2::new(right_left, right_top + 88.0),
+        Vec2::new(right_w, 122.0),
     );
-    ui.painter().text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        "48 кГц s16le · ARMv7 NEON",
-        theme::medium(13.5),
-        palette.text,
+    ui.painter().rect_filled(
+        lyrics_card,
+        CornerRadius::same(16),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+    );
+    ui.painter().rect_stroke(
+        lyrics_card,
+        CornerRadius::same(16),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+        egui::StrokeKind::Inside,
     );
 
-    // Row 0: Full-width SeekBar (compactly below cover).
-    let seek_y = cover_rect.bottom() + 28.0;
-    let seek_focused = state.focus == TvFocusId::PlayerSeekBar;
-    let bar_rect = Rect::from_min_size(
-        Pos2::new(inner.left() + 24.0, seek_y),
-        Vec2::new(inner.width() - 48.0, 10.0),
+    let dim_lyric = Color32::from_rgba_unmultiplied(255, 255, 255, 110);
+    let lyrics_x = lyrics_card.left() + 20.0;
+    ui.painter().text(
+        Pos2::new(lyrics_x, lyrics_card.top() + 20.0),
+        Align2::LEFT_TOP,
+        "Сквозь ночной неон плывёт тёплый аналоговый бас",
+        theme::regular(15.0),
+        dim_lyric,
+    );
+    ui.painter().text(
+        Pos2::new(lyrics_x, lyrics_card.top() + 48.0),
+        Align2::LEFT_TOP,
+        "Ритм замирает в тишине — остаётся только звук",
+        theme::semibold(18.0),
+        Color32::WHITE,
+    );
+    ui.painter().text(
+        Pos2::new(lyrics_x, lyrics_card.top() + 80.0),
+        Align2::LEFT_TOP,
+        "Каждый аккорд растворяется в мягком свете экрана",
+        theme::regular(15.0),
+        dim_lyric,
+    );
+
+    // Compact live spectrum (10 bars) + ARMv7 NEON badge on the right side of the card.
+    let spec_w = 216.0;
+    let spec_right = lyrics_card.right() - 18.0;
+    let spec_left = spec_right - spec_w;
+    let spec_base_y = lyrics_card.top() + 66.0;
+    let bar_count = 10usize;
+    let bar_w = 10.0;
+    let bar_gap = 8.0;
+    let spec_start_x = spec_right - (bar_count as f32 * bar_w + (bar_count - 1) as f32 * bar_gap);
+    for i in 0..bar_count {
+        let phase = state.eq_phase * 1.3 + i as f32 * 0.72;
+        let h = if state.is_playing {
+            12.0 + 34.0 * (0.5 + 0.5 * phase.sin())
+        } else {
+            10.0 + ((i % 3) as f32) * 4.0
+        };
+        let alpha = 155 + ((i * 10) as u8).min(100);
+        let r = Rect::from_min_size(
+            Pos2::new(spec_start_x + i as f32 * (bar_w + bar_gap), spec_base_y - h),
+            Vec2::new(bar_w, h),
+        );
+        ui.painter().rect_filled(
+            r,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, alpha),
+        );
+    }
+
+    let neon_badge = Rect::from_min_size(
+        Pos2::new(spec_left + 12.0, lyrics_card.bottom() - 38.0),
+        Vec2::new(spec_w - 12.0, 24.0),
     );
     ui.painter().rect_filled(
+        neon_badge,
+        CornerRadius::same(12),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+    );
+    ui.painter().text(
+        neon_badge.center(),
+        Align2::CENTER_CENTER,
+        "48 кГц s16le · ARMv7 NEON",
+        theme::medium(11.5),
+        palette.secondary,
+    );
+
+    // Row 0: Sleek SeekBar inside the right column.
+    let seek_y = lyrics_card.bottom() + 28.0;
+    let seek_focused = state.focus == TvFocusId::PlayerSeekBar;
+    let bar_rect = Rect::from_min_size(Pos2::new(right_left, seek_y), Vec2::new(right_w, 6.0));
+    ui.painter().rect_filled(
         bar_rect,
-        CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
     );
     let frac = (state.progress_secs as f32 / track.duration_secs.max(1) as f32).clamp(0.0, 1.0);
     let fill_rect = Rect::from_min_size(
@@ -2820,37 +2984,42 @@ fn render_player_sheet(
         Vec2::new(bar_rect.width() * frac, bar_rect.height()),
     );
     ui.painter()
-        .rect_filled(fill_rect, CornerRadius::same(5), TV_FOCUS_GREEN);
+        .rect_filled(fill_rect, CornerRadius::same(3), TV_FOCUS_GREEN);
     let knob_center = Pos2::new(fill_rect.right(), bar_rect.center().y);
     ui.painter().circle_filled(
         knob_center,
-        if seek_focused { 11.0 } else { 8.0 },
+        if seek_focused { 12.0 } else { 9.0 },
+        Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 95),
+    );
+    ui.painter().circle_filled(
+        knob_center,
+        if seek_focused { 7.5 } else { 5.5 },
         Color32::WHITE,
     );
     paint_focus_ring(
         ui.painter(),
-        bar_rect.expand2(Vec2::new(4.0, 8.0)),
+        bar_rect.expand2(Vec2::new(6.0, 9.0)),
         CornerRadius::same(10),
         seek_focused,
     );
 
     ui.painter().text(
-        Pos2::new(bar_rect.left(), bar_rect.bottom() + 12.0),
+        Pos2::new(bar_rect.left(), bar_rect.bottom() + 10.0),
         Align2::LEFT_TOP,
         format_mm_ss(state.progress_secs),
-        theme::medium(14.0),
+        theme::medium(13.5),
         palette.secondary,
     );
     ui.painter().text(
-        Pos2::new(bar_rect.right(), bar_rect.bottom() + 12.0),
+        Pos2::new(bar_rect.right(), bar_rect.bottom() + 10.0),
         Align2::RIGHT_TOP,
         format_mm_ss(track.duration_secs),
-        theme::medium(14.0),
+        theme::medium(13.5),
         palette.secondary,
     );
 
-    // Row 1: 5 Transport Buttons — positioned well below the progress bar.
-    let row1_y = (inner.bottom() - 150.0).max(seek_y + 124.0);
+    // Row 1: Large Transport Row right below SeekBar (~28px below timecodes), centered in right column.
+    let row1_y = bar_rect.bottom() + 68.0;
     let transport = [
         (
             TvFocusId::PlayerShuffle,
@@ -2873,7 +3042,8 @@ fn render_player_sheet(
         (TvFocusId::PlayerRepeat, Icon::Repeat, state.repeat, false),
     ];
     let spacing1 = 84.0;
-    let start_x1 = inner.center().x - spacing1 * 2.0;
+    let transport_center_x = right_left + right_w * 0.5;
+    let start_x1 = transport_center_x - spacing1 * 2.0;
     for (idx, (id, icon, active, is_primary)) in transport.iter().enumerate() {
         let center = Pos2::new(start_x1 + idx as f32 * spacing1, row1_y);
         let focused = state.focus == *id;
@@ -2882,9 +3052,9 @@ fn render_player_sheet(
         let fill = if *is_primary {
             TV_FOCUS_GREEN
         } else if focused {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+            Color32::from_rgba_unmultiplied(255, 255, 255, 46)
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+            Color32::from_rgba_unmultiplied(255, 255, 255, 20)
         };
         ui.painter().circle_filled(center, radius, fill);
         paint_focus_ring(
@@ -2904,8 +3074,7 @@ fn render_player_sheet(
         theme::paint_icon(ui, *icon, rect, icon_size, fg);
     }
 
-    // Row 2: 5 Action Buttons — comfortably near the bottom, far from the progress bar.
-    let row2_y = (row1_y + 98.0).min(inner.bottom() - 28.0);
+    // Row 2: Bottom Glassmorphic Options Bar (5 equal-height 42px pill buttons, 36px bottom margin).
     let actions = [
         (
             TvFocusId::PlayerLike,
@@ -2929,31 +3098,54 @@ fn render_player_sheet(
             "Текст",
             state.lyrics_open,
         ),
-        (TvFocusId::PlayerEq, Icon::AudioLines, "EQ", state.eq_open),
+        (
+            TvFocusId::PlayerEq,
+            Icon::AudioLines,
+            "Эквалайзер",
+            state.eq_open,
+        ),
         (TvFocusId::PlayerClose, Icon::ChevronDown, "Свернуть", false),
     ];
-    let btn_w = 136.0;
-    let btn_h = 44.0;
-    let btn_gap = 18.0;
+    let btn_w = 152.0;
+    let btn_h = options_h;
+    let btn_gap = 14.0;
     let total_w2 = btn_w * 5.0 + btn_gap * 4.0;
+    let bar_container = Rect::from_center_size(
+        Pos2::new(inner.center().x, options_y),
+        Vec2::new(total_w2 + 16.0, btn_h + 12.0),
+    );
+    ui.painter().rect_filled(
+        bar_container,
+        CornerRadius::same(27),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+    );
+    ui.painter().rect_stroke(
+        bar_container,
+        CornerRadius::same(27),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+        egui::StrokeKind::Inside,
+    );
+
     let start_x2 = inner.center().x - total_w2 * 0.5;
     for (idx, (id, icon, label, active)) in actions.iter().enumerate() {
         let btn_rect = Rect::from_min_size(
             Pos2::new(
                 start_x2 + idx as f32 * (btn_w + btn_gap),
-                row2_y - btn_h * 0.5,
+                options_y - btn_h * 0.5,
             ),
             Vec2::new(btn_w, btn_h),
         );
         let focused = state.focus == *id;
         let fill = if focused {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+            Color32::from_rgba_unmultiplied(255, 255, 255, 44)
+        } else if *active {
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 28)
         } else {
             Color32::from_rgba_unmultiplied(255, 255, 255, 16)
         };
         ui.painter()
-            .rect_filled(btn_rect, CornerRadius::same(22), fill);
-        paint_focus_ring(ui.painter(), btn_rect, CornerRadius::same(22), focused);
+            .rect_filled(btn_rect, CornerRadius::same(21), fill);
+        paint_focus_ring(ui.painter(), btn_rect, CornerRadius::same(21), focused);
 
         let fg = if *active {
             TV_FOCUS_GREEN
@@ -2961,15 +3153,15 @@ fn render_player_sheet(
             palette.text
         };
         let icon_rect = Rect::from_center_size(
-            Pos2::new(btn_rect.left() + 26.0, btn_rect.center().y),
-            Vec2::splat(18.0),
+            Pos2::new(btn_rect.left() + 24.0, btn_rect.center().y),
+            Vec2::splat(17.0),
         );
-        theme::paint_icon(ui, *icon, icon_rect, 17.0, fg);
+        theme::paint_icon(ui, *icon, icon_rect, 16.0, fg);
         ui.painter().text(
-            Pos2::new(btn_rect.left() + 46.0, btn_rect.center().y),
+            Pos2::new(btn_rect.left() + 42.0, btn_rect.center().y),
             Align2::LEFT_CENTER,
             *label,
-            theme::medium(14.5),
+            theme::medium(14.0),
             fg,
         );
     }
