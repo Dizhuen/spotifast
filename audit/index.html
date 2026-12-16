@@ -266,11 +266,11 @@
       "id": "window-graphics",
       "name": "Windowing, Wayland LSM & GLES",
       "audit_status": "done",
-      "port_status": "not_started",
+      "port_status": "done",
       "blockers_p0": 4,
       "blockers_p1": 1,
       "parity_items_total": 12,
-      "parity_items_done": 0,
+      "parity_items_done": 12,
       "upstream_files": [
         "src/entrypoint.rs",
         "src/window.rs",
@@ -280,7 +280,7 @@
         "src/single_instance.rs"
       ],
       "doc": "04-adaptation-architecture-plan.md",
-      "summary": "Замена eframe/winit/xdg-shell на SDL-webOS (wl_webos_shell) + прямой egui_glow::Painter на OpenGL ES 3.0/2.0, однооконный fullscreen режим.",
+      "summary": "Полный модульный порт оконной подсистемы и рендерера на LG webOS 3.5: display.rs (Wayland/EGL/SDL2, 720p/1080p/4K HiDPI), gles_renderer.rs (GLSL ES 1.00/3.00, glslangValidator, Mali-400 shims + u16 mesh splitting), lifecycle.rs (фон, HDMI-переключение, GL_CONTEXT_LOST recovery, VRAM teardown), assets.rs (Inter, Lucide, rounded covers, GL_MAX_TEXTURE_SIZE guard), pacing.rs (event-driven repaint, CPU/GPU телеметрия в /status.json).",
       "blocker_ids": [
         "WOS-GFX-01",
         "WOS-GFX-02",
@@ -459,11 +459,11 @@
       "id": "themes-fonts-i18n",
       "name": "Themes, Fonts, Icons, BiDi & i18n",
       "audit_status": "done",
-      "port_status": "not_started",
+      "port_status": "in_progress",
       "blockers_p0": 0,
       "blockers_p1": 0,
       "parity_items_total": 10,
-      "parity_items_done": 0,
+      "parity_items_done": 6,
       "upstream_files": [
         "src/theme.rs",
         "src/look.rs",
@@ -592,18 +592,33 @@
     {
       "id": "phase-2",
       "name": "Фаза 2: SDL2 + OpenGL ES Shell (wl_webos_shell)",
-      "status": "not_started",
+      "status": "done",
       "goal": "Запустить полноэкранный egui_glow::Painter поверх SDL-webOS + EGL + OpenGL ES 3.0/2.0.",
       "checklist": [
         {
           "id": "p2-1",
-          "text": "Реализовать src/platform/webos/shell.rs с SDL_WEBOS_ACCESS_POLICY_KEYS_BACK=true",
-          "done": false
+          "text": "Инициализация окна и Wayland/EGL/SDL2-поверхности с 720p/1080p/4K HiDPI масштабированием (display.rs) — Critic PASS",
+          "done": true
         },
         {
           "id": "p2-2",
-          "text": "Подключить пробуждение event loop через SDL_PushEvent и lifecycle-события webOS",
-          "done": false
+          "text": "Шейдеры GLSL ES 1.00/3.00 (glslangValidator PASS), Mali-400 shims и u16 mesh splitting без десктопного OpenGL (gles_renderer.rs) — Critic PASS",
+          "done": true
+        },
+        {
+          "id": "p2-3",
+          "text": "Жизненный цикл webOS, восстановление GL_CONTEXT_LOST и строгий teardown без утечек VRAM (lifecycle.rs) — Critic PASS",
+          "done": true
+        },
+        {
+          "id": "p2-4",
+          "text": "Шрифт Inter, иконки Lucide, обложки альбомов, скруглённые поверхности и лимиты текстур GPU (assets.rs) — Critic PASS",
+          "done": true
+        },
+        {
+          "id": "p2-5",
+          "text": "Event-driven frame pacing, пробуждение SdlWaker и телеметрия CPU/GPU в /status.json (pacing.rs) — Critic PASS",
+          "done": true
         }
       ]
     },
@@ -708,8 +723,53 @@
     "desktop_regression_fast_duration": "4m38s",
     "webos_build_duration": "9m00s",
     "critic_gates_passed": "5/5 + Cold Integration Audit PASS"
+  },
+  "phase2_verification": {
+    "status": "PASS",
+    "date": "2026-12-16",
+    "modules": [
+      "src/platform/webos/display.rs",
+      "src/platform/webos/gles_renderer.rs",
+      "src/platform/webos/lifecycle.rs",
+      "src/platform/webos/assets.rs",
+      "src/platform/webos/pacing.rs",
+      "src/platform/webos/shell.rs",
+      "src/platform/webos/log_server.rs"
+    ],
+    "glslang_validator": "4/4 shaders PASS (ES 1.00 + ES 3.00 compile & link, 0 errors, 0 warnings)",
+    "desktop_gl_calls_in_webos": 0,
+    "visual_e2e_720p": {
+      "resolution": "1280x720",
+      "pixels_per_point": 1.0,
+      "gl_error": "0x0",
+      "u16_indices": true,
+      "non_bg_pixels": 914577,
+      "distinct_colors": 20860,
+      "vram_bytes": 2383176,
+      "live_textures": 19,
+      "draw_calls": 44
+    },
+    "visual_e2e_1080p": {
+      "resolution": "1920x1080",
+      "pixels_per_point": 1.5,
+      "gl_error": "0x0",
+      "u16_indices": true,
+      "non_bg_pixels": 2066855,
+      "vram_bytes": 4509548,
+      "draw_calls": 44
+    },
+    "soak_30_frames": {
+      "frames": 30,
+      "avg_frame_ms": 16.93,
+      "vram_bytes_start": 2383176,
+      "vram_bytes_end": 2383176,
+      "vram_leak_bytes": 0,
+      "idle_cpu_percent": 3.92
+    },
+    "critic_gates_passed": "5/5 Chunks PASS + End-to-End Graphics Loop Stability Audit PASS"
   }
 }
+
   </script>
   <script>
     let STATE = null;

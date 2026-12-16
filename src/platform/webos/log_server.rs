@@ -31,6 +31,7 @@ struct LogState {
     fatal_error: Option<String>,
     previous_crash_log: Option<String>,
     lines: VecDeque<String>,
+    telemetry_json: Option<String>,
 }
 
 static STATE: OnceLock<Mutex<LogState>> = OnceLock::new();
@@ -77,6 +78,7 @@ fn state() -> &'static Mutex<LogState> {
             fatal_error: None,
             previous_crash_log: prev,
             lines: VecDeque::with_capacity(MAX_LOG_LINES),
+            telemetry_json: None,
         })
     })
 }
@@ -113,6 +115,11 @@ pub fn set_status(status: impl Into<String>) {
 }
 
 /// Records a fatal startup/runtime error so the diagnostic UI highlights it.
+pub fn set_telemetry_json(json_fragment: String) {
+    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    guard.telemetry_json = Some(json_fragment);
+}
+
 pub fn set_fatal_error(err: impl Into<String>) {
     let e = err.into();
     push_log("FATAL", &e);
@@ -392,8 +399,9 @@ fn render_status_json() -> String {
     };
     let step_idx = LAST_STEP_ID.load(Ordering::SeqCst);
     let step = STEP_NAMES.get(step_idx).copied().unwrap_or("unknown");
+    let telemetry = guard.telemetry_json.as_deref().unwrap_or("null");
     format!(
-        "{{\"status\":\"{}\",\"checkpoint\":\"{}\",\"uptime_secs\":{uptime:.2},\"log_lines\":{},\"fatal_error\":{fatal}}}\n",
+        "{{\"status\":\"{}\",\"checkpoint\":\"{}\",\"uptime_secs\":{uptime:.2},\"log_lines\":{},\"fatal_error\":{fatal},\"telemetry\":{telemetry}}}\n",
         json_escape(&guard.status),
         json_escape(step),
         guard.lines.len()

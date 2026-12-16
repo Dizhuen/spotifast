@@ -1,370 +1,47 @@
 //! LG webOS 3.5 SDL2 + OpenGL ES shell and `egui_glow` event loop.
 //!
-//! Dynamically loads LG webOS 3.5's native `/usr/lib/libSDL2-2.0.so.0` and
-//! `libGLESv2.so.2` via `dlopen`/`dlsym` (resolving core GLES2 symbols from
-//! `libGLESv2.so.2` first because EGL 1.4 `eglGetProcAddress` returns NULL
-//! for core GLES2 functions on Mali-450/T820).
+//! Orchestrates the modular webOS graphics stack:
+//! - [`crate::platform::webos::display`]: SDL2/Wayland/EGL windowing and 720p/1080p/4K scaling
+//! - [`crate::platform::webos::gles_renderer`]: GLSL ES 1.00/3.00 shaders, GLES loader & u16 mesh splitting
+//! - [`crate::platform::webos::lifecycle`]: webOS app lifecycle, context loss/recovery & leak-free teardown
+//! - [`crate::platform::webos::assets`]: Inter fonts, Lucide icons, album art, rounded surfaces & GPU texture guard
+//! - [`crate::platform::webos::pacing`]: event-driven frame pacing & idle/active CPU+GPU telemetry
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::{Duration, Instant};
 
 use glow::HasContext as _;
 
-use crate::platform::GraphicsCapabilities;
+pub use crate::platform::webos::display::{
+    SdlEvent, SdlWaker, gles_fallback_order, webos_sdl_hints,
+};
+pub use crate::platform::webos::gles_renderer::sanitize_gles100_shader_for_mali400;
+
+use crate::platform::webos::assets::{
+    DEFAULT_VRAM_BUDGET_BYTES, WebOsShowcaseInfo, WebOsTextureGuard, effective_max_texture_side,
+    install_webos_theme_and_fonts, render_webos_showcase_frame,
+};
+use crate::platform::webos::display::{
+    SDL_APP_DIDENTERBACKGROUND, SDL_APP_DIDENTERFOREGROUND, SDL_APP_LOWMEMORY, SDL_APP_TERMINATING,
+    SDL_APP_WILLENTERBACKGROUND, SDL_APP_WILLENTERFOREGROUND, SDL_KEYDOWN, SDL_KEYUP,
+    SDL_MOUSEBUTTONDOWN, SDL_MOUSEBUTTONUP, SDL_MOUSEMOTION, SDL_MOUSEWHEEL, SDL_QUIT,
+    SDL_RENDER_DEVICE_RESET, SDL_RENDER_TARGETS_RESET, SDL_WINDOWEVENT, SDL_WINDOWEVENT_CLOSE,
+    SDL_WINDOWEVENT_EXPOSED, SDL_WINDOWEVENT_FOCUS_GAINED, SDL_WINDOWEVENT_FOCUS_LOST,
+    SDL_WINDOWEVENT_HIDDEN, SDL_WINDOWEVENT_MINIMIZED, SDL_WINDOWEVENT_RESIZED,
+    SDL_WINDOWEVENT_RESTORED, SDL_WINDOWEVENT_SIZE_CHANGED, WebOsWindow,
+    configure_webos_wayland_env, map_pointer_to_egui,
+};
+use crate::platform::webos::gles_renderer::{
+    WebOsGlContext, check_gl_errors, create_webos_gl_context, split_primitives_for_u16_indices,
+};
 use crate::platform::webos::input::TvInputAdapter;
+use crate::platform::webos::lifecycle::{
+    LifecycleAction, LifecycleController, LifecycleEvent, LifecycleState, VramShutdownTracker,
+    install_termination_signal_handlers, is_context_lost_error, is_termination_requested,
+};
 use crate::platform::webos::log_server;
+use crate::platform::webos::pacing::{FramePacer, FrameSample, RuntimeTelemetry};
 use crate::platform::webos::power::WebOsPower;
-
-const SDL_INIT_VIDEO: u32 = 0x0000_0020;
-
-const SDL_WINDOW_FULLSCREEN: u32 = 0x0000_0001;
-const SDL_WINDOW_OPENGL: u32 = 0x0000_0002;
-const SDL_WINDOW_SHOWN: u32 = 0x0000_0004;
-const SDL_WINDOWPOS_UNDEFINED: c_int = 0x1FFF_0000;
-
-const SDL_GL_RED_SIZE: c_int = 0;
-const SDL_GL_GREEN_SIZE: c_int = 1;
-const SDL_GL_BLUE_SIZE: c_int = 2;
-const SDL_GL_ALPHA_SIZE: c_int = 3;
-const SDL_GL_CONTEXT_MAJOR_VERSION: c_int = 17;
-const SDL_GL_CONTEXT_MINOR_VERSION: c_int = 18;
-const SDL_GL_CONTEXT_PROFILE_MASK: c_int = 21;
-const SDL_GL_CONTEXT_PROFILE_ES: c_int = 4;
-
-const SDL_QUIT: u32 = 0x100;
-const SDL_APP_TERMINATING: u32 = 0x101;
-const SDL_APP_LOWMEMORY: u32 = 0x102;
-const SDL_APP_WILLENTERBACKGROUND: u32 = 0x103;
-const SDL_APP_DIDENTERFOREGROUND: u32 = 0x106;
-const SDL_KEYDOWN: u32 = 0x300;
-const SDL_MOUSEMOTION: u32 = 0x400;
-const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
-const SDL_MOUSEBUTTONUP: u32 = 0x402;
-const SDL_MOUSEWHEEL: u32 = 0x403;
-
-/// SDL2 event union padded to 64 bytes (matches SDL2 ABI on 32-bit and 64-bit).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub union SdlEvent {
-    pub r#type: u32,
-    pub key: SdlKeyboardEvent,
-    pub motion: SdlMouseMotionEvent,
-    pub button: SdlMouseButtonEvent,
-    pub wheel: SdlMouseWheelEvent,
-    pub padding: [u8; 64],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SdlKeyboardEvent {
-    pub r#type: u32,
-    pub timestamp: u32,
-    pub window_id: u32,
-    pub state: u8,
-    pub repeat: u8,
-    pub padding2: u8,
-    pub padding3: u8,
-    pub scancode: i32,
-    pub sym: i32,
-    pub r#mod: u16,
-    pub unused: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SdlMouseMotionEvent {
-    pub r#type: u32,
-    pub timestamp: u32,
-    pub window_id: u32,
-    pub which: u32,
-    pub state: u32,
-    pub x: i32,
-    pub y: i32,
-    pub xrel: i32,
-    pub yrel: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SdlMouseButtonEvent {
-    pub r#type: u32,
-    pub timestamp: u32,
-    pub window_id: u32,
-    pub which: u32,
-    pub button: u8,
-    pub state: u8,
-    pub clicks: u8,
-    pub padding1: u8,
-    pub x: i32,
-    pub y: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SdlMouseWheelEvent {
-    pub r#type: u32,
-    pub timestamp: u32,
-    pub window_id: u32,
-    pub which: u32,
-    pub x: i32,
-    pub y: i32,
-    pub direction: u32,
-}
-
-/// Hints applied before `SDL_Init` on LG webOS 3.5.
-pub fn webos_sdl_hints() -> [(&'static str, &'static str); 3] {
-    [
-        ("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true"),
-        ("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true"),
-        ("SDL_WEBOS_ACCESS_POLICY_RIBBON", "false"),
-    ]
-}
-
-/// OpenGL ES context versions in fallback order: ES 2.0 first (guaranteed on Mali-450/T820 webOS 3.5).
-pub fn gles_fallback_order() -> [(u8, u8); 2] {
-    [(2, 0), (3, 0)]
-}
-
-type SdlInitFn = unsafe extern "C" fn(flags: u32) -> c_int;
-type SdlQuitFn = unsafe extern "C" fn();
-type SdlSetHintFn = unsafe extern "C" fn(name: *const c_char, value: *const c_char) -> c_int;
-type SdlGlSetAttributeFn = unsafe extern "C" fn(attr: c_int, value: c_int) -> c_int;
-type SdlCreateWindowFn = unsafe extern "C" fn(
-    title: *const c_char,
-    x: c_int,
-    y: c_int,
-    w: c_int,
-    h: c_int,
-    flags: u32,
-) -> *mut c_void;
-type SdlDestroyWindowFn = unsafe extern "C" fn(window: *mut c_void);
-type SdlGlCreateContextFn = unsafe extern "C" fn(window: *mut c_void) -> *mut c_void;
-type SdlGlDeleteContextFn = unsafe extern "C" fn(context: *mut c_void);
-type SdlGlSetSwapIntervalFn = unsafe extern "C" fn(interval: c_int) -> c_int;
-type SdlGlSwapWindowFn = unsafe extern "C" fn(window: *mut c_void);
-type SdlGlGetProcAddressFn = unsafe extern "C" fn(proc: *const c_char) -> *const c_void;
-type SdlGetWindowSizeFn = unsafe extern "C" fn(window: *mut c_void, w: *mut c_int, h: *mut c_int);
-type SdlPollEventFn = unsafe extern "C" fn(event: *mut SdlEvent) -> c_int;
-type SdlWaitEventTimeoutFn = unsafe extern "C" fn(event: *mut SdlEvent, timeout: c_int) -> c_int;
-type SdlPushEventFn = unsafe extern "C" fn(event: *mut SdlEvent) -> c_int;
-type SdlRegisterEventsFn = unsafe extern "C" fn(numevents: c_int) -> u32;
-type SdlGetErrorFn = unsafe extern "C" fn() -> *const c_char;
-
-struct Sdl2Api {
-    lib: *mut c_void,
-    init: SdlInitFn,
-    quit: SdlQuitFn,
-    set_hint: SdlSetHintFn,
-    gl_set_attribute: SdlGlSetAttributeFn,
-    create_window: SdlCreateWindowFn,
-    destroy_window: SdlDestroyWindowFn,
-    gl_create_context: SdlGlCreateContextFn,
-    gl_delete_context: SdlGlDeleteContextFn,
-    gl_set_swap_interval: Option<SdlGlSetSwapIntervalFn>,
-    gl_swap_window: SdlGlSwapWindowFn,
-    gl_get_proc_address: Option<SdlGlGetProcAddressFn>,
-    get_window_size: Option<SdlGetWindowSizeFn>,
-    poll_event: SdlPollEventFn,
-    wait_event_timeout: Option<SdlWaitEventTimeoutFn>,
-    push_event: Option<SdlPushEventFn>,
-    register_events: Option<SdlRegisterEventsFn>,
-    get_error: Option<SdlGetErrorFn>,
-}
-
-impl Drop for Sdl2Api {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.lib.is_null() {
-                libc::dlclose(self.lib);
-            }
-        }
-    }
-}
-
-static REAL_GL_SHADER_SOURCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static REAL_GL_TEX_IMAGE_2D: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static REAL_GL_BUFFER_DATA: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static REAL_GL_DRAW_ELEMENTS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static DOWNCAST_U32_INDICES: AtomicBool = AtomicBool::new(false);
-
-type GlShaderSourceFn =
-    unsafe extern "C" fn(shader: u32, count: i32, string: *const *const c_char, length: *const i32);
-type GlTexImage2DFn = unsafe extern "C" fn(
-    target: u32,
-    level: i32,
-    internalformat: i32,
-    width: i32,
-    height: i32,
-    border: i32,
-    format: u32,
-    ty: u32,
-    pixels: *const c_void,
-);
-
-/// Sanitizes GLSL ES 1.00 shader source for ARM Mali-400 MP's preprocessor, which
-/// does not short-circuit `#if defined(X) && X == 1` and fails with
-/// `P0001: Error parsing constant expression` when `GL_FRAGMENT_PRECISION_HIGH`
-/// is undefined.
-pub fn sanitize_gles100_shader_for_mali400(src: &str) -> String {
-    src.replace(
-        "#if defined(GL_FRAGMENT_PRECISION_HIGH) && GL_FRAGMENT_PRECISION_HIGH == 1",
-        "#ifdef GL_FRAGMENT_PRECISION_HIGH",
-    )
-}
-
-unsafe extern "C" fn webos_gl_shader_source(
-    shader: u32,
-    count: i32,
-    string: *const *const c_char,
-    length: *const i32,
-) {
-    let raw = REAL_GL_SHADER_SOURCE.load(Ordering::SeqCst);
-    if raw.is_null() {
-        return;
-    }
-    let real_fn: GlShaderSourceFn = unsafe { std::mem::transmute(raw) };
-    if count <= 0 || string.is_null() {
-        unsafe { real_fn(shader, count, string, length) };
-        return;
-    }
-    let mut combined = String::new();
-    for i in 0..(count as usize) {
-        let s_ptr = unsafe { *string.add(i) };
-        if s_ptr.is_null() {
-            continue;
-        }
-        let len = if length.is_null() {
-            -1
-        } else {
-            unsafe { *length.add(i) }
-        };
-        let chunk = if len >= 0 {
-            let slice = unsafe { std::slice::from_raw_parts(s_ptr.cast::<u8>(), len as usize) };
-            String::from_utf8_lossy(slice)
-        } else {
-            unsafe { CStr::from_ptr(s_ptr) }.to_string_lossy()
-        };
-        combined.push_str(&chunk);
-    }
-    let sanitized = sanitize_gles100_shader_for_mali400(&combined);
-    if let Ok(c_sanitized) = CString::new(sanitized) {
-        let ptr = c_sanitized.as_ptr();
-        let c_len = c_sanitized.as_bytes().len() as i32;
-        unsafe { real_fn(shader, 1, &ptr, &c_len) };
-    } else {
-        unsafe { real_fn(shader, count, string, length) };
-    }
-}
-
-/// Translates ES 3.0 sized internal formats (`GL_RGBA8` / `GL_SRGB8_ALPHA8`) emitted
-/// by `egui_glow` into `format` (`GL_RGBA`) as required by OpenGL ES 2.0 spec 3.7.1.
-unsafe extern "C" fn webos_gl_tex_image_2d(
-    target: u32,
-    level: i32,
-    internalformat: i32,
-    width: i32,
-    height: i32,
-    border: i32,
-    format: u32,
-    ty: u32,
-    pixels: *const c_void,
-) {
-    let raw = REAL_GL_TEX_IMAGE_2D.load(Ordering::SeqCst);
-    if raw.is_null() {
-        return;
-    }
-    let real_fn: GlTexImage2DFn = unsafe { std::mem::transmute(raw) };
-    const GL_RGBA8: i32 = 0x8058;
-    const GL_SRGB8_ALPHA8: i32 = 0x8C43;
-    let fixed_internal = if internalformat == GL_RGBA8 || internalformat == GL_SRGB8_ALPHA8 {
-        format as i32
-    } else {
-        internalformat
-    };
-    unsafe {
-        real_fn(
-            target,
-            level,
-            fixed_internal,
-            width,
-            height,
-            border,
-            format,
-            ty,
-            pixels,
-        )
-    };
-}
-
-type GlBufferDataFn =
-    unsafe extern "C" fn(target: u32, size: isize, data: *const c_void, usage: u32);
-type GlDrawElementsFn =
-    unsafe extern "C" fn(mode: u32, count: i32, ty: u32, indices: *const c_void);
-
-/// Converts `u32` element-array index buffers to `u16` on OpenGL ES 2.0 GPUs
-/// (such as LG webOS 3.5 ARM Mali-400 MP) that lack `GL_OES_element_index_uint`.
-unsafe extern "C" fn webos_gl_buffer_data(
-    target: u32,
-    size: isize,
-    data: *const c_void,
-    usage: u32,
-) {
-    let raw = REAL_GL_BUFFER_DATA.load(Ordering::SeqCst);
-    if raw.is_null() {
-        return;
-    }
-    let real_fn: GlBufferDataFn = unsafe { std::mem::transmute(raw) };
-    const GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
-    if DOWNCAST_U32_INDICES.load(Ordering::Relaxed)
-        && target == GL_ELEMENT_ARRAY_BUFFER
-        && !data.is_null()
-        && size > 0
-        && size % 4 == 0
-    {
-        let count = (size as usize) / 4;
-        let mut u16_buf: Vec<u16> = Vec::with_capacity(count);
-        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
-        for chunk in bytes.as_chunks::<4>().0 {
-            let idx = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            u16_buf.push(idx.min(u32::from(u16::MAX)) as u16);
-        }
-        unsafe {
-            real_fn(
-                target,
-                (u16_buf.len() * 2) as isize,
-                u16_buf.as_ptr().cast::<c_void>(),
-                usage,
-            )
-        };
-        return;
-    }
-    unsafe { real_fn(target, size, data, usage) };
-}
-
-/// Translates `GL_UNSIGNED_INT` draw calls to `GL_UNSIGNED_SHORT` when
-/// `GL_OES_element_index_uint` is unavailable on Mali-400 MP.
-unsafe extern "C" fn webos_gl_draw_elements(
-    mode: u32,
-    count: i32,
-    ty: u32,
-    indices: *const c_void,
-) {
-    let raw = REAL_GL_DRAW_ELEMENTS.load(Ordering::SeqCst);
-    if raw.is_null() {
-        return;
-    }
-    let real_fn: GlDrawElementsFn = unsafe { std::mem::transmute(raw) };
-    const GL_UNSIGNED_INT: u32 = 0x1405;
-    const GL_UNSIGNED_SHORT: u32 = 0x1403;
-    let fixed_ty = if DOWNCAST_U32_INDICES.load(Ordering::Relaxed) && ty == GL_UNSIGNED_INT {
-        GL_UNSIGNED_SHORT
-    } else {
-        ty
-    };
-    unsafe { real_fn(mode, count, fixed_ty, indices) };
-}
 
 fn save_framebuffer_screenshot(gl: &glow::Context, width: i32, height: i32, path: &str) {
     let w = width.max(1) as usize;
@@ -416,194 +93,25 @@ fn save_framebuffer_screenshot(gl: &glow::Context, width: i32, height: i32, path
     }
 }
 
-struct GlesLib {
-    handle: *mut c_void,
-}
-
-impl GlesLib {
-    fn load() -> Result<Self, String> {
-        let mut names: Vec<String> = Vec::new();
-        if let Ok(override_path) = std::env::var("SPOTIFAST_GLES_PATH")
-            && !override_path.trim().is_empty()
-        {
-            names.push(override_path);
-        }
-        names.extend([
-            "libGLESv2.so.2".to_string(),
-            "libGLESv2.so".to_string(),
-            "/usr/lib/libGLESv2.so.2".to_string(),
-        ]);
-        for name in names {
-            let Ok(cname) = CString::new(name.as_str()) else {
-                continue;
-            };
-            unsafe {
-                let _ = libc::dlerror();
-                let handle = libc::dlopen(cname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                if !handle.is_null() {
-                    log_server::push_log("INFO", &format!("Loaded GLES library: {name}"));
-                    return Ok(Self { handle });
-                }
-            }
-        }
-        Err(format!("unable to load libGLESv2.so.2: {}", last_dlerror()))
-    }
-
-    fn symbol(&self, cname: &CStr) -> *const c_void {
-        unsafe { libc::dlsym(self.handle, cname.as_ptr()).cast_const() }
-    }
-}
-
-impl Drop for GlesLib {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.handle.is_null() {
-                libc::dlclose(self.handle);
-            }
+fn count_mesh_stats(primitives: &[egui::ClippedPrimitive]) -> (u32, u32, u32) {
+    let mut draw_calls: u32 = 0;
+    let mut vertices: u32 = 0;
+    let mut triangles: u32 = 0;
+    for prim in primitives {
+        if let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
+            draw_calls = draw_calls.saturating_add(1);
+            vertices = vertices.saturating_add(mesh.vertices.len() as u32);
+            triangles = triangles.saturating_add((mesh.indices.len() / 3) as u32);
         }
     }
-}
-
-fn last_dlerror() -> String {
-    unsafe {
-        let ptr = libc::dlerror();
-        if ptr.is_null() {
-            "unknown dlerror".to_string()
-        } else {
-            CStr::from_ptr(ptr).to_string_lossy().into_owned()
-        }
-    }
-}
-
-impl Sdl2Api {
-    fn load_from_path(cand: &str) -> Result<Self, String> {
-        let c_cand = CString::new(cand).map_err(|e| format!("invalid path {cand}: {e}"))?;
-        unsafe {
-            let _ = libc::dlerror();
-            let lib = libc::dlopen(c_cand.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-            if lib.is_null() {
-                let err = last_dlerror();
-                return Err(format!("dlopen({cand}) failed: {err}"));
-            }
-            macro_rules! sym {
-                ($name:literal, $ty:ty) => {{
-                    let ptr = libc::dlsym(lib, $name.as_ptr());
-                    if ptr.is_null() {
-                        let err = last_dlerror();
-                        libc::dlclose(lib);
-                        return Err(format!("missing SDL2 symbol {:?}: {err}", $name));
-                    }
-                    std::mem::transmute::<*mut c_void, $ty>(ptr)
-                }};
-            }
-            macro_rules! opt_sym {
-                ($name:literal, $ty:ty) => {{
-                    let ptr = libc::dlsym(lib, $name.as_ptr());
-                    if ptr.is_null() {
-                        None
-                    } else {
-                        Some(std::mem::transmute::<*mut c_void, $ty>(ptr))
-                    }
-                }};
-            }
-            Ok(Self {
-                lib,
-                init: sym!(c"SDL_Init", SdlInitFn),
-                quit: sym!(c"SDL_Quit", SdlQuitFn),
-                set_hint: sym!(c"SDL_SetHint", SdlSetHintFn),
-                gl_set_attribute: sym!(c"SDL_GL_SetAttribute", SdlGlSetAttributeFn),
-                create_window: sym!(c"SDL_CreateWindow", SdlCreateWindowFn),
-                destroy_window: sym!(c"SDL_DestroyWindow", SdlDestroyWindowFn),
-                gl_create_context: sym!(c"SDL_GL_CreateContext", SdlGlCreateContextFn),
-                gl_delete_context: sym!(c"SDL_GL_DeleteContext", SdlGlDeleteContextFn),
-                gl_set_swap_interval: opt_sym!(c"SDL_GL_SetSwapInterval", SdlGlSetSwapIntervalFn),
-                gl_swap_window: sym!(c"SDL_GL_SwapWindow", SdlGlSwapWindowFn),
-                gl_get_proc_address: opt_sym!(c"SDL_GL_GetProcAddress", SdlGlGetProcAddressFn),
-                get_window_size: opt_sym!(c"SDL_GetWindowSize", SdlGetWindowSizeFn),
-                poll_event: sym!(c"SDL_PollEvent", SdlPollEventFn),
-                wait_event_timeout: opt_sym!(c"SDL_WaitEventTimeout", SdlWaitEventTimeoutFn),
-                push_event: opt_sym!(c"SDL_PushEvent", SdlPushEventFn),
-                register_events: opt_sym!(c"SDL_RegisterEvents", SdlRegisterEventsFn),
-                get_error: opt_sym!(c"SDL_GetError", SdlGetErrorFn),
-            })
-        }
-    }
-
-    fn last_error(&self) -> String {
-        let Some(get_err) = self.get_error else {
-            return String::new();
-        };
-        unsafe {
-            let ptr = get_err();
-            if ptr.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(ptr).to_string_lossy().into_owned()
-            }
-        }
-    }
-}
-
-/// Wakes the SDL2 event loop from background threads.
-#[derive(Clone)]
-pub struct SdlWaker {
-    push_event: Option<SdlPushEventFn>,
-    user_event_type: u32,
-}
-
-unsafe impl Send for SdlWaker {}
-unsafe impl Sync for SdlWaker {}
-
-impl SdlWaker {
-    pub fn wake(&self) {
-        if let Some(push_fn) = self.push_event {
-            let mut ev = SdlEvent { padding: [0u8; 64] };
-            ev.r#type = self.user_event_type;
-            unsafe {
-                let _ = push_fn(&mut ev);
-            }
-        }
-    }
-}
-
-fn configure_webos_wayland_env() {
-    for (k, v) in [
-        (c"EGL_PLATFORM", c"wayland"),
-        (c"XDG_RUNTIME_DIR", c"/tmp/xdg"),
-        (c"XKB_CONFIG_ROOT", c"/usr/share/X11/xkb"),
-        (c"WAYLAND_DISPLAY", c"wayland-0"),
-    ] {
-        unsafe {
-            libc::setenv(k.as_ptr(), v.as_ptr(), 0);
-        }
-    }
-}
-
-fn sdl2_candidate_paths() -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Ok(override_path) = std::env::var("SPOTIFAST_SDL2_PATH")
-        && !override_path.trim().is_empty()
-    {
-        candidates.push(override_path);
-    }
-    candidates.extend([
-        "/usr/lib/libSDL2-2.0.so.0".to_string(),
-        "/usr/lib/libSDL2.so".to_string(),
-        "libSDL2-2.0.so.0".to_string(),
-        "libSDL2.so".to_string(),
-    ]);
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("lib/libSDL2-2.0.so.0").display().to_string());
-    }
-    candidates
+    (draw_calls, vertices, triangles)
 }
 
 /// Entrypoint for the LG webOS 3.5 fullscreen `egui_glow` shell.
 pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
     configure_webos_wayland_env();
     log_server::start();
+    install_termination_signal_handlers();
     log_server::set_checkpoint(0);
     log_server::set_status("initializing_sdl2");
 
@@ -629,224 +137,215 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
-    let mut sdl_opt: Option<Sdl2Api> = None;
-    let mut init_errors: Vec<String> = Vec::new();
+struct ActiveGraphics {
+    gl_ctx: WebOsGlContext,
+    painter: egui_glow::Painter,
+}
 
-    for cand in sdl2_candidate_paths() {
-        log_server::set_checkpoint(1);
-        let api = match Sdl2Api::load_from_path(&cand) {
-            Ok(a) => {
-                log_server::push_log("INFO", &format!("Loaded SDL2 from: {cand}"));
-                a
-            }
-            Err(e) => {
-                log_server::push_log("WARN", &e);
-                init_errors.push(e);
-                continue;
-            }
-        };
-
-        log_server::set_checkpoint(2);
-        for (k, v) in webos_sdl_hints() {
-            let ck = CString::new(k)?;
-            let cv = CString::new(v)?;
-            unsafe {
-                (api.set_hint)(ck.as_ptr(), cv.as_ptr());
-            }
-        }
-
-        log_server::set_checkpoint(3);
-        log_server::push_log(
-            "INFO",
-            &format!("Calling SDL_Init(SDL_INIT_VIDEO) on {cand}..."),
-        );
-        if unsafe { (api.init)(SDL_INIT_VIDEO) } == 0 {
-            log_server::push_log(
-                "INFO",
-                &format!("SDL_Init(SDL_INIT_VIDEO) succeeded via {cand}"),
-            );
-            sdl_opt = Some(api);
-            break;
-        }
-        let err = api.last_error();
-        log_server::push_log("WARN", &format!("SDL_Init failed on {cand}: {err}"));
-        init_errors.push(format!("{cand}: SDL_Init failed: {err}"));
-    }
-
-    let sdl = sdl_opt.ok_or_else(|| {
-        format!(
-            "SDL_Init(SDL_INIT_VIDEO) failed on all candidates: {}",
-            init_errors.join(" | ")
-        )
-    })?;
-
-    let mut window: *mut c_void = std::ptr::null_mut();
-    let mut gl_ctx: *mut c_void = std::ptr::null_mut();
-    let mut negotiated = (2_u8, 0_u8);
-    let mut attempt_errors: Vec<String> = Vec::new();
-
-    for (major, minor) in gles_fallback_order() {
-        log_server::set_checkpoint(4);
-        log_server::push_log(
-            "INFO",
-            &format!("Attempting GLES {major}.{minor} window + context (1280x720)..."),
-        );
-        unsafe {
-            (sdl.gl_set_attribute)(SDL_GL_RED_SIZE, 8);
-            (sdl.gl_set_attribute)(SDL_GL_GREEN_SIZE, 8);
-            (sdl.gl_set_attribute)(SDL_GL_BLUE_SIZE, 8);
-            (sdl.gl_set_attribute)(SDL_GL_ALPHA_SIZE, 8);
-            (sdl.gl_set_attribute)(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-            (sdl.gl_set_attribute)(SDL_GL_CONTEXT_MAJOR_VERSION, c_int::from(major));
-            (sdl.gl_set_attribute)(SDL_GL_CONTEXT_MINOR_VERSION, c_int::from(minor));
-        }
-        let w = unsafe {
-            (sdl.create_window)(
-                c"Spotifast".as_ptr(),
-                SDL_WINDOWPOS_UNDEFINED,
-                SDL_WINDOWPOS_UNDEFINED,
-                1280,
-                720,
-                SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN,
-            )
-        };
-        if w.is_null() {
-            let err = sdl.last_error();
-            log_server::push_log(
-                "WARN",
-                &format!("SDL_CreateWindow (GLES {major}.{minor}) failed: {err}"),
-            );
-            attempt_errors.push(format!("GLES {major}.{minor} window: {err}"));
-            continue;
-        }
-        log_server::set_checkpoint(5);
-        let ctx = unsafe { (sdl.gl_create_context)(w) };
-        if !ctx.is_null() {
-            window = w;
-            gl_ctx = ctx;
-            negotiated = (major, minor);
-            log_server::push_log(
-                "INFO",
-                &format!("SDL_GL_CreateContext succeeded for GLES {major}.{minor}"),
-            );
-            break;
-        }
-        let err = sdl.last_error();
-        log_server::push_log(
-            "WARN",
-            &format!("SDL_GL_CreateContext (GLES {major}.{minor}) failed: {err}"),
-        );
-        attempt_errors.push(format!("GLES {major}.{minor} ctx: {err}"));
-        unsafe {
-            (sdl.destroy_window)(w);
-        }
-    }
-
-    if window.is_null() || gl_ctx.is_null() {
-        unsafe { (sdl.quit)() };
-        return Err(format!(
-            "failed to create webOS GLES context: {}",
-            attempt_errors.join(" | ")
-        )
-        .into());
-    }
-
-    if let Some(set_swap) = sdl.gl_set_swap_interval {
-        unsafe {
-            let _ = set_swap(1);
-        }
-    }
-
-    // Resolve core GLES2 symbols directly from libGLESv2.so.2 first!
-    // On webOS 3.5 (EGL 1.4), SDL_GL_GetProcAddress / eglGetProcAddress returns NULL
-    // for core GLES2 functions like glGetString, which caused an instant SIGSEGV.
+fn init_graphics(
+    window: &WebOsWindow,
+    vram_tracker: &mut VramShutdownTracker,
+) -> Result<ActiveGraphics, Box<dyn std::error::Error>> {
     log_server::set_checkpoint(6);
-    let gles_lib = GlesLib::load().map_err(std::io::Error::other)?;
-
     log_server::set_checkpoint(7);
-    let is_gles2 = negotiated.0 == 2;
-    let gl = Arc::new(unsafe {
-        glow::Context::from_loader_function(|name| {
-            let Ok(cname) = CString::new(name) else {
-                return std::ptr::null();
-            };
-            let mut ptr = gles_lib.symbol(&cname);
-            if ptr.is_null()
-                && let Some(get_proc) = sdl.gl_get_proc_address
-            {
-                ptr = get_proc(cname.as_ptr());
-            }
-            if !ptr.is_null() && name == "glShaderSource" {
-                REAL_GL_SHADER_SOURCE.store(ptr.cast_mut(), Ordering::SeqCst);
-                return webos_gl_shader_source as *const () as *const c_void;
-            }
-            if !ptr.is_null() && is_gles2 && name == "glTexImage2D" {
-                REAL_GL_TEX_IMAGE_2D.store(ptr.cast_mut(), Ordering::SeqCst);
-                return webos_gl_tex_image_2d as *const () as *const c_void;
-            }
-            if !ptr.is_null() && is_gles2 && name == "glBufferData" {
-                REAL_GL_BUFFER_DATA.store(ptr.cast_mut(), Ordering::SeqCst);
-                return webos_gl_buffer_data as *const () as *const c_void;
-            }
-            if !ptr.is_null() && is_gles2 && name == "glDrawElements" {
-                REAL_GL_DRAW_ELEMENTS.store(ptr.cast_mut(), Ordering::SeqCst);
-                return webos_gl_draw_elements as *const () as *const c_void;
-            }
-            ptr
-        })
-    });
+    let gl_ctx =
+        create_webos_gl_context(window.negotiated_gles(), window.sdl().gl_get_proc_address)
+            .map_err(std::io::Error::other)?;
+    vram_tracker.mark_gl_arc_created();
 
     log_server::set_checkpoint(8);
-    let caps = GraphicsCapabilities {
-        gl_es_version: negotiated,
-        vendor: unsafe { gl.get_parameter_string(glow::VENDOR) },
-        renderer: unsafe { gl.get_parameter_string(glow::RENDERER) },
-    };
-    let gl_version = unsafe { gl.get_parameter_string(glow::VERSION) };
-    let gl_exts = unsafe { gl.get_parameter_string(glow::EXTENSIONS) };
+    let caps = &gl_ctx.capabilities;
     log_server::push_log(
         "INFO",
         &format!(
-            "webOS GLES {}.{} initialized: vendor={} renderer={} version={}",
-            caps.gl_es_version.0, caps.gl_es_version.1, caps.vendor, caps.renderer, gl_version
+            "webOS GLES {}.{} initialized: vendor={} renderer={} version={} max_texture_size={}",
+            caps.gl_es_version.0,
+            caps.gl_es_version.1,
+            caps.vendor,
+            caps.renderer,
+            caps.version_string,
+            caps.max_texture_size,
         ),
     );
-    log_server::push_log("INFO", &format!("GL_EXTENSIONS: {gl_exts}"));
-    let force_u16 = std::env::var("SPOTIFAST_FORCE_U16_INDICES")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let has_uint_indices = gl_exts
-        .split_whitespace()
-        .any(|ext| ext == "GL_OES_element_index_uint");
-    let use_u16_indices = is_gles2 && (force_u16 || !has_uint_indices);
-    DOWNCAST_U32_INDICES.store(use_u16_indices, Ordering::SeqCst);
+    log_server::push_log("INFO", &format!("GL_EXTENSIONS: {}", caps.extensions));
     log_server::push_log(
         "INFO",
         &format!(
-            "Index mode: {} (GL_OES_element_index_uint={}, forced_u16={})",
-            if use_u16_indices {
+            "Index mode: {} (GL_OES_element_index_uint={}, has_vao={}, has_npot={})",
+            if caps.use_u16_indices {
                 "GL_UNSIGNED_SHORT (u16 fallback)"
             } else {
                 "GL_UNSIGNED_INT"
             },
-            has_uint_indices,
-            force_u16
+            caps.has_uint_indices,
+            caps.has_vao,
+            caps.has_npot,
         ),
     );
 
     log_server::set_checkpoint(9);
-    let mut painter = egui_glow::Painter::new(Arc::clone(&gl), "", None, false)
+    let painter = egui_glow::Painter::new(Arc::clone(&gl_ctx.gl), "", None, false)
         .map_err(|e| std::io::Error::other(format!("egui_glow::Painter::new failed: {e}")))?;
+    vram_tracker.mark_painter_created();
     log_server::push_log("INFO", "egui_glow::Painter initialized successfully");
 
+    Ok(ActiveGraphics { gl_ctx, painter })
+}
+
+struct ShellRuntime<'a> {
+    window: &'a mut WebOsWindow,
+    graphics: &'a mut Option<ActiveGraphics>,
+    vram_tracker: &'a mut VramShutdownTracker,
+    egui_ctx: &'a egui::Context,
+    palette: &'a mut crate::theme::Palette,
+    texture_guard: &'a mut WebOsTextureGuard,
+    power: &'a WebOsPower,
+    lifecycle: &'a mut LifecycleController,
+    pacer: &'a mut FramePacer,
+}
+
+fn dispatch_lifecycle_event(rt: &mut ShellRuntime<'_>, event: LifecycleEvent) {
+    let actions = rt.lifecycle.handle_event(event);
+    dispatch_lifecycle_actions(rt, actions);
+}
+
+fn dispatch_lifecycle_actions(rt: &mut ShellRuntime<'_>, actions: Vec<LifecycleAction>) {
+    for action in actions {
+        match action {
+            LifecycleAction::PauseRendering => {
+                log_server::push_log("INFO", "webOS lifecycle: rendering paused");
+            }
+            LifecycleAction::ResumeRendering { force_full_repaint } => {
+                log_server::push_log("INFO", "webOS lifecycle: rendering resumed");
+                if force_full_repaint {
+                    rt.pacer.mark_dirty();
+                }
+            }
+            LifecycleAction::TrimMemoryCaches => {
+                rt.power.notify_low_memory();
+                log_server::push_log("WARN", "webOS lifecycle: trimming memory caches");
+            }
+            LifecycleAction::InvalidateAllTextures => {
+                rt.egui_ctx.forget_all_images();
+                rt.texture_guard.clear();
+                rt.vram_tracker.set_tracked_textures(0);
+            }
+            LifecycleAction::RecreateGraphicsContext => {
+                log_server::push_log("WARN", "webOS lifecycle: recreating GLES context...");
+                if let Some(old) = rt.graphics.take() {
+                    let mut painter = old.painter;
+                    let gl_arc = old.gl_ctx.gl;
+                    let gles_lib = old.gl_ctx.gles_lib;
+                    rt.vram_tracker.release_for_context_loss(
+                        || painter.destroy(),
+                        || {
+                            drop(gl_arc);
+                            drop(gles_lib);
+                        },
+                        || {
+                            // Actual SDL_GL_DeleteContext happens inside recreate_gl_context
+                        },
+                    );
+                }
+                match rt.window.recreate_gl_context() {
+                    Ok(_) => {
+                        rt.vram_tracker.mark_gl_context_created();
+                        match init_graphics(rt.window, rt.vram_tracker) {
+                            Ok(new_gfx) => {
+                                let new_max = effective_max_texture_side(Some(
+                                    new_gfx.gl_ctx.capabilities.max_texture_size,
+                                ));
+                                *rt.palette = install_webos_theme_and_fonts(rt.egui_ctx, new_max);
+                                *rt.texture_guard =
+                                    WebOsTextureGuard::new(new_max, DEFAULT_VRAM_BUDGET_BYTES);
+                                *rt.graphics = Some(new_gfx);
+                                let restored_actions = rt.lifecycle.mark_context_restored();
+                                dispatch_lifecycle_actions(rt, restored_actions);
+                            }
+                            Err(e) => {
+                                log_server::push_log(
+                                    "ERROR",
+                                    &format!("Graphics re-init failed: {e}"),
+                                );
+                                let term_actions = rt
+                                    .lifecycle
+                                    .handle_event(LifecycleEvent::TerminateRequested);
+                                dispatch_lifecycle_actions(rt, term_actions);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log_server::push_log(
+                            "ERROR",
+                            &format!("SDL GL context recreate failed: {e}"),
+                        );
+                        let term_actions = rt
+                            .lifecycle
+                            .handle_event(LifecycleEvent::TerminateRequested);
+                        dispatch_lifecycle_actions(rt, term_actions);
+                    }
+                }
+            }
+            LifecycleAction::ResizeViewport { width, height } => {
+                log_server::push_log(
+                    "INFO",
+                    &format!("webOS viewport resized to {width}x{height}"),
+                );
+                rt.pacer.mark_dirty();
+            }
+            LifecycleAction::BeginShutdown => {
+                log_server::push_log("INFO", "webOS lifecycle: begin shutdown");
+            }
+        }
+    }
+}
+
+fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
+    let mut window = WebOsWindow::open().map_err(std::io::Error::other)?;
+    let mut vram_tracker = VramShutdownTracker::new();
+    vram_tracker.mark_sdl_initialized();
+    vram_tracker.mark_window_created();
+    vram_tracker.mark_gl_context_created();
+
+    let vsync_enabled = window.set_swap_interval(1).is_ok();
+    let mut graphics = Some(init_graphics(&window, &mut vram_tracker)?);
+
+    let initial_metrics = window.query_metrics();
+    log_server::push_log(
+        "INFO",
+        &format!(
+            "Display metrics: logical={}x{} drawable={}x{} ppp={:.2} tier={:?}",
+            initial_metrics.logical_size.0,
+            initial_metrics.logical_size.1,
+            initial_metrics.drawable_size.0,
+            initial_metrics.drawable_size.1,
+            initial_metrics.pixels_per_point,
+            initial_metrics.resolution_tier,
+        ),
+    );
+
+    let max_tex_side = effective_max_texture_side(
+        graphics
+            .as_ref()
+            .map(|g| g.gl_ctx.capabilities.max_texture_size),
+    );
     let egui_ctx = egui::Context::default();
+    let mut palette = install_webos_theme_and_fonts(&egui_ctx, max_tex_side);
+    let mut texture_guard = WebOsTextureGuard::new(max_tex_side, DEFAULT_VRAM_BUDGET_BYTES);
+
     let power = WebOsPower::new();
-    let user_event_type = sdl.register_events.map(|f| unsafe { f(1) }).unwrap_or(0);
-    let _waker = SdlWaker {
-        push_event: sdl.push_event,
-        user_event_type,
-    };
+    let waker = window.waker();
+    let wake_event_type = waker.user_event_type();
+    egui_ctx.set_request_repaint_callback(move |_info| {
+        waker.wake();
+    });
+
+    let mut lifecycle = LifecycleController::new(
+        initial_metrics.drawable_size.0,
+        initial_metrics.drawable_size.1,
+    );
+    let mut pacer = FramePacer::from_env(vsync_enabled);
+    let mut telemetry = RuntimeTelemetry::new(pacer.target_fps(), vsync_enabled);
 
     let lan_url = format!(
         "http://{}:{}/",
@@ -867,60 +366,145 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     let mut screenshot_taken = false;
 
     let start = Instant::now();
-    let mut running = true;
-    let mut in_background = false;
     let mut events_buf: Vec<egui::Event> = Vec::new();
     let mut ev = SdlEvent { padding: [0u8; 64] };
+    let mut last_telemetry_publish = Instant::now();
 
-    while running {
-        let wait_ms = if in_background { 250 } else { 16 };
-        let got_event = if let Some(wait_fn) = sdl.wait_event_timeout {
+    while lifecycle.state() != LifecycleState::ShuttingDown {
+        if is_termination_requested() {
+            let mut rt = ShellRuntime {
+                window: &mut window,
+                graphics: &mut graphics,
+                vram_tracker: &mut vram_tracker,
+                egui_ctx: &egui_ctx,
+                palette: &mut palette,
+                texture_guard: &mut texture_guard,
+                power: &power,
+                lifecycle: &mut lifecycle,
+                pacer: &mut pacer,
+            };
+            dispatch_lifecycle_event(&mut rt, LifecycleEvent::TerminateRequested);
+            break;
+        }
+
+        let now = Instant::now();
+        let in_background = lifecycle.state() == LifecycleState::BackgroundPaused;
+        let wait_ms = pacer.compute_wait_timeout_ms(now, in_background);
+
+        let got_event = if let Some(wait_fn) = window.sdl().wait_event_timeout {
             unsafe { wait_fn(&mut ev, wait_ms) != 0 }
         } else {
-            let has = unsafe { (sdl.poll_event)(&mut ev) != 0 };
-            if !has {
+            let has = unsafe { (window.sdl().poll_event)(&mut ev) != 0 };
+            if !has && wait_ms > 0 {
                 std::thread::sleep(Duration::from_millis(wait_ms as u64));
             }
             has
         };
 
+        let mut got_input_or_wake = false;
+        let mut pending_lifecycle_events: Vec<LifecycleEvent> = Vec::new();
+
         if got_event {
+            let current_metrics = window.query_metrics();
+            let current_win_size = window.window_size();
             loop {
                 match unsafe { ev.r#type } {
-                    SDL_QUIT | SDL_APP_TERMINATING => running = false,
-                    SDL_APP_WILLENTERBACKGROUND => in_background = true,
-                    SDL_APP_DIDENTERFOREGROUND => in_background = false,
-                    SDL_APP_LOWMEMORY => power.notify_low_memory(),
-                    SDL_KEYDOWN => {
+                    SDL_QUIT | SDL_APP_TERMINATING => {
+                        pending_lifecycle_events.push(LifecycleEvent::TerminateRequested);
+                    }
+                    SDL_APP_WILLENTERBACKGROUND => {
+                        pending_lifecycle_events.push(LifecycleEvent::AppWillEnterBackground);
+                    }
+                    SDL_APP_DIDENTERBACKGROUND => {
+                        pending_lifecycle_events.push(LifecycleEvent::AppDidEnterBackground);
+                    }
+                    SDL_APP_WILLENTERFOREGROUND => {
+                        pending_lifecycle_events.push(LifecycleEvent::AppWillEnterForeground);
+                    }
+                    SDL_APP_DIDENTERFOREGROUND => {
+                        pending_lifecycle_events.push(LifecycleEvent::AppDidEnterForeground);
+                    }
+                    SDL_APP_LOWMEMORY => {
+                        pending_lifecycle_events.push(LifecycleEvent::AppLowMemory);
+                    }
+                    SDL_RENDER_TARGETS_RESET => {
+                        pending_lifecycle_events.push(LifecycleEvent::ContextLost {
+                            reason: "SDL_RENDER_TARGETS_RESET".to_string(),
+                        });
+                    }
+                    SDL_RENDER_DEVICE_RESET => {
+                        pending_lifecycle_events.push(LifecycleEvent::ContextLost {
+                            reason: "SDL_RENDER_DEVICE_RESET".to_string(),
+                        });
+                    }
+                    SDL_WINDOWEVENT => {
+                        let we = unsafe { ev.window };
+                        match we.event {
+                            SDL_WINDOWEVENT_HIDDEN => {
+                                pending_lifecycle_events.push(LifecycleEvent::WindowHidden);
+                            }
+                            SDL_WINDOWEVENT_MINIMIZED => {
+                                pending_lifecycle_events.push(LifecycleEvent::WindowMinimized);
+                            }
+                            SDL_WINDOWEVENT_EXPOSED => {
+                                pending_lifecycle_events.push(LifecycleEvent::WindowExposed);
+                            }
+                            SDL_WINDOWEVENT_RESTORED => {
+                                pending_lifecycle_events.push(LifecycleEvent::WindowRestored);
+                            }
+                            SDL_WINDOWEVENT_FOCUS_LOST => {
+                                pending_lifecycle_events.push(LifecycleEvent::WindowFocusLost);
+                            }
+                            SDL_WINDOWEVENT_FOCUS_GAINED => {
+                                pending_lifecycle_events.push(LifecycleEvent::WindowFocusGained);
+                            }
+                            SDL_WINDOWEVENT_RESIZED | SDL_WINDOWEVENT_SIZE_CHANGED => {
+                                pending_lifecycle_events.push(LifecycleEvent::WindowResized {
+                                    width: we.data1,
+                                    height: we.data2,
+                                });
+                            }
+                            SDL_WINDOWEVENT_CLOSE => {
+                                pending_lifecycle_events.push(LifecycleEvent::WindowCloseRequested);
+                            }
+                            _ => {}
+                        }
+                    }
+                    SDL_KEYDOWN | SDL_KEYUP => {
                         let key = unsafe { ev.key };
+                        let pressed = unsafe { ev.r#type } == SDL_KEYDOWN;
                         if let Some(action) = TvInputAdapter::map_scancode(key.scancode, false)
                             && let Some(egui_key) = TvInputAdapter::to_egui_key(action)
                         {
                             events_buf.push(egui::Event::Key {
                                 key: egui_key,
                                 physical_key: Some(egui_key),
-                                pressed: true,
+                                pressed,
                                 repeat: key.repeat != 0,
                                 modifiers: egui::Modifiers::NONE,
                             });
+                            got_input_or_wake = true;
                         }
                     }
                     SDL_MOUSEMOTION => {
                         let m = unsafe { ev.motion };
-                        events_buf.push(egui::Event::PointerMoved(egui::pos2(
-                            m.x as f32, m.y as f32,
-                        )));
+                        let pos = map_pointer_to_egui(m.x, m.y, current_win_size, &current_metrics);
+                        events_buf.push(egui::Event::PointerMoved(pos));
+                        got_input_or_wake = true;
                     }
                     SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
                         let b = unsafe { ev.button };
                         let pressed = unsafe { ev.r#type } == SDL_MOUSEBUTTONDOWN;
                         if b.button == 1 {
+                            let pos =
+                                map_pointer_to_egui(b.x, b.y, current_win_size, &current_metrics);
                             events_buf.push(egui::Event::PointerButton {
-                                pos: egui::pos2(b.x as f32, b.y as f32),
+                                pos,
                                 button: egui::PointerButton::Primary,
                                 pressed,
                                 modifiers: egui::Modifiers::NONE,
                             });
+                            got_input_or_wake = true;
                         }
                     }
                     SDL_MOUSEWHEEL => {
@@ -932,123 +516,247 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                             source: egui::MouseWheelSource::Unknown,
                             modifiers: egui::Modifiers::NONE,
                         });
+                        got_input_or_wake = true;
+                    }
+                    ev_type if wake_event_type != 0 && ev_type == wake_event_type => {
+                        got_input_or_wake = true;
                     }
                     _ => {}
                 }
-                if unsafe { (sdl.poll_event)(&mut ev) } == 0 {
+                if unsafe { (window.sdl().poll_event)(&mut ev) } == 0 {
                     break;
                 }
             }
         }
 
-        if !running || in_background {
+        // Process lifecycle transitions deterministically
+        if !pending_lifecycle_events.is_empty() {
+            let mut rt = ShellRuntime {
+                window: &mut window,
+                graphics: &mut graphics,
+                vram_tracker: &mut vram_tracker,
+                egui_ctx: &egui_ctx,
+                palette: &mut palette,
+                texture_guard: &mut texture_guard,
+                power: &power,
+                lifecycle: &mut lifecycle,
+                pacer: &mut pacer,
+            };
+            for l_ev in pending_lifecycle_events {
+                dispatch_lifecycle_event(&mut rt, l_ev);
+            }
+        }
+
+        if lifecycle.state() == LifecycleState::ShuttingDown {
+            break;
+        }
+
+        let in_bg = !lifecycle.should_render();
+        let render_now = Instant::now();
+        if auto_quit_frames.is_some() {
+            pacer.mark_dirty();
+        }
+        if !pacer.should_render_now(render_now, in_bg, got_input_or_wake) {
+            telemetry.record_idle_wakeup_skipped();
+            if last_telemetry_publish.elapsed() >= Duration::from_secs(1) {
+                telemetry.sample_process_cpu(render_now);
+                let snap = telemetry.snapshot(render_now);
+                log_server::set_telemetry_json(snap.to_json_fragment());
+                last_telemetry_publish = render_now;
+            }
             continue;
         }
 
-        let mut width = 1280_i32;
-        let mut height = 720_i32;
-        if let Some(get_size) = sdl.get_window_size {
-            unsafe {
-                get_size(window, &mut width, &mut height);
-            }
-        }
-        let raw_input = egui::RawInput {
+        let Some(ref mut gfx) = graphics else {
+            continue;
+        };
+
+        let frame_start = Instant::now();
+        let metrics = window.query_metrics();
+        let drawable_w = metrics.drawable_size.0.max(1);
+        let drawable_h = metrics.drawable_size.1.max(1);
+        let ppp = metrics.pixels_per_point;
+        let logical_w = (drawable_w as f32 / ppp).max(1.0);
+        let logical_h = (drawable_h as f32 / ppp).max(1.0);
+
+        let mut raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(width.max(1) as f32, height.max(1) as f32),
+                egui::vec2(logical_w, logical_h),
             )),
             time: Some(start.elapsed().as_secs_f64()),
+            max_texture_side: Some(texture_guard.max_texture_side()),
             events: std::mem::take(&mut events_buf),
             ..Default::default()
         };
+        if let Some(vp) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.native_pixels_per_point = Some(ppp);
+        }
+
+        let caps = &gfx.gl_ctx.capabilities;
+        let showcase_info = WebOsShowcaseInfo {
+            gles_version: caps.gl_es_version,
+            gl_vendor: &caps.vendor,
+            gl_renderer: &caps.renderer,
+            lan_url: &lan_url,
+            guard: &texture_guard,
+        };
 
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
-            #[allow(deprecated)]
-            egui::CentralPanel::default().show_inside(ui, |ui| {
-                ui.heading("Spotifast for LG webOS 3.5");
-                ui.label(format!(
-                    "GLES {}.{} ({} / {})",
-                    caps.gl_es_version.0, caps.gl_es_version.1, caps.vendor, caps.renderer
-                ));
-                ui.label(format!("Live diagnostic logs: {lan_url}"));
-            });
+            render_webos_showcase_frame(ui, &palette, &showcase_info);
         });
 
-        let clipped_primitives =
+        let repaint_delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|vp| vp.repaint_delay)
+            .unwrap_or(Duration::MAX);
+
+        let _tex_report = texture_guard.sanitize_textures_delta(&mut full_output.textures_delta);
+        vram_tracker.set_tracked_textures(texture_guard.live_texture_count() as u32);
+
+        let mut clipped_primitives =
             egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-        unsafe {
-            gl.viewport(0, 0, width.max(1), height.max(1));
-            gl.clear_color(0.06, 0.06, 0.07, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
+        if gfx.gl_ctx.capabilities.use_u16_indices {
+            clipped_primitives = split_primitives_for_u16_indices(clipped_primitives);
         }
-        painter.paint_and_update_textures(
-            [width.max(1) as u32, height.max(1) as u32],
+        let (draw_calls, vertices, triangles) = count_mesh_stats(&clipped_primitives);
+        let egui_cpu_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+
+        let gpu_start = Instant::now();
+        unsafe {
+            gfx.gl_ctx
+                .gl
+                .viewport(0, 0, drawable_w as i32, drawable_h as i32);
+            let bg = palette.window;
+            gfx.gl_ctx.gl.clear_color(
+                f32::from(bg.r()) / 255.0,
+                f32::from(bg.g()) / 255.0,
+                f32::from(bg.b()) / 255.0,
+                1.0,
+            );
+            gfx.gl_ctx.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        gfx.painter.paint_and_update_textures(
+            [drawable_w, drawable_h],
             full_output.pixels_per_point,
             &clipped_primitives,
             &mut full_output.textures_delta,
         );
+
         frame_idx = frame_idx.saturating_add(1);
+        let gl_errs = check_gl_errors(&gfx.gl_ctx.gl);
+        let first_gl_err = gl_errs.first().copied().unwrap_or(0);
         if frame_idx == 1 {
-            let gl_err = unsafe { gl.get_error() };
             log_server::push_log(
                 "INFO",
                 &format!(
-                    "First frame rendered ({width}x{height}, glGetError=0x{gl_err:x}, u16_indices={use_u16_indices})"
+                    "First frame rendered ({drawable_w}x{drawable_h}, ppp={ppp:.2}, glGetError=0x{first_gl_err:x}, u16_indices={}, vram_bytes={})",
+                    gfx.gl_ctx.capabilities.use_u16_indices,
+                    texture_guard.live_vram_bytes(),
                 ),
             );
         }
+        let lost_context = gl_errs.iter().any(|&e| is_context_lost_error(0, e));
+        if lost_context {
+            let mut rt = ShellRuntime {
+                window: &mut window,
+                graphics: &mut graphics,
+                vram_tracker: &mut vram_tracker,
+                egui_ctx: &egui_ctx,
+                palette: &mut palette,
+                texture_guard: &mut texture_guard,
+                power: &power,
+                lifecycle: &mut lifecycle,
+                pacer: &mut pacer,
+            };
+            dispatch_lifecycle_event(
+                &mut rt,
+                LifecycleEvent::ContextLost {
+                    reason: format!("GL_CONTEXT_LOST (0x{first_gl_err:x})"),
+                },
+            );
+            continue;
+        }
+
         if !screenshot_taken
             && frame_idx >= 3
             && let Some(ref path) = screenshot_path
         {
-            save_framebuffer_screenshot(&gl, width, height, path);
+            save_framebuffer_screenshot(&gfx.gl_ctx.gl, drawable_w as i32, drawable_h as i32, path);
             screenshot_taken = true;
         }
-        unsafe {
-            (sdl.gl_swap_window)(window);
+
+        window.swap_buffers();
+        let gpu_swap_ms = gpu_start.elapsed().as_secs_f32() * 1000.0;
+        let frame_total_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+
+        let frame_end = Instant::now();
+        lifecycle.mark_stable_frame();
+        pacer.record_repaint_delay(frame_end, repaint_delay);
+        telemetry.record_repaint_delay(frame_end, repaint_delay);
+        telemetry.update_vram_stats(
+            texture_guard.live_texture_count() as u32,
+            texture_guard.live_vram_bytes() as u64,
+        );
+        telemetry.record_frame(FrameSample {
+            frame_total_ms,
+            egui_cpu_ms,
+            gpu_submit_and_swap_ms: gpu_swap_ms,
+            draw_calls,
+            vertices,
+            triangles,
+        });
+        if frame_idx <= 5 || last_telemetry_publish.elapsed() >= Duration::from_secs(1) {
+            telemetry.sample_process_cpu(frame_end);
+            let snap = telemetry.snapshot(frame_end);
+            log_server::set_telemetry_json(snap.to_json_fragment());
+            last_telemetry_publish = frame_end;
         }
+
         if let Some(limit) = auto_quit_frames
             && frame_idx >= limit
         {
+            let snap = telemetry.snapshot(frame_end);
             log_server::push_log(
                 "INFO",
-                &format!("Auto-quit reached after {frame_idx} rendered frames"),
+                &format!(
+                    "Auto-quit reached after {frame_idx} rendered frames (avg_frame_ms={:.2}, vram_bytes={}, draw_calls={})",
+                    snap.avg_frame_ms, snap.live_vram_bytes, snap.last_draw_calls
+                ),
             );
-            running = false;
+            let mut rt = ShellRuntime {
+                window: &mut window,
+                graphics: &mut graphics,
+                vram_tracker: &mut vram_tracker,
+                egui_ctx: &egui_ctx,
+                palette: &mut palette,
+                texture_guard: &mut texture_guard,
+                power: &power,
+                lifecycle: &mut lifecycle,
+                pacer: &mut pacer,
+            };
+            dispatch_lifecycle_event(&mut rt, LifecycleEvent::TerminateRequested);
         }
     }
 
     log_server::set_status("shutting_down");
-    painter.destroy();
-    drop(gl);
-    drop(gles_lib);
-    unsafe {
-        (sdl.gl_delete_context)(gl_ctx);
-        (sdl.destroy_window)(window);
-        (sdl.quit)();
+    if let Some(old) = graphics.take() {
+        let mut painter = old.painter;
+        let gl_arc = old.gl_ctx.gl;
+        let gles_lib = old.gl_ctx.gles_lib;
+        vram_tracker.release_for_shutdown(
+            || painter.destroy(),
+            || {
+                drop(gl_arc);
+                drop(gles_lib);
+            },
+            || {},
+            || {},
+            || window.shutdown(),
+        );
+    } else {
+        window.shutdown();
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn webos_hints_enable_back_and_exit_keys_and_disable_ribbon() {
-        let hints = webos_sdl_hints();
-        assert_eq!(
-            hints,
-            [
-                ("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true"),
-                ("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true"),
-                ("SDL_WEBOS_ACCESS_POLICY_RIBBON", "false"),
-            ]
-        );
-    }
-
-    #[test]
-    fn gles_fallback_prefers_2_0_then_3_0() {
-        assert_eq!(gles_fallback_order(), [(2, 0), (3, 0)]);
-    }
 }

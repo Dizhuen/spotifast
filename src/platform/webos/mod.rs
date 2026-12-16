@@ -1,8 +1,13 @@
 //! LG webOS 3.5 platform implementation.
 
+pub mod assets;
 pub mod audio;
+pub mod display;
+pub mod gles_renderer;
 pub mod input;
+pub mod lifecycle;
 pub mod log_server;
+pub mod pacing;
 pub mod paths;
 pub mod power;
 pub mod sealed_files;
