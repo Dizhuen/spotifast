@@ -121,7 +121,7 @@ jobs:
           RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
         run: cargo build --locked --no-default-features --features webos --bin spotifast
 
-      - name: Run full visual E2E under Xvfb + Mesa llvmpipe GLES 2.0 (capture PNG & logs)
+      - name: Run full visual E2E under Xvfb + Mesa llvmpipe GLES 2.0 (capture all 8 TV screens & logs)
         run: |
           set -euo pipefail
           mkdir -p dist/e2e /tmp/spotifast-e2e-home
@@ -129,47 +129,77 @@ jobs:
           GLES2_SO="$(ldconfig -p | awk '/libGLESv2\.so\.2.*x86-64/{print $NF; exit}')"
           echo "Using SDL2=${SDL2_SO} GLES2=${GLES2_SO}"
 
-          HOME=/tmp/spotifast-e2e-home           SDL_VIDEODRIVER=x11           EGL_PLATFORM=x11           LIBGL_ALWAYS_SOFTWARE=1           MESA_GLES_VERSION_OVERRIDE=2.0           SPOTIFAST_FORCE_U16_INDICES=1           SPOTIFAST_SDL2_PATH="${SDL2_SO}"           SPOTIFAST_GLES_PATH="${GLES2_SO}"           SPOTIFAST_LOG_PORT=18790           SPOTIFAST_SCREENSHOT_PATH="$(pwd)/dist/e2e/spotifast-webos-frame.png"           SPOTIFAST_AUTO_QUIT_FRAMES=5           xvfb-run -a -s "-screen 0 1280x720x24"             ./target/debug/spotifast > dist/e2e/stdout.log 2> dist/e2e/stderr.log &
-          APP_PID=$!
+          SCREENS=(home search library playlist album artist settings player)
+          PORT_BASE=18790
+          idx=0
+          for screen in "${SCREENS[@]}"; do
+            port=$((PORT_BASE + idx))
+            idx=$((idx + 1))
+            home_dir="/tmp/spotifast-e2e-home/${screen}"
+            mkdir -p "${home_dir}"
+            out_png="$(pwd)/dist/e2e/spotifast-webos-${screen}.png"
+            echo "=== Capturing TV screen: ${screen} (port=${port}) ==="
 
-          for _ in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:18790/status.json -o dist/e2e/status.json 2>/dev/null; then
-              curl -fsS http://127.0.0.1:18790/logs.txt -o dist/e2e/http-logs.txt 2>/dev/null || true
-              break
-            fi
-            if ! kill -0 "${APP_PID}" 2>/dev/null; then
-              break
-            fi
-            sleep 0.25
+            HOME="${home_dir}" \
+            SDL_VIDEODRIVER=x11 \
+            EGL_PLATFORM=x11 \
+            LIBGL_ALWAYS_SOFTWARE=1 \
+            MESA_GLES_VERSION_OVERRIDE=2.0 \
+            SPOTIFAST_FORCE_U16_INDICES=1 \
+            SPOTIFAST_WEBOS_UI_STATE="${screen}" \
+            SPOTIFAST_SDL2_PATH="${SDL2_SO}" \
+            SPOTIFAST_GLES_PATH="${GLES2_SO}" \
+            SPOTIFAST_LOG_PORT="${port}" \
+            SPOTIFAST_SCREENSHOT_PATH="${out_png}" \
+            SPOTIFAST_AUTO_QUIT_FRAMES=5 \
+            xvfb-run -a -s "-screen 0 1280x720x24" \
+              ./target/debug/spotifast > "dist/e2e/stdout-${screen}.log" 2> "dist/e2e/stderr-${screen}.log" &
+            APP_PID=$!
+
+            for _ in $(seq 1 40); do
+              if curl -fsS "http://127.0.0.1:${port}/status.json" -o "dist/e2e/status-${screen}.json" 2>/dev/null; then
+                curl -fsS "http://127.0.0.1:${port}/logs.txt" -o "dist/e2e/http-logs-${screen}.txt" 2>/dev/null || true
+                break
+              fi
+              if ! kill -0 "${APP_PID}" 2>/dev/null; then
+                break
+              fi
+              sleep 0.25
+            done
+
+            wait "${APP_PID}"
+            cp "${home_dir}/spotifast-last.log" "dist/e2e/runtime-${screen}.log"
           done
 
-          wait "${APP_PID}"
-          cp /tmp/spotifast-e2e-home/spotifast-last.log dist/e2e/runtime.log
+          cp dist/e2e/spotifast-webos-home.png dist/e2e/spotifast-webos-frame.png
+          cp dist/e2e/runtime-home.log dist/e2e/runtime.log
 
-          echo "=== FULL WEBOS E2E RUNTIME LOG ==="
-          cat dist/e2e/runtime.log
+          echo "=== FULL WEBOS E2E RUNTIME LOG (home) ==="
+          cat dist/e2e/runtime-home.log
 
           python3 - << 'PYEOF'
           from pathlib import Path
           from PIL import Image
 
-          log_text = Path("dist/e2e/runtime.log").read_text()
-          assert "egui_glow::Painter initialized successfully" in log_text, "Painter did not initialize"
-          assert "Index mode: GL_UNSIGNED_SHORT (u16 fallback)" in log_text, "u16 index fallback not active"
-          assert "glGetError=0x0" in log_text, "Non-zero GL error in log"
-          assert "Auto-quit reached after 5 rendered frames" in log_text, "Did not render 5 frames"
+          screens = ["home", "search", "library", "playlist", "album", "artist", "settings", "player"]
+          for screen in screens:
+              log_text = Path(f"dist/e2e/runtime-{screen}.log").read_text()
+              assert "egui_glow::Painter initialized successfully" in log_text, f"[{screen}] Painter did not initialize"
+              assert "Index mode: GL_UNSIGNED_SHORT (u16 fallback)" in log_text, f"[{screen}] u16 index fallback not active"
+              assert "glGetError=0x0" in log_text, f"[{screen}] Non-zero GL error in log"
+              assert "Auto-quit reached after 5 rendered frames" in log_text, f"[{screen}] Did not render 5 frames"
 
-          png_path = Path("dist/e2e/spotifast-webos-frame.png")
-          assert png_path.exists(), "Screenshot PNG was not created"
-          img = Image.open(png_path).convert("RGB")
-          assert img.size == (1280, 720), f"Unexpected screenshot size: {img.size}"
-          pixels = list(img.getdata())
-          bg = pixels[0]
-          non_bg = sum(1 for p in pixels if p != bg)
-          distinct = len(set(pixels))
-          print(f"SCREENSHOT_VERIFIED: size={img.size} bg={bg} non_bg_pixels={non_bg} distinct_colors={distinct}")
-          assert non_bg > 500, f"Screenshot appears blank/black! non_bg_pixels={non_bg}"
-          assert distinct >= 5, f"Too few distinct colors ({distinct}); UI may not have rendered!"
+              png_path = Path(f"dist/e2e/spotifast-webos-{screen}.png")
+              assert png_path.exists(), f"[{screen}] Screenshot PNG was not created"
+              img = Image.open(png_path).convert("RGB")
+              assert img.size == (1280, 720), f"[{screen}] Unexpected screenshot size: {img.size}"
+              pixels = list(img.getdata())
+              bg = pixels[0]
+              non_bg = sum(1 for p in pixels if p != bg)
+              distinct = len(set(pixels))
+              print(f"SCREENSHOT_VERIFIED [{screen}]: size={img.size} bg={bg} non_bg_pixels={non_bg} distinct_colors={distinct}")
+              assert non_bg > 500, f"[{screen}] Screenshot appears blank/black! non_bg_pixels={non_bg}"
+              assert distinct >= 5, f"[{screen}] Too few distinct colors ({distinct}); UI may not have rendered!"
           PYEOF
 
       - name: Upload visual E2E screenshot and logs
