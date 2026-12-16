@@ -131,6 +131,9 @@ pub enum LifecycleEvent {
 pub enum LifecycleAction {
     PauseRendering,
     ResumeRendering { force_full_repaint: bool },
+    PauseAudioForBackground,
+    ResumeAudioFromForeground,
+    ReleaseAudioFocus,
     TrimMemoryCaches,
     RecreateGraphicsContext,
     InvalidateAllTextures,
@@ -226,7 +229,10 @@ impl LifecycleController {
             LifecycleEvent::TerminateRequested | LifecycleEvent::WindowCloseRequested => {
                 self.state = LifecycleState::ShuttingDown;
                 log_server::push_log("INFO", "Lifecycle transitioning to ShuttingDown");
-                vec![LifecycleAction::BeginShutdown]
+                vec![
+                    LifecycleAction::ReleaseAudioFocus,
+                    LifecycleAction::BeginShutdown,
+                ]
             }
             LifecycleEvent::AppLowMemory => {
                 self.stats.low_memory_events = self.stats.low_memory_events.saturating_add(1);
@@ -257,6 +263,7 @@ impl LifecycleController {
                     );
                     vec![
                         LifecycleAction::PauseRendering,
+                        LifecycleAction::PauseAudioForBackground,
                         LifecycleAction::TrimMemoryCaches,
                     ]
                 } else {
@@ -271,9 +278,12 @@ impl LifecycleController {
                 if self.state == LifecycleState::BackgroundPaused {
                     self.state = LifecycleState::Active;
                     log_server::push_log("INFO", "Lifecycle resuming Active from BackgroundPaused");
-                    vec![LifecycleAction::ResumeRendering {
-                        force_full_repaint: true,
-                    }]
+                    vec![
+                        LifecycleAction::ResumeRendering {
+                            force_full_repaint: true,
+                        },
+                        LifecycleAction::ResumeAudioFromForeground,
+                    ]
                 } else {
                     Vec::new()
                 }
@@ -505,6 +515,7 @@ mod tests {
             actions,
             vec![
                 LifecycleAction::PauseRendering,
+                LifecycleAction::PauseAudioForBackground,
                 LifecycleAction::TrimMemoryCaches,
             ]
         );
@@ -526,9 +537,12 @@ mod tests {
         let resume = ctrl.handle_event(LifecycleEvent::AppDidEnterForeground);
         assert_eq!(
             resume,
-            vec![LifecycleAction::ResumeRendering {
-                force_full_repaint: true,
-            }]
+            vec![
+                LifecycleAction::ResumeRendering {
+                    force_full_repaint: true,
+                },
+                LifecycleAction::ResumeAudioFromForeground,
+            ]
         );
         assert_eq!(ctrl.state(), LifecycleState::Active);
         assert!(ctrl.should_render());
@@ -543,6 +557,7 @@ mod tests {
             hide_actions,
             vec![
                 LifecycleAction::PauseRendering,
+                LifecycleAction::PauseAudioForBackground,
                 LifecycleAction::TrimMemoryCaches,
             ]
         );
@@ -557,9 +572,12 @@ mod tests {
         let expose_actions = ctrl.handle_event(LifecycleEvent::WindowExposed);
         assert_eq!(
             expose_actions,
-            vec![LifecycleAction::ResumeRendering {
-                force_full_repaint: true,
-            }]
+            vec![
+                LifecycleAction::ResumeRendering {
+                    force_full_repaint: true,
+                },
+                LifecycleAction::ResumeAudioFromForeground,
+            ]
         );
         assert_eq!(ctrl.state(), LifecycleState::Active);
 
@@ -569,6 +587,7 @@ mod tests {
             focus_lost,
             vec![
                 LifecycleAction::PauseRendering,
+                LifecycleAction::PauseAudioForBackground,
                 LifecycleAction::TrimMemoryCaches,
             ]
         );
@@ -577,9 +596,12 @@ mod tests {
         let restored = ctrl.handle_event(LifecycleEvent::WindowRestored);
         assert_eq!(
             restored,
-            vec![LifecycleAction::ResumeRendering {
-                force_full_repaint: true,
-            }]
+            vec![
+                LifecycleAction::ResumeRendering {
+                    force_full_repaint: true,
+                },
+                LifecycleAction::ResumeAudioFromForeground,
+            ]
         );
         assert_eq!(ctrl.state(), LifecycleState::Active);
         assert_eq!(ctrl.stats().background_transitions, 2);
@@ -678,7 +700,13 @@ mod tests {
             }
 
             let term = ctrl.handle_event(LifecycleEvent::TerminateRequested);
-            assert_eq!(term, vec![LifecycleAction::BeginShutdown]);
+            assert_eq!(
+                term,
+                vec![
+                    LifecycleAction::ReleaseAudioFocus,
+                    LifecycleAction::BeginShutdown,
+                ]
+            );
             assert_eq!(ctrl.state(), LifecycleState::ShuttingDown);
             assert_eq!(ctrl.recommended_wait_timeout_ms(), 0);
 

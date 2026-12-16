@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "last_updated": "2026-12-16",
+  "last_updated": "2026-12-17",
   "fork": {
     "repo": "https://github.com/Dizhuen/spotifast",
     "branch": "webos-3.5-port"
@@ -668,13 +668,17 @@
   },
   "audio_pipeline_verification": {
     "status": "PASS",
-    "date": "2026-12-16",
+    "date": "2026-12-17",
     "modules": [
       "src/platform/webos/audio.rs",
       "src/platform/webos/player_engine.rs",
       "src/platform/webos/local_files.rs",
       "src/platform/webos/storage_cache.rs",
-      "src/platform/webos/paths.rs"
+      "src/platform/webos/paths.rs",
+      "src/platform/webos/lifecycle.rs",
+      "src/platform/webos/shell.rs",
+      "src/platform/webos/live_bridge.rs",
+      "src/platform/webos/tv_ui.rs"
     ],
     "integration_and_stress_suites": [
       "tests/webos_audio_backend.rs",
@@ -683,11 +687,10 @@
       "tests/webos_storage_cache.rs",
       "tests/webos_audio_stress.rs"
     ],
-    "audio_unit_tests": "41 passed, 0 failed (12 audio + 6 player_engine + 8 local_files + 11 storage_cache + 4 paths)",
-    "audio_integration_and_stress_tests": "38 passed, 0 failed (11 audio_backend + 7 playback_engine + 7 local_files + 9 storage_cache + 4 stress)",
-    "total_webos_unit_tests": "108 passed, 0 failed",
-    "forbidden_desktop_crates": 0,
-    "production_panics_unwraps_expects": 0,
-    "critic_gates_passed": "5/5 Chunks Cold-Critic PASS (C1 R2, C2 R3, C3 R2, C4 R2, C5 R1) + End-to-End Audit PASS"
+    "audio_integration_and_stress_tests": "59 passed, 0 failed (19 audio_backend + 11 playback_engine + 12 local_files + 13 storage_cache + 4 stress)",
+    "total_webos_unit_tests": "123 passed, 0 failed",
+    "total_verified_tests": "182 passed, 0 failed",
+    "compiler_warnings": 0,
+    "critic_gates_passed": "5/5 R1 Cold-Critic audits resolved + live-app integration (AudioFocus/lifecycle, gapless preload, Soloist modules, Kaiser-sinc 176.4/192/384kHz, full NFD->NFC, hardlink dedup, atomic pre-write quota, unified art cache, Settings Storage UI)"
   }
 }

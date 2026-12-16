@@ -782,3 +782,314 @@ fn soloist_honestly_unsupported_exact_failure_parity_and_fallback() {
     );
     assert_eq!(engine.soloist_router().fallback_count(), 1);
 }
+
+#[test]
+fn normalisation_config_commands_and_seek_coalescing() {
+    use spotifast::platform::webos::player_engine::DEFAULT_SEEK_DEBOUNCE;
+
+    let cfg = EngineConfig {
+        normalisation_type: NormalisationType::Album,
+        normalisation_method: NormalisationMethod::Basic,
+        normalisation_pregain_db: -2.5,
+        ..EngineConfig::default()
+    }
+    .with_local_files_dirs(vec![PathBuf::from("/media/usb0/HiRes")]);
+
+    let pcfg = cfg.build_player_config(None);
+    assert_eq!(pcfg.normalisation_type, NormalisationType::Album);
+    assert_eq!(pcfg.normalisation_method, NormalisationMethod::Basic);
+    assert!((pcfg.normalisation_pregain_db - (-2.5)).abs() < f64::EPSILON);
+    assert_eq!(
+        pcfg.local_file_directories,
+        vec![PathBuf::from("/media/usb0/HiRes")]
+    );
+
+    let mut engine = WebOsPlaybackEngine::new(cfg);
+    let u1 = track_uri("1111111111111111111111");
+    let t0 = Instant::now();
+    engine.handle_player_event(
+        &PlayerEvent::TrackChanged {
+            audio_item: Box::new(make_audio_item(&u1.to_uri(), "Seekable", 120_000, false)),
+        },
+        t0,
+    );
+
+    // NormalisationType / Method / PregainDb commands flag reload only when changed.
+    let r1 = engine
+        .execute_command(PlaybackCommand::SetNormalisationType(
+            NormalisationType::Track,
+        ))
+        .unwrap();
+    assert!(r1.requires_player_reload);
+    assert_eq!(
+        engine.state_snapshot().normalisation_type,
+        NormalisationType::Track
+    );
+    let r2 = engine
+        .execute_command(PlaybackCommand::SetNormalisationType(
+            NormalisationType::Track,
+        ))
+        .unwrap();
+    assert!(!r2.requires_player_reload);
+
+    let m1 = engine
+        .execute_command(PlaybackCommand::SetNormalisationMethod(
+            NormalisationMethod::Dynamic,
+        ))
+        .unwrap();
+    assert!(m1.requires_player_reload);
+
+    let p1 = engine
+        .execute_command(PlaybackCommand::SetNormalisationPregainDb(1.5))
+        .unwrap();
+    assert!(p1.requires_player_reload);
+    assert!((engine.state_snapshot().normalisation_pregain_db - 1.5).abs() < f64::EPSILON);
+
+    // Seek coalescing: first seek dispatches immediately, rapid follow-ups within
+    // DEFAULT_SEEK_DEBOUNCE coalesce into pending_seek_ms without extra sink flushes.
+    let first = engine.queue_seek(10_000, t0).unwrap();
+    assert!(first.is_some());
+    assert_eq!(engine.sink_bridge().requested_seek_flushes(), 1);
+    assert_eq!(engine.state_snapshot().seek_sequence, 1);
+
+    let coalesced1 = engine
+        .queue_seek(25_000, t0 + Duration::from_millis(40))
+        .unwrap();
+    assert!(coalesced1.is_none());
+    assert_eq!(engine.pending_seek_ms(), Some(25_000));
+    assert_eq!(engine.state_snapshot().position_ms, 25_000);
+    assert_eq!(engine.sink_bridge().requested_seek_flushes(), 1);
+
+    let coalesced2 = engine
+        .queue_seek(45_000, t0 + Duration::from_millis(80))
+        .unwrap();
+    assert!(coalesced2.is_none());
+    assert_eq!(engine.pending_seek_ms(), Some(45_000));
+    assert_eq!(engine.sink_bridge().requested_seek_flushes(), 1);
+
+    // After debounce window, next seek or flush dispatches the coalesced position.
+    let flushed = engine
+        .flush_pending_seek(t0 + DEFAULT_SEEK_DEBOUNCE + Duration::from_millis(10))
+        .unwrap();
+    assert!(flushed.is_some());
+    assert_eq!(engine.pending_seek_ms(), None);
+    assert_eq!(engine.sink_bridge().requested_seek_flushes(), 2);
+    assert_eq!(engine.state_snapshot().seek_sequence, 2);
+}
+
+#[test]
+fn interrupt_write_gate_and_focus_lifecycle_commands() {
+    let mut engine = WebOsPlaybackEngine::new(EngineConfig::default());
+    let u1 = track_uri("1111111111111111111111");
+    let u2 = track_uri("2222222222222222222222");
+    engine.set_queue(vec![u1.to_uri(), u2.to_uri()], 0);
+    let now = Instant::now();
+
+    assert!(!engine.sink_bridge().waiting_for_track());
+
+    // Next closes the write-gate and requests a seek flush.
+    engine.execute_command(PlaybackCommand::Next).unwrap();
+    assert!(engine.sink_bridge().waiting_for_track());
+    assert_eq!(engine.sink_bridge().requested_seek_flushes(), 1);
+
+    // TrackChanged opens the write-gate.
+    engine.handle_player_event(
+        &PlayerEvent::TrackChanged {
+            audio_item: Box::new(make_audio_item(&u2.to_uri(), "Next", 150_000, false)),
+        },
+        now,
+    );
+    assert!(!engine.sink_bridge().waiting_for_track());
+
+    // Seeked also opens the write-gate (e.g. Previous rewind).
+    engine.execute_command(PlaybackCommand::Previous).unwrap();
+    assert!(engine.sink_bridge().waiting_for_track());
+    engine.handle_player_event(
+        &PlayerEvent::Seeked {
+            play_request_id: 1,
+            track_id: u2.clone(),
+            position_ms: 0,
+        },
+        now,
+    );
+    assert!(!engine.sink_bridge().waiting_for_track());
+
+    // Lifecycle & audio focus commands.
+    engine.execute_command(PlaybackCommand::Play).unwrap();
+    assert!(engine.state_snapshot().playing);
+
+    engine.execute_command(PlaybackCommand::DuckAudio).unwrap();
+    assert!(engine.sink_bridge().is_ducked());
+
+    engine.execute_command(PlaybackCommand::UnduckAudio).unwrap();
+    assert!(!engine.sink_bridge().is_ducked());
+
+    engine
+        .execute_command(PlaybackCommand::PauseForBackground)
+        .unwrap();
+    assert!(engine.sink_bridge().is_background_paused());
+    assert!(!engine.state_snapshot().playing);
+
+    engine
+        .execute_command(PlaybackCommand::ResumeFromForeground)
+        .unwrap();
+    assert!(!engine.sink_bridge().is_background_paused());
+
+    engine.execute_command(PlaybackCommand::ReleaseFocus).unwrap();
+    assert!(engine.sink_bridge().is_focus_released());
+}
+
+#[test]
+fn stall_watchdog_7s_reconnect_backoff_and_soloist_modules() {
+    use spotifast::platform::webos::player_engine::{
+        ReconnectBackoff, STALL_AFTER, SoloistCommand, SoloistListeningVolume,
+        SoloistPlaybackSnapshot, SoloistPriorityPlan,
+    };
+
+    let engine = WebOsPlaybackEngine::new(EngineConfig::default());
+    let u1 = track_uri("1111111111111111111111");
+    let t0 = Instant::now();
+
+    engine.handle_player_event(
+        &PlayerEvent::Playing {
+            play_request_id: 1,
+            track_id: u1.clone(),
+            position_ms: 10_000,
+        },
+        t0,
+    );
+    assert!(!engine.check_stall(t0 + Duration::from_secs(6), false));
+    assert!(!engine.is_stalled());
+
+    // At 7s without events (and not excused), stall watchdog triggers.
+    assert!(engine.check_stall(t0 + STALL_AFTER, false));
+    assert!(engine.is_stalled());
+    let st = engine.state_snapshot();
+    assert!(st.stalled);
+    assert!(st.loading);
+    assert!(st.position_updated_at.is_none());
+
+    // Subsequent PositionChanged clears stall.
+    engine.handle_player_event(
+        &PlayerEvent::PositionChanged {
+            play_request_id: 1,
+            track_id: u1,
+            position_ms: 11_000,
+        },
+        t0 + Duration::from_secs(8),
+    );
+    assert!(!engine.is_stalled());
+    assert!(!engine.state_snapshot().stalled);
+
+    // ReconnectBackoff exponential progression capped at 30s.
+    let backoff = ReconnectBackoff::default();
+    assert_eq!(backoff.delay_for_attempt(0), Duration::from_secs(1));
+    assert_eq!(backoff.delay_for_attempt(1), Duration::from_secs(2));
+    assert_eq!(backoff.delay_for_attempt(2), Duration::from_secs(4));
+    assert_eq!(backoff.delay_for_attempt(5), Duration::from_secs(30));
+
+    // SoloistFailure::Display matches upstream Debug/Other formatting.
+    assert_eq!(format!("{}", SoloistFailure::Unsupported), "Unsupported");
+    assert_eq!(
+        format!("{}", SoloistFailure::Other("custom err".into())),
+        "custom err"
+    );
+
+    // Capability report documents PipeWire / glibc 2.12 rather than blanket arch check.
+    let cap = SoloistEngine::detect_capability();
+    assert!(!cap.supported);
+    assert!(!cap.reason.is_empty());
+
+    // Non-desktop Soloist protocol, volume, and priority modules work on webOS.
+    let cmd_json = SoloistCommand::Seek(42_000).to_json();
+    assert_eq!(cmd_json["command"], "seek_to");
+    assert_eq!(cmd_json["position"], 42_000);
+
+    let state_json = serde_json::json!({
+        "type": "playback_state",
+        "is_active": true,
+        "status": "playing",
+        "position_ms": 15_200,
+        "volume": 80,
+        "shuffle": true,
+        "repeating_context": false,
+        "repeating_track": true,
+        "track": { "uri": "spotify:track:1111111111111111111111", "name": "HiRes", "duration_ms": 200_000 }
+    });
+    let snap = SoloistPlaybackSnapshot::from_state_json(&state_json, 200).unwrap();
+    assert!(snap.playing);
+    assert_eq!(snap.position_ms, 15_000);
+    assert_eq!(snap.volume_percent, 80);
+
+    let mut lvol = SoloistListeningVolume::default();
+    let (send, remembered) = lvol.observe(&state_json, true, Some(65), t0);
+    assert_eq!(send, Some(65));
+    assert_eq!(remembered, None);
+
+    let prio = SoloistPriorityPlan::default();
+    assert_eq!(prio.rt_priority, 15);
+    assert_eq!(prio.nice_level, -11);
+}
+
+#[tokio::test]
+async fn live_player_reload_single_seek_sequence_and_clean_shutdown() {
+    let mut engine = WebOsPlaybackEngine::with_headless_player(EngineConfig::default())
+        .expect("headless librespot player");
+    assert!(engine.has_live_player());
+    assert!(engine.session_cache().is_some());
+
+    let u1 = track_uri("1111111111111111111111");
+    let u2 = track_uri("2222222222222222222222");
+    engine.set_queue(vec![u1.to_uri(), u2.to_uri()], 0);
+
+    let t0 = Instant::now();
+    engine.handle_player_event(
+        &PlayerEvent::TrackChanged {
+            audio_item: Box::new(make_audio_item(&u1.to_uri(), "Live Track", 120_000, false)),
+        },
+        t0,
+    );
+    engine.handle_player_event(
+        &PlayerEvent::Playing {
+            play_request_id: 1,
+            track_id: u1.clone(),
+            position_ms: 5_000,
+        },
+        t0,
+    );
+
+    // On a live runtime, Seek does NOT pre-increment seek_sequence; only Seeked does.
+    engine.execute_command(PlaybackCommand::Seek(30_000)).unwrap();
+    assert_eq!(engine.state_snapshot().seek_sequence, 0);
+    engine.handle_player_event(
+        &PlayerEvent::Seeked {
+            play_request_id: 1,
+            track_id: u1.clone(),
+            position_ms: 30_000,
+        },
+        t0,
+    );
+    assert_eq!(engine.state_snapshot().seek_sequence, 1);
+
+    // UpdateBitrate triggers real reload_player() on active runtime while preserving track/state.
+    let prev_player_ptr = Arc::as_ptr(&engine.live_player().unwrap());
+    let outcome = engine
+        .execute_command(PlaybackCommand::UpdateBitrate(96))
+        .unwrap();
+    assert!(outcome.requires_player_reload);
+    let new_player_ptr = Arc::as_ptr(&engine.live_player().unwrap());
+    assert_ne!(
+        prev_player_ptr, new_player_ptr,
+        "reload_player must replace the active librespot Player"
+    );
+    assert_eq!(engine.state_snapshot().bitrate_kbps, 96);
+    assert_eq!(
+        engine.state_snapshot().track_uri.as_deref(),
+        Some(u1.to_uri().as_str())
+    );
+
+    // Clean shutdown tears down runtime without hanging.
+    engine.shutdown();
+    assert!(!engine.has_live_player());
+    assert!(!engine.state_snapshot().session_connected);
+}

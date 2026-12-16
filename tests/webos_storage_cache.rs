@@ -16,8 +16,10 @@ use spotifast::platform::webos::paths as webos_paths;
 use spotifast::platform::webos::storage_cache::{
     AudioCacheManager, BYTES_PER_MIB, CacheQuotaPolicy, ClearCacheError, MIN_AUDIO_CACHE_MB,
     StoragePathKind, StoragePathsView, StorageSize, StorageSnapshot, StorageUsageTracker,
-    WEBOS_DEFAULT_AUDIO_CACHE_MB, WEBOS_MAX_AUDIO_CACHE_MB, clear_all_caches, clear_audio_cache,
-    clear_cache_dir_checked, format_bytes, measure_path, measure_storage_snapshot,
+    UpstreamStorageBuckets, WEBOS_DEFAULT_AUDIO_CACHE_MB, WEBOS_MAX_AUDIO_CACHE_MB,
+    clear_all_caches, clear_audio_cache, clear_cache_dir_checked, clear_image_cache,
+    clear_play_history, format_bytes, measure_path, measure_storage_snapshot,
+    measure_upstream_buckets,
 };
 
 struct TempSandbox {
@@ -146,7 +148,7 @@ fn nested_cache_inside_state_is_not_double_counted_and_remains_clearable() {
     // Clearing audio cache inside a nested cache directory MUST succeed
     // while leaving `dirs.state/history.json` untouched.
     let busy = AtomicBool::new(false);
-    let cleared = clear_audio_cache(&dirs, None, &HashSet::new(), &busy, None).unwrap();
+    let cleared = clear_audio_cache(&dirs, None, &HashSet::new(), &busy, false, None).unwrap();
     assert_eq!(cleared.bytes_cleared, 500);
     assert_eq!(
         fs::read(dirs.state.join("history.json")).unwrap().len(),
@@ -173,6 +175,7 @@ fn invalidation_race_discards_stale_in_flight_scan_and_remeasures_zero() {
         None,
         &HashSet::new(),
         &clearing_flag,
+        false,
         Some(&mut tracker),
     )
     .unwrap();
@@ -505,14 +508,24 @@ fn safe_cache_clearing_confines_to_cache_dir_and_never_touches_credentials_or_se
     }
 
     // Clear all caches cleanly:
-    let busy = AtomicBool::new(false);
+    let busy_audio = AtomicBool::new(false);
+    let busy_image = AtomicBool::new(false);
     let mut tracker = StorageUsageTracker::new();
-    let all = clear_all_caches(&dirs, None, &empty, &busy, Some(&mut tracker)).unwrap();
+    let all = clear_all_caches(
+        &dirs,
+        None,
+        &empty,
+        &busy_audio,
+        &busy_image,
+        false,
+        Some(&mut tracker),
+    )
+    .unwrap();
     assert_eq!(all.audio.bytes_cleared, 300);
     assert_eq!(all.image.bytes_cleared, 150);
     assert_eq!(all.total_bytes_cleared(), 450);
     assert!(
-        !busy.load(Ordering::Acquire),
+        !busy_audio.load(Ordering::Acquire) && !busy_image.load(Ordering::Acquire),
         "atomic guard must be released"
     );
 
@@ -552,7 +565,7 @@ fn storage_paths_view_reflects_all_paths_formatted_sizes_quota_and_local_files()
     let custom_music = PathBuf::from("/tmp/usb/sda1/Music");
     let view = StoragePathsView::from_dirs(&dirs, Some(&custom_music), policy, snapshot);
 
-    assert_eq!(view.rows.len(), 6);
+    assert_eq!(view.rows.len(), 7);
     assert_eq!(view.total_measured_bytes, Some(64_001_500));
 
     let audio = view.row(StoragePathKind::AudioCache).unwrap();
@@ -589,4 +602,158 @@ fn storage_paths_view_reflects_all_paths_formatted_sizes_quota_and_local_files()
     let default_view = StoragePathsView::from_dirs(&dirs, None, policy, snapshot);
     let default_local = default_view.row(StoragePathKind::LocalFiles).unwrap();
     assert_eq!(default_local.path, dirs.state.join("music"));
+}
+
+#[cfg(unix)]
+#[test]
+fn hardlinks_are_deduplicated_in_byte_accounting_and_lru_eviction() {
+    let sb = TempSandbox::new("hardlinks");
+    let dirs = sb.dirs();
+    let audio = dirs.audio_cache_dir();
+
+    let f1 = audio.join("aa/original");
+    let f1_link = audio.join("bb/hardlink_alias");
+    let f2 = audio.join("cc/second");
+
+    write_with_mtime(&f1, &[0x11; 100], 100);
+    fs::create_dir_all(f1_link.parent().unwrap()).unwrap();
+    fs::hard_link(&f1, &f1_link).unwrap();
+    write_with_mtime(&f2, &[0x22; 100], 200);
+
+    // Byte measurement must count the 100-byte inode once, not 200 bytes.
+    assert_eq!(measure_path(&audio, true).unwrap(), 200);
+
+    // LRU eviction must also count total as 200 B (not 300 B) and only evict 100 B
+    // to satisfy a 100 B quota.
+    let mgr = AudioCacheManager::new(dirs, CacheQuotaPolicy::with_exact_bytes(100));
+    let report = mgr.enforce_quota(None).unwrap();
+    assert_eq!(report.bytes_before, 200);
+    assert_eq!(report.files_evicted, 1);
+    assert_eq!(report.bytes_after, 100);
+}
+
+#[test]
+fn pre_write_quota_enforcement_and_atomic_tmp_write() {
+    let sb = TempSandbox::new("prewrite-atomic");
+    let dirs = sb.dirs();
+    let audio = dirs.audio_cache_dir();
+
+    let old_file = audio.join("01/oldest");
+    write_with_mtime(&old_file, &[0xAA; 80], 100);
+
+    // Quota is 100 B; writing 60 B when 80 B is already present (140 > 100)
+    // must evict `oldest` BEFORE writing, leaving 60 B total and no `.tmp` files.
+    let mgr = AudioCacheManager::new(dirs, CacheQuotaPolicy::with_exact_bytes(100));
+    let eviction = mgr
+        .write_cache_file_with_enospc_recovery(
+            Path::new("02/newest"),
+            &[0xBB; 60],
+            None,
+            &HashSet::new(),
+        )
+        .unwrap()
+        .expect("pre-write quota enforcement should report eviction");
+
+    assert_eq!(eviction.files_evicted, 1);
+    assert_eq!(eviction.bytes_evicted, 80);
+    assert!(!old_file.exists());
+    assert_eq!(fs::read(audio.join("02/newest")).unwrap(), vec![0xBB; 60]);
+    assert_eq!(measure_path(&audio, true).unwrap(), 60);
+
+    // Verify no leftover `.tmp` files exist in the bucket directory.
+    let bucket_entries: Vec<_> = fs::read_dir(audio.join("02"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(bucket_entries, vec!["newest".to_string()]);
+}
+
+#[test]
+fn clear_image_cache_concurrency_guard_and_audio_reconnecting_guard() {
+    let sb = TempSandbox::new("clear-guards");
+    let dirs = sb.dirs();
+    let art = webos_paths::image_cache_dir(&dirs);
+    fs::create_dir_all(&art).unwrap();
+    fs::write(art.join("cover.png"), [0x55; 64]).unwrap();
+
+    let busy_image = AtomicBool::new(true);
+    assert_eq!(
+        clear_image_cache(&dirs, &busy_image, None),
+        Err(ClearCacheError::AlreadyInProgress)
+    );
+    assert!(art.join("cover.png").exists());
+
+    busy_image.store(false, Ordering::Release);
+    let img_report = clear_image_cache(&dirs, &busy_image, None).unwrap();
+    assert_eq!(img_report.bytes_cleared, 64);
+    assert!(!busy_image.load(Ordering::Acquire));
+
+    let busy_audio = AtomicBool::new(false);
+    assert_eq!(
+        clear_audio_cache(&dirs, None, &HashSet::new(), &busy_audio, true, None),
+        Err(ClearCacheError::Reconnecting)
+    );
+
+    let mgr = AudioCacheManager::new(dirs, CacheQuotaPolicy::default());
+    assert_eq!(
+        mgr.clear_audio_cache_checked(None, &HashSet::new(), true, None),
+        Err(ClearCacheError::Reconnecting)
+    );
+}
+
+#[test]
+fn unified_art_path_legacy_covers_migration_upstream_buckets_and_webos_default_quota() {
+    let sb = TempSandbox::new("upstream-parity");
+    let dirs = sb.dirs();
+
+    // Unified artwork path agreement:
+    assert_eq!(webos_paths::image_cache_dir(&dirs), dirs.art_cache_dir());
+    assert_eq!(webos_paths::art_cache_dir(&dirs), dirs.art_cache_dir());
+    assert_eq!(
+        webos_paths::image_cache_dir_from_cache_root(&dirs.cache),
+        dirs.art_cache_dir()
+    );
+
+    // Legacy `<cache>/covers` migration moves files into `<cache>/art`:
+    let legacy = webos_paths::legacy_covers_cache_dir(&dirs);
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("album.rgba"), [0x77; 40]).unwrap();
+    let migrated = webos_paths::migrate_legacy_covers_cache(&dirs).unwrap();
+    assert_eq!(migrated, 1);
+    assert!(dirs.art_cache_dir().join("album.rgba").exists());
+    assert!(!legacy.exists());
+
+    // Upstream 3-bucket parity: [art_cache_dir, audio_cache_dir, history_file]
+    fs::create_dir_all(dirs.audio_cache_dir()).unwrap();
+    fs::write(dirs.audio_cache_dir().join("track"), [0x88; 90]).unwrap();
+    fs::create_dir_all(&dirs.state).unwrap();
+    fs::write(dirs.history_file(), br#"[{"id":"1"}]"#).unwrap();
+
+    let buckets = measure_upstream_buckets(&dirs);
+    assert_eq!(
+        buckets,
+        UpstreamStorageBuckets {
+            art_cache: StorageSize::Bytes(40),
+            audio_cache: StorageSize::Bytes(90),
+            play_history: StorageSize::Bytes(12),
+        }
+    );
+    assert_eq!(buckets.total_bytes(), Some(142));
+
+    let mut tracker = StorageUsageTracker::new();
+    tracker.refresh_blocking(&dirs);
+    assert_eq!(tracker.upstream_buckets(), buckets);
+
+    let cleared_hist = clear_play_history(&dirs, Some(&mut tracker)).unwrap();
+    assert_eq!(cleared_hist.bytes_cleared, 12);
+    assert_eq!(cleared_hist.files_removed, 1);
+    assert!(!dirs.history_file().exists());
+    assert_eq!(
+        tracker.upstream_buckets().play_history,
+        StorageSize::Checking
+    );
+
+    // webOS default audio_cache_mb in Settings must be 128 MiB:
+    let settings = spotifast::settings::Settings::default();
+    assert_eq!(settings.audio_cache_mb, 128);
 }

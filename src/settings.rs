@@ -515,6 +515,9 @@ impl Default for Settings {
             local_files_folder: None,
             audio_buffer_ms: default_buffer_ms(),
             audio_cache: true,
+            #[cfg(feature = "webos")]
+            audio_cache_mb: 128,
+            #[cfg(not(feature = "webos"))]
             audio_cache_mb: 1024,
             theme: ThemeChoice::System,
             language: LanguageChoice::System,

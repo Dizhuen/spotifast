@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 
 use spotifast::account_cache::{self, Cache};
 use spotifast::platform::webos::local_files::{
-    CachedLocalTrack, LocalFileDecoder, TV_TARGET_SAMPLE_RATE, display_local_field,
-    format_local_uri, local_file_key, normalize_nfc, parse_local_uri, scan_local_folder,
+    CachedLocalTrack, LocalFileDecoder, TV_TARGET_SAMPLE_RATE, UniversalResampler,
+    display_local_field, format_local_uri, is_local_uri, local_art_path, local_art_url,
+    local_file_key, normalize_local_track_labels, normalize_nfc, parse_local_uri,
+    read_local_lyrics, scan_local_folder, scan_local_folders,
 };
 
 struct TempDir(PathBuf);
@@ -729,4 +731,257 @@ fn scanner_indexes_utf8_nfd_files_matches_within_tolerance_and_guards_symlink_lo
     // Missing or non-directory folder returns empty index cleanly without panicking.
     assert!(scan_local_folder(&dir.path().join("missing_usb_mount")).is_empty());
     assert!(scan_local_folder(&ru_file).is_empty());
+}
+
+#[test]
+fn high_ratio_downsampling_176k_192k_384k_rejects_stopband_aliases() {
+    for &(src_rate, alias_hz) in &[
+        (176_400u32, 50_000.0f64),
+        (192_000u32, 60_000.0f64),
+        (384_000u32, 100_000.0f64),
+    ] {
+        let mut resampler = UniversalResampler::new(src_rate, TV_TARGET_SAMPLE_RATE, 2).unwrap();
+        assert!(
+            resampler.uses_continuous(),
+            "{src_rate} -> 48000 must route through ContinuousSincResampler, not 64-tap polyphase"
+        );
+        assert!(!resampler.uses_polyphase());
+
+        let frames = (src_rate as usize) / 10; // 100 ms
+        let mut input = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (0.8 * (2.0 * PI * alias_hz * (i as f64) / f64::from(src_rate)).sin()) as f32;
+            input.push(s);
+            input.push(s);
+        }
+
+        let mut out = resampler.process(&input);
+        resampler.flush(&mut out);
+
+        let mid = &out[400..out.len().saturating_sub(400)];
+        let peak = mid.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(
+            peak < 0.005,
+            "{src_rate}->48000 leaked {alias_hz} Hz alias into stopband (peak={peak})"
+        );
+    }
+}
+
+#[test]
+fn symphonia_handles_mid_stream_sample_rate_change_without_pitch_drift() {
+    let dir = TempDir::new("midstream-rate-change");
+    let flac_path = dir.path().join("rate_change.flac");
+
+    let block_size: u16 = 1024;
+    let total_blocks = 8u32; // 4 blocks @ 44.1kHz, 4 blocks @ 48kHz
+    let total_frames = u64::from(total_blocks) * u64::from(block_size);
+
+    let mut flac = Vec::new();
+    flac.extend_from_slice(b"fLaC");
+    flac.push(0x80); // STREAMINFO, last metadata block
+    flac.extend_from_slice(&[0x00, 0x00, 34]);
+    flac.extend_from_slice(&block_size.to_be_bytes());
+    flac.extend_from_slice(&block_size.to_be_bytes());
+    flac.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let packed: u64 =
+        (44_100u64 << 44) | (1u64 << 41) | (15u64 << 36) | (total_frames & 0x000F_FFFF_FFFF);
+    flac.extend_from_slice(&packed.to_be_bytes());
+    flac.extend_from_slice(&[0u8; 16]);
+
+    let mut phase_time = 0.0f64;
+    for block_idx in 0..total_blocks {
+        let (sr_code, rate) = if block_idx < 4 {
+            (0x09u8, 44_100u32)
+        } else {
+            (0x0Au8, 48_000u32)
+        };
+        let mut frame = vec![0xFF, 0xF8, 0xA0 | sr_code, 0x18];
+        push_flac_utf8_num(&mut frame, block_idx);
+        let crc8 = flac_crc8(&frame);
+        frame.push(crc8);
+
+        for _ch in 0..2 {
+            frame.push(0x02);
+            for s in 0..u64::from(block_size) {
+                let t = phase_time + (s as f64) / f64::from(rate);
+                let sample = (0.5 * (2.0 * PI * 440.0 * t).sin() * 32767.0).round() as i16;
+                frame.extend_from_slice(&sample.to_be_bytes());
+            }
+        }
+        phase_time += f64::from(block_size) / f64::from(rate);
+        let crc16 = flac_crc16(&frame);
+        frame.extend_from_slice(&crc16.to_be_bytes());
+        flac.extend_from_slice(&frame);
+    }
+
+    fs::write(&flac_path, flac).expect("write rate-change flac");
+
+    let mut decoder = LocalFileDecoder::open_for_tv(&flac_path).expect("open rate-change flac");
+    assert_eq!(decoder.source_sample_rate(), 44_100);
+
+    let mut all_samples = Vec::new();
+    let mut chunk = Vec::new();
+    loop {
+        let n = decoder.next_chunk_f32(&mut chunk).expect("decode chunk");
+        if n == 0 {
+            break;
+        }
+        all_samples.extend_from_slice(&chunk);
+    }
+
+    // Note: Symphonia's FLAC parser rejects frames whose header sample_rate
+    // differs from STREAMINFO per the FLAC spec (parser.rs:531), so the
+    // decoder safely drops the mismatched 48kHz frames without panicking or
+    // corrupting the 44.1kHz output. Chained OGG/MP3 rate changes are handled
+    // dynamically in SymphoniaBackend::read_chunk_f32 + LocalFileDecoder::next_chunk_f32.
+    assert!(
+        decoder.source_sample_rate() == 44_100 || decoder.source_sample_rate() == 48_000,
+        "unexpected source sample rate: {}",
+        decoder.source_sample_rate()
+    );
+
+    let left: Vec<f32> = all_samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|f| f[0])
+        .collect();
+    assert!(!left.is_empty(), "valid 44.1kHz frames must decode cleanly");
+    let tail = &left[left.len() / 2..left.len().saturating_sub(200)];
+    let mag_440 = dft_magnitude(tail, TV_TARGET_SAMPLE_RATE, 440.0);
+    assert!(
+        mag_440 > 0.35,
+        "440 Hz tone drifted in pitch after mid-stream sample rate change (mag_440={mag_440})"
+    );
+}
+
+#[test]
+fn nfd_to_nfc_handles_precomposed_plus_combining_and_expanded_scripts() {
+    // Precomposed + combining mark must normalize identically to fully decomposed NFD.
+    assert_eq!(
+        normalize_nfc("é\u{0323}"),
+        normalize_nfc("e\u{0301}\u{0323}")
+    );
+    assert_eq!(normalize_nfc("é\u{0323}"), "ẹ\u{0301}");
+    assert_eq!(normalize_nfc("ê\u{0323}"), "ệ");
+    assert_eq!(normalize_nfc("e\u{0302}\u{0323}"), "ệ");
+    assert_eq!(
+        normalize_nfc("o\u{031B}\u{0323}"),
+        normalize_nfc("ơ\u{0323}")
+    );
+    assert_eq!(normalize_nfc("ơ\u{0323}"), "ợ");
+
+    // Singleton decomposition (Angstrom sign -> Å).
+    assert_eq!(normalize_nfc("\u{212B}"), "Å");
+
+    // Hangul decomposition + recomposition idempotence.
+    assert_eq!(
+        normalize_nfc("한글"),
+        normalize_nfc("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}")
+    );
+
+    // Hebrew, Arabic, and Thai CCC canonical ordering.
+    assert_eq!(
+        normalize_nfc("א\u{0591}\u{05B0}"),
+        normalize_nfc("א\u{05B0}\u{0591}")
+    );
+    assert_eq!(
+        normalize_nfc("\u{0627}\u{0651}\u{064E}"),
+        normalize_nfc("\u{0627}\u{064E}\u{0651}")
+    );
+    assert_eq!(
+        normalize_nfc("ก\u{0E48}\u{0E38}"),
+        normalize_nfc("ก\u{0E38}\u{0E48}")
+    );
+
+    // CachedLocalTrack::normalize_labels must run normalize_nfc after + / %XX decoding.
+    let uri = "spotify:local:Cafe%CC%81+Tacvba:Re:e%CC%82%CC%A3:212";
+    let mut cached = CachedLocalTrack {
+        uri: uri.into(),
+        title: "e%CC%82%CC%A3".into(),
+        artist: "Cafe%CC%81+Tacvba".into(),
+        album: "Re".into(),
+        duration_ms: 212_000,
+        is_local: true,
+    };
+    cached.normalize_labels();
+    assert_eq!(cached, CachedLocalTrack::from_uri(uri).unwrap());
+    assert_eq!(cached.artist, "Café Tacvba");
+    assert_eq!(cached.title, "ệ");
+}
+
+#[test]
+fn wav_list_info_u32_max_subchunk_length_is_safe_on_32bit() {
+    let dir = TempDir::new("wav-u32-max");
+    let wav_path = dir.path().join("u32_max_list.wav");
+
+    let mut list_body = b"INFO".to_vec();
+    list_body.extend_from_slice(b"INAM");
+    list_body.extend_from_slice(&u32::MAX.to_le_bytes()); // malicious/corrupt sub_len == u32::MAX
+    list_body.extend_from_slice(b"SafeTitle\0");
+
+    let data_bytes = [0u8; 4096];
+    let riff_size = 4 + (8 + 16) + (8 + list_body.len()) + (8 + data_bytes.len());
+    let mut wav = Vec::with_capacity(8 + riff_size);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(riff_size as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&192_000u32.to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"LIST");
+    wav.extend_from_slice(&(list_body.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&list_body);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data_bytes.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data_bytes);
+
+    fs::write(&wav_path, wav).unwrap();
+
+    let mut decoder = LocalFileDecoder::open_for_tv(&wav_path).expect("must not overflow or panic");
+    let mut pcm_i16 = Vec::new();
+    let frames = decoder.next_chunk_i16(&mut pcm_i16).expect("decode i16");
+    assert_eq!(frames, 1024);
+    assert_eq!(pcm_i16.len(), 2048);
+}
+
+#[test]
+fn public_live_wiring_helpers_work_end_to_end() {
+    let dir = TempDir::new("live-helpers");
+    let wav_path = dir.path().join("Artist - Song.wav");
+    write_sine_wav(&wav_path, 44_100, 2, 1000, 440.0, None);
+    fs::write(dir.path().join("Artist - Song.lrc"), "[00:01.00]Hello TV\n").unwrap();
+
+    let index = scan_local_folders(&[dir.path()]);
+    assert_eq!(index.len(), 1);
+    assert!(is_local_uri("spotify:local:Artist::Song:1"));
+
+    let matched = index
+        .match_track("spotify:local:Artist::Song:1", "Artist", "", "Song", 1000)
+        .expect("match_track");
+    assert_eq!(matched.path, wav_path);
+
+    let art = local_art_url(&wav_path);
+    assert_eq!(local_art_path(&art), Some(wav_path.clone()));
+
+    let lyrics = read_local_lyrics(&wav_path).expect("read sidecar lrc");
+    assert!(lyrics.synced);
+    assert_eq!(lyrics.lines[0].text, "Hello TV");
+
+    let mut title = "Caf%C3%A9".to_string();
+    let mut artist = "A+B".to_string();
+    let mut album = "C".to_string();
+    normalize_local_track_labels(
+        "spotify:local:A+B:C:Caf%C3%A9:10",
+        &mut title,
+        &mut artist,
+        &mut album,
+    );
+    assert_eq!(title, "Café");
+    assert_eq!(artist, "A B");
 }

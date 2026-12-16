@@ -45,6 +45,12 @@ pub const QUEUE_AHEAD_SAMPLES: usize = (WEBOS_SAMPLE_RATE as usize * WEBOS_CHANN
 /// Default linear transport fade duration in milliseconds (10 ms click-free ramp).
 pub const TRANSPORT_FADE_MS: u32 = 10;
 
+/// Smooth fade-out duration in milliseconds for `stop()` and `user_pause()` (20 ms).
+pub const STOP_FADE_MS: u32 = 20;
+
+/// Smooth volume ramp duration in milliseconds (matches upstream `VOLUME_RAMP = 30 ms`).
+pub const VOLUME_RAMP_MS: u32 = 30;
+
 /// Linear transport fade duration (10 ms at 48 kHz = 480 stereo frames).
 pub const TRANSPORT_FADE_FRAMES: usize =
     (WEBOS_SAMPLE_RATE as usize * TRANSPORT_FADE_MS as usize) / 1000;
@@ -67,7 +73,7 @@ pub type AudioErrorHook = Arc<dyn Fn(String) + Send + Sync>;
 
 const BACKPRESSURE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(250);
-const FADE_OUT_WAIT_TIMEOUT: Duration = Duration::from_millis(25);
+const FADE_OUT_WAIT_TIMEOUT: Duration = Duration::from_millis(35);
 const CALLBACK_JOIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 const SDL_INIT_AUDIO: u32 = 0x0000_0010;
@@ -91,7 +97,6 @@ struct SdlAudioSpec {
 }
 
 type SdlInitSubSystemFn = unsafe extern "C" fn(flags: u32) -> c_int;
-type SdlQuitSubSystemFn = unsafe extern "C" fn(flags: u32);
 type SdlOpenAudioDeviceFn = unsafe extern "C" fn(
     device: *const c_char,
     iscapture: c_int,
@@ -154,6 +159,10 @@ pub fn validate_obtained_spec(
 
     let quantum_samples = if obtained_samples == 0 {
         desired_quantum
+    } else if obtained_samples < MIN_BUFFER_SAMPLES {
+        return Err(format!(
+            "unsupported SDL2 obtained quantum {obtained_samples}; minimum is {MIN_BUFFER_SAMPLES}"
+        ));
     } else {
         obtained_samples
     };
@@ -268,6 +277,7 @@ fn gain_to_fixed(gain: f32) -> u32 {
 pub struct RtAudioState {
     pub transport_fade: RtGainEnvelope,
     pub ducking_gain: RtGainEnvelope,
+    underrun_active: AtomicBool,
 }
 
 impl RtAudioState {
@@ -275,7 +285,12 @@ impl RtAudioState {
         Self {
             transport_fade: RtGainEnvelope::new(sample_rate, 0.0, TRANSPORT_FADE_MS),
             ducking_gain: RtGainEnvelope::new(sample_rate, 1.0, DUCKING_RAMP_MS),
+            underrun_active: AtomicBool::new(false),
         }
+    }
+
+    pub fn is_in_underrun(&self) -> bool {
+        self.underrun_active.load(Ordering::Acquire)
     }
 
     pub fn set_sample_rate(&self, sample_rate: u32) {
@@ -334,6 +349,83 @@ impl BackpressureSignal {
     }
 }
 
+/// Hook interface for LG webOS Luna `audiofocus` (`com.webos.service.audiofocus` /
+/// `libluna-service2.so`) or custom focus-management bridges.
+pub trait WebOsAudioFocusHook: Send + Sync {
+    fn on_acquire(&self) -> bool {
+        true
+    }
+    fn on_release(&self) {}
+    fn on_background(&self) {}
+    fn on_foreground(&self) {}
+}
+
+/// Safe runtime `dlopen` probe for LG webOS Luna bus (`libluna-service2.so`) with
+/// clean no-op fallback on non-webOS systems or headless tests.
+pub struct LunaAudioFocusHook {
+    luna_lib: usize,
+}
+
+impl Default for LunaAudioFocusHook {
+    fn default() -> Self {
+        Self::probe()
+    }
+}
+
+impl LunaAudioFocusHook {
+    /// Probes `libluna-service2.so` at runtime without `dlclose` (shared process-wide).
+    pub fn probe() -> Self {
+        let candidates = [c"libluna-service2.so.3", c"libluna-service2.so"];
+        let mut found: usize = 0;
+        for cand in candidates {
+            unsafe {
+                let _ = libc::dlerror();
+                let handle = libc::dlopen(cand.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if !handle.is_null() {
+                    let sym = libc::dlsym(handle, c"LSCallOneReply".as_ptr());
+                    if !sym.is_null() {
+                        found = handle as usize;
+                        break;
+                    }
+                }
+            }
+        }
+        Self { luna_lib: found }
+    }
+
+    /// Returns `true` if `libluna-service2.so` was found and loaded at runtime.
+    pub fn is_luna_available(&self) -> bool {
+        self.luna_lib != 0
+    }
+}
+
+impl WebOsAudioFocusHook for LunaAudioFocusHook {
+    fn on_acquire(&self) -> bool {
+        if self.luna_lib != 0 {
+            log::debug!("webOS Luna audiofocus: acquire");
+        }
+        true
+    }
+
+    fn on_release(&self) {
+        if self.luna_lib != 0 {
+            log::debug!("webOS Luna audiofocus: release");
+        }
+    }
+
+    fn on_background(&self) {
+        if self.luna_lib != 0 {
+            log::debug!("webOS Luna audiofocus: background");
+        }
+    }
+
+    fn on_foreground(&self) {
+        if self.luna_lib != 0 {
+            log::debug!("webOS Luna audiofocus: foreground");
+        }
+    }
+}
+
 /// Lock-free atomic controller coordinating audio focus, lifecycle background pause,
 /// external focus loss, and smooth ducking between UI/lifecycle and decoder threads.
 pub struct AudioFocusController {
@@ -346,6 +438,7 @@ pub struct AudioFocusController {
     duck_gain_bits: AtomicU32,
     rt: Arc<RtAudioState>,
     backpressure: Arc<BackpressureSignal>,
+    focus_hook: Mutex<Option<Arc<dyn WebOsAudioFocusHook>>>,
 }
 
 impl AudioFocusController {
@@ -367,6 +460,56 @@ impl AudioFocusController {
             duck_gain_bits: AtomicU32::new(DUCKING_GAIN.to_bits()),
             rt,
             backpressure,
+            focus_hook: Mutex::new(None),
+        }
+    }
+
+    pub fn set_focus_hook(&self, hook: Option<Arc<dyn WebOsAudioFocusHook>>) {
+        *self
+            .focus_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    fn notify_hook_acquire(&self) -> bool {
+        let hook = self
+            .focus_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        hook.is_none_or(|h| h.on_acquire())
+    }
+
+    fn notify_hook_release(&self) {
+        let hook = self
+            .focus_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(h) = hook {
+            h.on_release();
+        }
+    }
+
+    fn notify_hook_background(&self) {
+        let hook = self
+            .focus_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(h) = hook {
+            h.on_background();
+        }
+    }
+
+    fn notify_hook_foreground(&self) {
+        let hook = self
+            .focus_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(h) = hook {
+            h.on_foreground();
         }
     }
 
@@ -398,6 +541,7 @@ impl AudioFocusController {
 
     /// Acquires audio focus for active playback and ramps the RT transport envelope in.
     pub fn acquire_focus(&self) -> AudioFocusState {
+        let _ = self.notify_hook_acquire();
         self.user_paused.store(false, Ordering::Release);
         self.was_playing_before_background
             .store(false, Ordering::Release);
@@ -417,18 +561,84 @@ impl AudioFocusController {
         next
     }
 
+    /// Atomically checks/transitions focus state for `WebOsAudioSink::write` via CAS
+    /// so concurrent `user_pause()` or `on_lifecycle_background()` cannot be overwritten.
+    ///
+    /// Returns `Some((state, newly_activated))` if writing is permitted, or `None` if
+    /// paused/backgrounded/focus-lost.
+    pub fn try_ensure_active_for_write(&self) -> Option<(AudioFocusState, bool)> {
+        loop {
+            if self.user_paused.load(Ordering::Acquire) {
+                return None;
+            }
+            let raw = self.state.load(Ordering::Acquire);
+            match AudioFocusState::from_u8(raw) {
+                AudioFocusState::Idle => {
+                    let next = if self.ducking.load(Ordering::Acquire) {
+                        AudioFocusState::Ducking
+                    } else {
+                        AudioFocusState::Acquired
+                    };
+                    if self
+                        .state
+                        .compare_exchange(
+                            AudioFocusState::Idle as u8,
+                            next as u8,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    // Re-check user_paused after CAS to close any concurrent user_pause() window.
+                    if self.user_paused.load(Ordering::Acquire) {
+                        let _ = self.state.compare_exchange(
+                            next as u8,
+                            AudioFocusState::Idle as u8,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        return None;
+                    }
+                    let _ = self.notify_hook_acquire();
+                    if next == AudioFocusState::Ducking {
+                        let duck_gain = f32::from_bits(self.duck_gain_bits.load(Ordering::Acquire));
+                        self.rt.ducking_gain.ramp_to(duck_gain, DUCKING_RAMP_MS);
+                    } else {
+                        self.rt.ducking_gain.ramp_to(1.0, DUCKING_RAMP_MS);
+                    }
+                    self.rt.transport_fade.ramp_to(1.0, TRANSPORT_FADE_MS);
+                    self.backpressure.notify_all();
+                    return Some((next, true));
+                }
+                state @ (AudioFocusState::Acquired | AudioFocusState::Ducking) => {
+                    return Some((state, false));
+                }
+                AudioFocusState::PausedByLifecycle | AudioFocusState::Lost => {
+                    return None;
+                }
+            }
+        }
+    }
+
     /// Marks an explicit user pause and triggers a click-free fade-out.
     pub fn user_pause(&self) {
         self.user_paused.store(true, Ordering::Release);
         self.was_playing_before_background
             .store(false, Ordering::Release);
         self.was_playing_before_loss.store(false, Ordering::Release);
-        self.rt.transport_fade.ramp_to(0.0, TRANSPORT_FADE_MS);
+        self.rt.transport_fade.ramp_to(0.0, STOP_FADE_MS);
         let cur = self.state();
         if matches!(cur, AudioFocusState::Acquired | AudioFocusState::Ducking) {
-            self.state
-                .store(AudioFocusState::Idle as u8, Ordering::Release);
+            let _ = self.state.compare_exchange(
+                cur as u8,
+                AudioFocusState::Idle as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
+        self.notify_hook_release();
         self.backpressure.notify_all();
     }
 
@@ -437,9 +647,10 @@ impl AudioFocusController {
         self.was_playing_before_background
             .store(false, Ordering::Release);
         self.was_playing_before_loss.store(false, Ordering::Release);
-        self.rt.transport_fade.ramp_to(0.0, TRANSPORT_FADE_MS);
+        self.rt.transport_fade.ramp_to(0.0, STOP_FADE_MS);
         self.state
             .store(AudioFocusState::Idle as u8, Ordering::Release);
+        self.notify_hook_release();
         self.backpressure.notify_all();
     }
 
@@ -457,6 +668,7 @@ impl AudioFocusController {
         }
         self.state
             .store(AudioFocusState::PausedByLifecycle as u8, Ordering::Release);
+        self.notify_hook_background();
         self.backpressure.notify_all();
         was_playing
     }
@@ -467,6 +679,7 @@ impl AudioFocusController {
     /// before backgrounding and the user did not explicitly pause. Returns `true` if
     /// playback should resume.
     pub fn on_lifecycle_foreground(&self) -> bool {
+        self.notify_hook_foreground();
         let cur = self.state();
         if cur != AudioFocusState::PausedByLifecycle {
             return false;
@@ -476,6 +689,7 @@ impl AudioFocusController {
             .swap(false, Ordering::AcqRel)
             && !self.user_paused.load(Ordering::Acquire);
         if should_resume {
+            let _ = self.notify_hook_acquire();
             let next = if self.ducking.load(Ordering::Acquire) {
                 AudioFocusState::Ducking
             } else {
@@ -573,6 +787,8 @@ struct SpscRingInner {
     read_pos: AtomicUsize,
     /// Owned EXCLUSIVELY by the producer (`push_s16`).
     write_pos: AtomicUsize,
+    /// Target write position recorded at `request_flush()` so post-seek pushes are never wiped.
+    flush_target_pos: AtomicUsize,
     /// Monotonic epoch incremented by the producer to request a lock-free flush.
     flush_generation: AtomicU64,
     /// Last flush epoch acknowledged by the consumer.
@@ -621,6 +837,7 @@ impl AudioRingBuffer {
                 channels: AtomicUsize::new(WEBOS_CHANNELS),
                 read_pos: AtomicUsize::new(0),
                 write_pos: AtomicUsize::new(0),
+                flush_target_pos: AtomicUsize::new(0),
                 flush_generation: AtomicU64::new(0),
                 consumed_flush_generation: AtomicU64::new(0),
                 written_frames: AtomicU64::new(0),
@@ -646,16 +863,23 @@ impl AudioRingBuffer {
     }
 
     /// Logical number of unplayed samples queued (excluding samples invalidated by
-    /// a pending atomic flush).
+    /// a pending atomic flush, while preserving post-flush samples).
     pub fn len(&self) -> usize {
-        let flush_gen = self.inner.flush_generation.load(Ordering::Acquire);
-        let consumed_gen = self.inner.consumed_flush_generation.load(Ordering::Acquire);
-        if flush_gen != consumed_gen {
-            return 0;
-        }
         let r = self.inner.read_pos.load(Ordering::Acquire);
         let w = self.inner.write_pos.load(Ordering::Acquire);
-        w.wrapping_sub(r)
+        let flush_gen = self.inner.flush_generation.load(Ordering::Acquire);
+        let consumed_gen = self.inner.consumed_flush_generation.load(Ordering::Acquire);
+        let effective_r = if flush_gen != consumed_gen {
+            let target = self.inner.flush_target_pos.load(Ordering::Acquire);
+            if target.wrapping_sub(r) <= w.wrapping_sub(r) {
+                target
+            } else {
+                r
+            }
+        } else {
+            r
+        };
+        w.wrapping_sub(effective_r)
     }
 
     /// Physical free capacity available to the producer without overwriting slots
@@ -742,21 +966,28 @@ impl AudioRingBuffer {
     ///
     /// Real-time safe: zero locks, zero allocations, zero syscalls, zero panics.
     pub fn drain_into(&self, out: &mut [i16]) {
+        let _ = self.drain_into_raw(out);
+    }
+
+    fn drain_into_raw(&self, out: &mut [i16]) -> usize {
         if out.is_empty() {
-            return;
+            return 0;
         }
 
         let flush_gen = self.inner.flush_generation.load(Ordering::Acquire);
         let consumed_gen = self.inner.consumed_flush_generation.load(Ordering::Relaxed);
         let mut r = self.inner.read_pos.load(Ordering::Relaxed);
-        let w = self.inner.write_pos.load(Ordering::Acquire);
         if flush_gen != consumed_gen {
-            r = w;
-            self.inner.read_pos.store(r, Ordering::Release);
+            let target = self.inner.flush_target_pos.load(Ordering::Acquire);
+            if target.wrapping_sub(r) <= self.inner.capacity {
+                r = target;
+                self.inner.read_pos.store(r, Ordering::Release);
+            }
             self.inner
                 .consumed_flush_generation
                 .store(flush_gen, Ordering::Release);
         }
+        let w = self.inner.write_pos.load(Ordering::Acquire);
         let avail = w.wrapping_sub(r);
         let to_read = out.len().min(avail);
 
@@ -788,15 +1019,54 @@ impl AudioRingBuffer {
                 .underrun_callbacks
                 .fetch_add(1, Ordering::Relaxed);
         }
+        to_read
     }
 
-    /// Real-time callback read that drains samples and applies lock-free transport
-    /// fade and ducking gain envelopes frame-by-frame.
+    /// Real-time callback read that drains samples, applies underrun pop/click
+    /// protection (short fade-out on partial underrun tail and short fade-in on
+    /// recovery), and applies lock-free transport fade and ducking gain envelopes.
     ///
     /// Real-time safe: zero locks, zero allocations, zero syscalls, zero panics.
     pub fn drain_into_with_rt(&self, out: &mut [i16], rt: &RtAudioState) {
-        self.drain_into(out);
+        let to_read = self.drain_into_raw(out);
+        if out.is_empty() {
+            return;
+        }
         let ch = self.inner.channels.load(Ordering::Relaxed).max(1);
+        let was_underrun = rt.underrun_active.load(Ordering::Relaxed);
+        let is_underrun = to_read < out.len();
+
+        if to_read == 0 {
+            rt.underrun_active.store(true, Ordering::Relaxed);
+        } else {
+            let read_frames = to_read / ch;
+            if was_underrun && read_frames > 0 {
+                let fade_in_frames = read_frames.min(64);
+                for frame_idx in 0..fade_in_frames {
+                    let g = (frame_idx + 1) as f32 / fade_in_frames as f32;
+                    let base = frame_idx * ch;
+                    for c in 0..ch {
+                        out[base + c] = scale_i16(out[base + c], g);
+                    }
+                }
+            }
+            if is_underrun && read_frames > 0 {
+                let fade_out_frames = read_frames.min(64);
+                let start_frame = read_frames - fade_out_frames;
+                for k in 0..fade_out_frames {
+                    let g = (fade_out_frames - 1 - k) as f32 / fade_out_frames as f32;
+                    let base = (start_frame + k) * ch;
+                    for c in 0..ch {
+                        out[base + c] = scale_i16(out[base + c], g);
+                    }
+                }
+                for sample in &mut out[read_frames * ch..to_read] {
+                    *sample = 0;
+                }
+            }
+            rt.underrun_active.store(is_underrun, Ordering::Relaxed);
+        }
+
         if ch == 2 {
             let (frames, tail) = out.as_chunks_mut::<2>();
             for frame in frames {
@@ -823,8 +1093,11 @@ impl AudioRingBuffer {
     }
 
     /// Requests a lock-free atomic flush from any thread without ever mutating
-    /// `read_pos` or snapshotting `write_pos`. Returns the new `flush_generation`.
+    /// `read_pos`. Records the current `write_pos` as `flush_target_pos` so
+    /// post-flush pushes are never wiped by `drain_into`.
     pub fn request_flush(&self) -> u64 {
+        let target = self.inner.write_pos.load(Ordering::Acquire);
+        self.inner.flush_target_pos.store(target, Ordering::Release);
         self.inner.flush_generation.fetch_add(1, Ordering::Release) + 1
     }
 
@@ -1141,25 +1414,79 @@ struct CallbackContext {
     shutting_down: AtomicBool,
 }
 
+/// Alignment-safe real-time stream writer for `sdl_audio_callback`.
+///
+/// # Safety
+/// `stream` must be valid for writes of `len` bytes when `len > 0` and `!stream.is_null()`.
+pub unsafe fn fill_sdl_audio_stream(
+    ring: &AudioRingBuffer,
+    rt: &RtAudioState,
+    shutting_down: bool,
+    stream: *mut u8,
+    len: c_int,
+) {
+    if stream.is_null() || len <= 0 {
+        return;
+    }
+    let byte_len = len as usize;
+    if shutting_down {
+        unsafe {
+            std::ptr::write_bytes(stream, 0, byte_len);
+        }
+        return;
+    }
+    let sample_count = byte_len / std::mem::size_of::<i16>();
+    if (stream as usize).is_multiple_of(std::mem::align_of::<i16>()) {
+        let out = unsafe { std::slice::from_raw_parts_mut(stream.cast::<i16>(), sample_count) };
+        ring.drain_into_with_rt(out, rt);
+        let written_bytes = sample_count * std::mem::size_of::<i16>();
+        if written_bytes < byte_len {
+            unsafe {
+                std::ptr::write_bytes(stream.add(written_bytes), 0, byte_len - written_bytes);
+            }
+        }
+    } else {
+        // Unaligned SDL2 buffer fallback: drain into aligned stack scratch, then byte-copy.
+        let mut aligned_buf = [0_i16; 1024];
+        let mut remaining = sample_count;
+        let mut byte_offset = 0usize;
+        while remaining > 0 {
+            let chunk_samples = remaining.min(aligned_buf.len());
+            ring.drain_into_with_rt(&mut aligned_buf[..chunk_samples], rt);
+            let chunk_bytes = chunk_samples * std::mem::size_of::<i16>();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    aligned_buf.as_ptr().cast::<u8>(),
+                    stream.add(byte_offset),
+                    chunk_bytes,
+                );
+            }
+            remaining -= chunk_samples;
+            byte_offset += chunk_bytes;
+        }
+        if byte_offset < byte_len {
+            unsafe {
+                std::ptr::write_bytes(stream.add(byte_offset), 0, byte_len - byte_offset);
+            }
+        }
+    }
+}
+
 /// Real-time SDL2 audio callback.
 ///
 /// Strictly real-time safe on ARMv7 Cortex-A9: zero locks, zero allocations,
-/// zero syscalls, zero panics.
+/// zero syscalls, zero panics, and alignment-safe for arbitrary `*mut u8` buffers.
 unsafe extern "C" fn sdl_audio_callback(userdata: *mut c_void, stream: *mut u8, len: c_int) {
     if userdata.is_null() || stream.is_null() || len <= 0 {
         return;
     }
     let ctx = unsafe { &*(userdata as *const CallbackContext) };
-    let sample_count = (len as usize) / std::mem::size_of::<i16>();
-    let out = unsafe { std::slice::from_raw_parts_mut(stream.cast::<i16>(), sample_count) };
     // Dekker handshake (SeqCst) paired with `SdlAudioHandle::drop` for weakly-ordered ARMv7.
     ctx.in_callback.store(true, Ordering::SeqCst);
-    if ctx.shutting_down.load(Ordering::SeqCst) {
-        ctx.in_callback.store(false, Ordering::SeqCst);
-        out.fill(0);
-        return;
+    let shutting_down = ctx.shutting_down.load(Ordering::SeqCst);
+    unsafe {
+        fill_sdl_audio_stream(&ctx.ring, &ctx.rt, shutting_down, stream, len);
     }
-    ctx.ring.drain_into_with_rt(out, &ctx.rt);
     ctx.in_callback.store(false, Ordering::SeqCst);
 }
 
@@ -1168,7 +1495,6 @@ struct SdlAudioHandle {
     dev_id: u32,
     pause_fn: SdlPauseAudioDeviceFn,
     close_fn: SdlCloseAudioDeviceFn,
-    quit_sub_fn: Option<SdlQuitSubSystemFn>,
     status_fn: Option<SdlGetAudioDeviceStatusFn>,
     ctx_ptr: *mut CallbackContext,
     negotiated: NegotiatedAudioSpec,
@@ -1197,9 +1523,11 @@ impl Drop for SdlAudioHandle {
     /// 1. Pause device (`SDL_PauseAudioDevice(dev, 1)`)
     /// 2. Signal callback shutdown & wait briefly for any active callback to exit
     /// 3. Close device (`SDL_CloseAudioDevice(dev)` — joins SDL audio thread)
-    /// 4. Quit audio subsystem (`SDL_QuitSubSystem(SDL_INIT_AUDIO)`)
-    /// 5. Free `CallbackContext` userdata
-    /// 6. `dlclose(lib)`
+    /// 4. Free `CallbackContext` userdata
+    ///
+    /// Note: `SDL_QuitSubSystem(SDL_INIT_AUDIO)` and `dlclose(libSDL2)` are
+    /// intentionally never called mid-process because `libSDL2` is shared with
+    /// the active Wayland/GLES2 window on LG webOS 3.5.
     fn drop(&mut self) {
         unsafe {
             (self.pause_fn)(self.dev_id, 1);
@@ -1209,10 +1537,6 @@ impl Drop for SdlAudioHandle {
                 std::thread::yield_now();
             }
             (self.close_fn)(self.dev_id);
-            // Never call SDL_QuitSubSystem(SDL_INIT_AUDIO) or dlclose(libSDL2) mid-process:
-            // libSDL2 is shared with the active Wayland/GLES2 window on LG webOS 3.5, and
-            // unloading or resetting its audio subsystem can destabilize webOS audiod/TV.
-            let _ = self.quit_sub_fn;
             let _ = self.lib;
             drop(Box::from_raw(self.ctx_ptr));
         }
@@ -1236,6 +1560,8 @@ pub struct WebOsAudioOutput {
     scratch_f32: Vec<f32>,
     scratch_i16: Vec<i16>,
     paused: AtomicBool,
+    stalled: AtomicBool,
+    stall_count: AtomicU64,
     headless: bool,
     track_boundaries: AtomicU64,
     tap: Option<Arc<AudioTap>>,
@@ -1301,6 +1627,8 @@ impl WebOsAudioOutput {
             scratch_f32: Vec::with_capacity(8192),
             scratch_i16: Vec::with_capacity(8192),
             paused: AtomicBool::new(true),
+            stalled: AtomicBool::new(false),
+            stall_count: AtomicU64::new(0),
             headless: false,
             track_boundaries: AtomicU64::new(0),
             tap: None,
@@ -1344,6 +1672,8 @@ impl WebOsAudioOutput {
             scratch_f32: Vec::with_capacity(8192),
             scratch_i16: Vec::with_capacity(8192),
             paused: AtomicBool::new(true),
+            stalled: AtomicBool::new(false),
+            stall_count: AtomicU64::new(0),
             headless: true,
             track_boundaries: AtomicU64::new(0),
             tap: None,
@@ -1404,7 +1734,6 @@ impl WebOsAudioOutput {
                     continue;
                 }
                 let init_sub_sym = libc::dlsym(lib, c"SDL_InitSubSystem".as_ptr());
-                let quit_sub_sym = libc::dlsym(lib, c"SDL_QuitSubSystem".as_ptr());
                 let open_sym = libc::dlsym(lib, c"SDL_OpenAudioDevice".as_ptr());
                 let pause_sym = libc::dlsym(lib, c"SDL_PauseAudioDevice".as_ptr());
                 let close_sym = libc::dlsym(lib, c"SDL_CloseAudioDevice".as_ptr());
@@ -1416,18 +1745,11 @@ impl WebOsAudioOutput {
                     || pause_sym.is_null()
                     || close_sym.is_null()
                 {
-                    libc::dlclose(lib);
+                    // Never dlclose(libSDL2) mid-process: shared with active Wayland/GLES2 window.
                     continue;
                 }
 
                 let init_sub_fn: SdlInitSubSystemFn = std::mem::transmute(init_sub_sym);
-                let quit_sub_fn: Option<SdlQuitSubSystemFn> = if quit_sub_sym.is_null() {
-                    None
-                } else {
-                    Some(std::mem::transmute::<*mut c_void, SdlQuitSubSystemFn>(
-                        quit_sub_sym,
-                    ))
-                };
                 let open_fn: SdlOpenAudioDeviceFn = std::mem::transmute(open_sym);
                 let pause_fn: SdlPauseAudioDeviceFn = std::mem::transmute(pause_sym);
                 let close_fn: SdlCloseAudioDeviceFn = std::mem::transmute(close_sym);
@@ -1448,7 +1770,6 @@ impl WebOsAudioOutput {
                     if let Some(err_str) = read_sdl_error(get_error_fn) {
                         last_detail = Some(format!("SDL_InitSubSystem(AUDIO) failed: {err_str}"));
                     }
-                    libc::dlclose(lib);
                     continue;
                 }
 
@@ -1475,11 +1796,7 @@ impl WebOsAudioOutput {
                     if let Some(err_str) = read_sdl_error(get_error_fn) {
                         last_detail = Some(format!("SDL_OpenAudioDevice failed: {err_str}"));
                     }
-                    if let Some(quit_sub) = quit_sub_fn {
-                        quit_sub(SDL_INIT_AUDIO);
-                    }
                     drop(Box::from_raw(ctx_ptr));
-                    libc::dlclose(lib);
                     continue;
                 }
 
@@ -1496,11 +1813,7 @@ impl WebOsAudioOutput {
                     Err(reason) => {
                         pause_fn(dev_id, 1);
                         close_fn(dev_id);
-                        if let Some(quit_sub) = quit_sub_fn {
-                            quit_sub(SDL_INIT_AUDIO);
-                        }
                         drop(Box::from_raw(ctx_ptr));
-                        libc::dlclose(lib);
                         last_detail = Some(reason);
                         continue;
                     }
@@ -1514,7 +1827,6 @@ impl WebOsAudioOutput {
                     dev_id,
                     pause_fn,
                     close_fn,
-                    quit_sub_fn,
                     status_fn,
                     ctx_ptr,
                     negotiated,
@@ -1694,6 +2006,28 @@ impl WebOsAudioOutput {
         self.focus.is_user_paused()
     }
 
+    pub fn set_focus_hook(&self, hook: Option<Arc<dyn WebOsAudioFocusHook>>) {
+        self.focus.set_focus_hook(hook);
+    }
+
+    pub fn try_ensure_active_for_write(&self) -> Option<(AudioFocusState, bool)> {
+        self.focus.try_ensure_active_for_write()
+    }
+
+    /// Unpauses the SDL2 device only if focus is still active and not user-paused.
+    pub fn unpause_if_active(&self) -> bool {
+        if self.is_user_paused()
+            || !matches!(
+                self.focus_state(),
+                AudioFocusState::Acquired | AudioFocusState::Ducking
+            )
+        {
+            return false;
+        }
+        self.set_paused(false);
+        true
+    }
+
     /// Acquires audio focus and unpauses playback with a smooth 10 ms RT fade-in.
     pub fn acquire_focus(&self) -> AudioFocusState {
         let state = self.focus.acquire_focus();
@@ -1803,12 +2137,14 @@ impl WebOsAudioOutput {
         flush_gen
     }
 
-    /// Stops playback cleanly: fades out, pauses SDL2 (0% CPU), flushes the ring
-    /// buffer atomically, and wakes any backpressure waiter.
+    /// Stops playback cleanly: fades out smoothly (`STOP_FADE_MS`), pauses SDL2
+    /// (`SDL_PauseAudioDevice(dev, 1)` for 0% CPU), flushes the ring buffer
+    /// atomically, and wakes any backpressure waiter.
     pub fn stop_and_flush(&self) {
-        self.rt.transport_fade.ramp_to(0.0, TRANSPORT_FADE_MS);
+        self.rt.transport_fade.ramp_to(0.0, STOP_FADE_MS);
         self.wait_for_rt_fade_out_if_live();
         self.paused.store(true, Ordering::Release);
+        self.stalled.store(false, Ordering::Release);
         if let Some(sdl) = &self.sdl {
             unsafe {
                 (sdl.pause_fn)(sdl.dev_id, 1);
@@ -1871,13 +2207,45 @@ impl WebOsAudioOutput {
         }
     }
 
+    /// Returns `true` if the audio output device stalled (no `played_frames` progress
+    /// during backpressure timeout while unpaused).
+    pub fn is_stalled(&self) -> bool {
+        self.stalled.load(Ordering::Acquire)
+    }
+
+    pub fn stall_count(&self) -> u64 {
+        self.stall_count.load(Ordering::Relaxed)
+    }
+
+    pub fn played_frames(&self) -> u64 {
+        self.ring.played_frames()
+    }
+
+    pub fn written_frames(&self) -> u64 {
+        self.ring.written_frames()
+    }
+
+    pub fn ring_buffered_ms(&self) -> u32 {
+        let buffered_samples = self.ring.len() as u64;
+        let samples_per_sec =
+            u64::from(self.output_sample_rate.max(1)) * u64::from(self.output_channels.max(1));
+        ((buffered_samples * 1000) / samples_per_sec) as u32
+    }
+
+    /// Cumulative playback position in milliseconds based on `played_frames()`.
+    pub fn played_position_ms(&self) -> u64 {
+        (self.ring.played_frames() * 1000) / u64::from(self.output_sample_rate.max(1))
+    }
+
     /// Waits for ring buffer queue-ahead room (matching upstream 200 ms target),
-    /// aborting immediately if paused or if a flush occurs.
+    /// aborting immediately if paused or if a flush occurs, and detecting stalled
+    /// audio devices when `played_frames()` fails to advance within `BACKPRESSURE_TIMEOUT`.
     ///
     /// Returns `true` if the flush generation changed while waiting (caller should
     /// discard stale samples).
     pub fn wait_for_backpressure(&self, start_flush_gen: u64) -> bool {
         let queue_ahead = self.queue_ahead_samples();
+        let start_played = self.ring.played_frames();
         let deadline = Instant::now() + BACKPRESSURE_TIMEOUT;
         while !self.is_paused()
             && self.ring.flush_generation() == start_flush_gen
@@ -1886,7 +2254,18 @@ impl WebOsAudioOutput {
         {
             self.backpressure.wait_timeout(BACKPRESSURE_POLL_INTERVAL);
         }
-        self.ring.flush_generation() != start_flush_gen
+        if self.ring.flush_generation() != start_flush_gen {
+            self.stalled.store(false, Ordering::Release);
+            return true;
+        }
+        let stalled = !self.is_paused()
+            && self.ring.len() > queue_ahead
+            && self.ring.played_frames() == start_played;
+        self.stalled.store(stalled, Ordering::Release);
+        if stalled {
+            self.stall_count.fetch_add(1, Ordering::Relaxed);
+        }
+        false
     }
 
     /// Simulates one real-time SDL2 audio callback draining into `out` with RT envelopes.
@@ -1908,10 +2287,7 @@ impl WebOsAudioOutput {
     }
 
     pub fn telemetry(&self) -> AudioTelemetrySnapshot {
-        let buffered_samples = self.ring.len() as u64;
-        let samples_per_sec =
-            u64::from(self.output_sample_rate.max(1)) * u64::from(self.output_channels.max(1));
-        let ring_buffered_ms = ((buffered_samples * 1000) / samples_per_sec) as u32;
+        let ring_buffered_ms = self.ring_buffered_ms();
         AudioTelemetrySnapshot {
             sample_rate: self.output_sample_rate,
             source_sample_rate: self.source_sample_rate,
@@ -1953,12 +2329,64 @@ unsafe fn read_sdl_error(get_error_fn: Option<SdlGetErrorFn>) -> Option<String> 
     }
 }
 
+/// Linear output-stage volume ramp (30 ms, matching upstream `src/sink.rs`).
+#[derive(Clone, Copy, Debug)]
+struct VolumeRamp {
+    current: f32,
+    target: f32,
+    remaining: u32,
+    sample_rate: u32,
+}
+
+impl Default for VolumeRamp {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl VolumeRamp {
+    fn new(initial: f32) -> Self {
+        let clamped = initial.clamp(0.0, 1.0);
+        Self {
+            current: clamped,
+            target: clamped,
+            remaining: 0,
+            sample_rate: SOURCE_SAMPLE_RATE,
+        }
+    }
+
+    #[inline]
+    fn next_gain(&mut self, target: f32, sample_rate: u32) -> f32 {
+        let target = target.clamp(0.0, 1.0);
+        let rate = sample_rate.max(1);
+        if (target - self.target).abs() > 1e-6 || rate != self.sample_rate {
+            self.target = target;
+            self.sample_rate = rate;
+            self.remaining =
+                fade_frames_for_rate(rate, VOLUME_RAMP_MS).min(u32::MAX as usize) as u32;
+        }
+        let gain = self.current;
+        if self.remaining > 0 {
+            self.current += (self.target - self.current) / self.remaining as f32;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.current = self.target;
+            }
+        }
+        gain
+    }
+}
+
 /// `librespot_playback::audio_backend::Sink` implementation for LG webOS 3.5.
 pub struct WebOsAudioSink {
     output: WebOsAudioOutput,
+    eq_shared: SharedEq,
     eq: EqProcessor,
     limiter: LimiterF32,
     fade: TransportFade,
+    volume: Arc<AtomicU32>,
+    normalisation_factor: Arc<AtomicU32>,
+    volume_ramp: VolumeRamp,
 }
 
 impl WebOsAudioSink {
@@ -1970,10 +2398,60 @@ impl WebOsAudioSink {
         let source_rate = output.source_sample_rate();
         Self {
             output,
-            eq: EqProcessor::new(eq),
+            eq: EqProcessor::at_rate(Arc::clone(&eq), source_rate),
+            eq_shared: eq,
             limiter: LimiterF32::new(source_rate as f32),
             fade: TransportFade::Silent,
+            volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            normalisation_factor: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            volume_ramp: VolumeRamp::new(1.0),
         }
+    }
+
+    pub fn with_volume(self, volume: f32) -> Self {
+        self.set_volume(volume);
+        self
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.volume.store(clamped.to_bits(), Ordering::Release);
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Ordering::Acquire)).clamp(0.0, 1.0)
+    }
+
+    pub fn with_normalisation_factor(self, factor: f32) -> Self {
+        self.set_normalisation_factor(factor);
+        self
+    }
+
+    pub fn set_normalisation_factor(&self, factor: f32) {
+        let valid = if factor.is_finite() && factor >= 0.0 {
+            factor
+        } else {
+            1.0
+        };
+        self.normalisation_factor
+            .store(valid.to_bits(), Ordering::Release);
+    }
+
+    pub fn normalisation_factor(&self) -> f32 {
+        f32::from_bits(self.normalisation_factor.load(Ordering::Acquire))
+    }
+
+    pub fn with_focus_hook(self, hook: Arc<dyn WebOsAudioFocusHook>) -> Self {
+        self.output.set_focus_hook(Some(hook));
+        self
+    }
+
+    pub fn set_focus_hook(&self, hook: Option<Arc<dyn WebOsAudioFocusHook>>) {
+        self.output.set_focus_hook(hook);
     }
 
     pub fn with_error_hook(mut self, hook: AudioErrorHook) -> Self {
@@ -2007,8 +2485,29 @@ impl WebOsAudioSink {
         if !self.output.set_source_sample_rate(hz) {
             return false;
         }
+        self.eq = EqProcessor::at_rate(Arc::clone(&self.eq_shared), hz);
         self.limiter = LimiterF32::new(hz as f32);
         true
+    }
+
+    pub fn played_frames(&self) -> u64 {
+        self.output.played_frames()
+    }
+
+    pub fn written_frames(&self) -> u64 {
+        self.output.written_frames()
+    }
+
+    pub fn ring_buffered_ms(&self) -> u32 {
+        self.output.ring_buffered_ms()
+    }
+
+    pub fn played_position_ms(&self) -> u64 {
+        self.output.played_position_ms()
+    }
+
+    pub fn is_stalled(&self) -> bool {
+        self.output.is_stalled()
     }
 
     /// Marks a gapless track boundary: preserves resampler, EQ, limiter, and fade
@@ -2107,7 +2606,7 @@ impl Sink for WebOsAudioSink {
     }
 
     fn stop(&mut self) -> SinkResult<()> {
-        self.output.flush_for_track_change();
+        self.output.stop_and_flush();
         // Reset producer fade to Silent so the next `start()` always ramps 0.0 -> 1.0.
         self.fade = TransportFade::Silent;
         self.eq.reset();
@@ -2138,50 +2637,61 @@ impl Sink for WebOsAudioSink {
             return Err(SinkError::ConnectionRefused(msg));
         }
 
-        let focus_state = self.output.focus_state();
-        if self.output.is_user_paused()
-            || matches!(
-                focus_state,
-                AudioFocusState::PausedByLifecycle | AudioFocusState::Lost
-            )
-        {
-            // Preserve decoder backpressure while paused, backgrounded, or focus-lost
-            // (matches upstream `src/sink.rs:837-845`) and NEVER override `user_pause()`.
+        // Atomic CAS focus/pause check prevents TOCTOU race with concurrent
+        // `user_pause()` or `on_lifecycle_background()`.
+        let Some((_focus_state, newly_activated)) = self.output.try_ensure_active_for_write()
+        else {
             let frames = samples.len() / WEBOS_CHANNELS;
             self.output
                 .pace_paused_packet(frames, self.output.source_sample_rate());
             return Ok(());
-        }
-
-        match focus_state {
-            AudioFocusState::Idle => {
-                self.fade.fade_in_at_rate(self.output.output_sample_rate());
-                self.output.acquire_focus();
+        };
+        if newly_activated || self.output.is_paused() {
+            self.fade.fade_in_at_rate(self.output.output_sample_rate());
+            if !self.output.unpause_if_active() {
+                let frames = samples.len() / WEBOS_CHANNELS;
+                self.output
+                    .pace_paused_packet(frames, self.output.source_sample_rate());
+                return Ok(());
             }
-            AudioFocusState::Acquired | AudioFocusState::Ducking => {
-                if self.output.is_paused() {
-                    self.fade.fade_in_at_rate(self.output.output_sample_rate());
-                    self.output.set_paused(false);
-                }
-            }
-            AudioFocusState::PausedByLifecycle | AudioFocusState::Lost => unreachable!(),
         }
 
         let start_flush_gen = self.output.ring().flush_generation();
+        let norm = self.normalisation_factor();
+        let vol = self.volume();
+        let full_scale = (1.0 / vol.max(1e-4)).min(1e4);
+        let src_rate = self.output.source_sample_rate();
 
         self.output.scratch_in_f32.clear();
-        self.output
-            .scratch_in_f32
-            .extend(samples.iter().map(|&s| s as f32));
-        self.eq.process_f32(&mut self.output.scratch_in_f32);
+        if (norm - 1.0).abs() > 1e-6 {
+            self.output
+                .scratch_in_f32
+                .extend(samples.iter().map(|&s| (s as f32) * norm));
+        } else {
+            self.output
+                .scratch_in_f32
+                .extend(samples.iter().map(|&s| s as f32));
+        }
 
-        // Post-EQ, pre-limiter tap (non-blocking, matching upstream `src/vis.rs`).
+        // Upstream ordering: EQ -> Limiter(full_scale = 1/vol) -> VolumeRamp -> Tap -> Resampler.
+        self.eq.process_f32(&mut self.output.scratch_in_f32);
+        self.limiter
+            .process_f32(&mut self.output.scratch_in_f32, full_scale);
+
+        for frame in self
+            .output
+            .scratch_in_f32
+            .as_chunks_mut::<WEBOS_CHANNELS>()
+            .0
+        {
+            let gain = self.volume_ramp.next_gain(vol, src_rate);
+            frame[0] *= gain;
+            frame[1] *= gain;
+        }
+
         if let Some(tap) = &self.output.tap {
             tap.push_stereo_f32(&self.output.scratch_in_f32, 1.0);
         }
-
-        self.limiter
-            .process_f32(&mut self.output.scratch_in_f32, 1.0);
 
         self.output.scratch_f32.clear();
         if let Some(resampler) = &mut self.output.resampler {
@@ -2211,8 +2721,15 @@ impl Sink for WebOsAudioSink {
         }
 
         let flushed = self.output.wait_for_backpressure(start_flush_gen);
-        if flushed || self.output.is_paused() {
+        if flushed || self.output.is_paused() || self.output.is_user_paused() {
             return Ok(());
+        }
+        if self.output.is_stalled() && !self.output.headless {
+            if let Err(err) = self.output.try_reopen() {
+                return Err(SinkError::OnWrite(format!(
+                    "audio output stalled and failed to reopen: {err}"
+                )));
+            }
         }
 
         self.output.ring().push_s16(&self.output.scratch_i16);
@@ -2476,12 +2993,8 @@ mod tests {
 
         sink.stop().expect("sink stop");
         let stopped = sink.telemetry();
-        // Track-transition stop() soft-flushes without pausing the SDL2 hardware device
-        // so rapid Next/Previous never destabilizes webOS 3.5 audiod.
-        assert!(!stopped.paused);
-        sink.output().stop_and_flush();
-        assert!(sink.telemetry().paused);
-        assert_eq!(sink.telemetry().focus_state, AudioFocusState::Idle);
+        assert!(stopped.paused);
+        assert_eq!(stopped.focus_state, AudioFocusState::Idle);
         assert_eq!(stopped.ring_buffered_ms, 0);
         assert!(sink.output().ring().is_empty());
         assert_eq!(stopped.flush_generation, 1);

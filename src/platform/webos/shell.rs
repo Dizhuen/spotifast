@@ -110,15 +110,68 @@ fn count_mesh_stats(primitives: &[egui::ClippedPrimitive]) -> (u32, u32, u32) {
     (draw_calls, vertices, triangles)
 }
 
+/// Audio lifecycle events emitted by [`ShellRuntime`] for integration with the
+/// playback bridge (`live_bridge.rs`) and audio focus controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioLifecycleHookEvent {
+    PauseForBackground,
+    ResumeFromForeground,
+    ReleaseFocus,
+}
+
+/// Callback invoked when the webOS shell transitions between foreground,
+/// background/minimized, or shutdown states affecting audio focus.
+pub type AudioLifecycleHook = Arc<dyn Fn(AudioLifecycleHookEvent) + Send + Sync>;
+
+/// Forwards audio-related [`LifecycleAction`]s to an optional [`AudioLifecycleHook`].
+pub fn forward_audio_lifecycle_actions(
+    actions: &[LifecycleAction],
+    hook: Option<&AudioLifecycleHook>,
+) {
+    for action in actions {
+        match action {
+            LifecycleAction::PauseAudioForBackground => {
+                log_server::push_log("INFO", "webOS lifecycle: pausing audio for background");
+                if let Some(cb) = hook {
+                    cb(AudioLifecycleHookEvent::PauseForBackground);
+                }
+            }
+            LifecycleAction::ResumeAudioFromForeground => {
+                log_server::push_log("INFO", "webOS lifecycle: resuming audio from foreground");
+                if let Some(cb) = hook {
+                    cb(AudioLifecycleHookEvent::ResumeFromForeground);
+                }
+            }
+            LifecycleAction::ReleaseAudioFocus => {
+                log_server::push_log("INFO", "webOS lifecycle: releasing audio focus");
+                if let Some(cb) = hook {
+                    cb(AudioLifecycleHookEvent::ReleaseFocus);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Entrypoint for the LG webOS 3.5 fullscreen `egui_glow` shell.
 pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
+    run_webos_with_audio_hook(None)
+}
+
+/// Entrypoint for the LG webOS 3.5 fullscreen `egui_glow` shell with an
+/// audio lifecycle / audio-focus hook for background pause & foreground resume.
+pub fn run_webos_with_audio_hook(
+    audio_hook: Option<AudioLifecycleHook>,
+) -> Result<(), Box<dyn std::error::Error>> {
     configure_webos_wayland_env();
     log_server::start();
     install_termination_signal_handlers();
     log_server::set_checkpoint(0);
     log_server::set_status("initializing_sdl2");
 
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_webos_inner)) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        run_webos_inner(audio_hook)
+    })) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => {
             log_server::set_fatal_error(err.to_string());
@@ -205,6 +258,7 @@ struct ShellRuntime<'a> {
     power: &'a WebOsPower,
     lifecycle: &'a mut LifecycleController,
     pacer: &'a mut FramePacer,
+    audio_hook: Option<&'a AudioLifecycleHook>,
 }
 
 fn dispatch_lifecycle_event(rt: &mut ShellRuntime<'_>, event: LifecycleEvent) {
@@ -222,6 +276,24 @@ fn dispatch_lifecycle_actions(rt: &mut ShellRuntime<'_>, actions: Vec<LifecycleA
                 log_server::push_log("INFO", "webOS lifecycle: rendering resumed");
                 if force_full_repaint {
                     rt.pacer.mark_dirty();
+                }
+            }
+            LifecycleAction::PauseAudioForBackground => {
+                log_server::push_log("INFO", "webOS lifecycle: pausing audio for background");
+                if let Some(cb) = rt.audio_hook {
+                    cb(AudioLifecycleHookEvent::PauseForBackground);
+                }
+            }
+            LifecycleAction::ResumeAudioFromForeground => {
+                log_server::push_log("INFO", "webOS lifecycle: resuming audio from foreground");
+                if let Some(cb) = rt.audio_hook {
+                    cb(AudioLifecycleHookEvent::ResumeFromForeground);
+                }
+            }
+            LifecycleAction::ReleaseAudioFocus => {
+                log_server::push_log("INFO", "webOS lifecycle: releasing audio focus");
+                if let Some(cb) = rt.audio_hook {
+                    cb(AudioLifecycleHookEvent::ReleaseFocus);
                 }
             }
             LifecycleAction::TrimMemoryCaches => {
@@ -303,7 +375,9 @@ fn dispatch_lifecycle_actions(rt: &mut ShellRuntime<'_>, actions: Vec<LifecycleA
     }
 }
 
-fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
+fn run_webos_inner(
+    mut audio_hook: Option<AudioLifecycleHook>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut window = WebOsWindow::open().map_err(std::io::Error::other)?;
     let mut vram_tracker = VramShutdownTracker::new();
     vram_tracker.mark_sdl_initialized();
@@ -420,6 +494,21 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                     }),
                 };
                 let bridge = WebOsLiveBridge::start(http_live, cache_dir, fetcher, Some(on_change));
+                if audio_hook.is_none() {
+                    let tx = bridge.command_sender();
+                    audio_hook = Some(Arc::new(move |ev| {
+                        let cmd = match ev {
+                            AudioLifecycleHookEvent::PauseForBackground => {
+                                LiveCommand::PauseForBackground
+                            }
+                            AudioLifecycleHookEvent::ResumeFromForeground => {
+                                LiveCommand::ResumeFromForeground
+                            }
+                            AudioLifecycleHookEvent::ReleaseFocus => LiveCommand::ReleaseAudioFocus,
+                        };
+                        let _ = tx.send(cmd);
+                    }));
+                }
                 if tv_ui.auth_snapshot.can_sign_out() {
                     bridge.send(LiveCommand::RefreshAll {
                         account_id: tv_ui.auth_snapshot.account_id.clone(),
@@ -448,6 +537,7 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                 power: &power,
                 lifecycle: &mut lifecycle,
                 pacer: &mut pacer,
+                audio_hook: audio_hook.as_ref(),
             };
             dispatch_lifecycle_event(&mut rt, LifecycleEvent::TerminateRequested);
             break;
@@ -674,6 +764,7 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                 power: &power,
                 lifecycle: &mut lifecycle,
                 pacer: &mut pacer,
+                audio_hook: audio_hook.as_ref(),
             };
             for l_ev in pending_lifecycle_events {
                 dispatch_lifecycle_event(&mut rt, l_ev);
@@ -874,6 +965,7 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                 power: &power,
                 lifecycle: &mut lifecycle,
                 pacer: &mut pacer,
+                audio_hook: audio_hook.as_ref(),
             };
             dispatch_lifecycle_event(
                 &mut rt,
@@ -940,6 +1032,7 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                 power: &power,
                 lifecycle: &mut lifecycle,
                 pacer: &mut pacer,
+                audio_hook: audio_hook.as_ref(),
             };
             dispatch_lifecycle_event(&mut rt, LifecycleEvent::TerminateRequested);
         }

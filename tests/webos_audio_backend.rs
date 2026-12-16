@@ -11,8 +11,14 @@ use librespot_playback::convert::Converter;
 use librespot_playback::decoder::AudioPacket;
 use spotifast::eq;
 use spotifast::platform::webos::audio::{
-    AudioFocusState, AudioRingBuffer, AudioTap, DUCKING_GAIN, QUEUE_AHEAD_SAMPLES,
-    SOURCE_SAMPLE_RATE, TransportFade, WEBOS_SAMPLE_RATE, WebOsAudioOutput, WebOsAudioSink,
+    AudioFocusState, AudioRingBuffer, AudioTap, DUCKING_GAIN, LunaAudioFocusHook,
+    MIN_BUFFER_SAMPLES, QUEUE_AHEAD_SAMPLES, RtAudioState, SOURCE_SAMPLE_RATE, TransportFade,
+    WEBOS_SAMPLE_RATE, WebOsAudioFocusHook, WebOsAudioOutput, WebOsAudioSink,
+    fill_sdl_audio_stream, validate_obtained_spec,
+};
+use spotifast::platform::webos::lifecycle::{LifecycleAction, LifecycleController, LifecycleEvent};
+use spotifast::platform::webos::shell::{
+    AudioLifecycleHook, AudioLifecycleHookEvent, forward_audio_lifecycle_actions,
 };
 
 #[test]
@@ -635,4 +641,295 @@ fn stop_then_start_ramps_smoothly_from_zero_without_snapping_to_full() {
         "fade snapped to Full after stop() -> start(): first_nonzero={}, steady={peak_steady}",
         left[first_nonzero_idx]
     );
+}
+
+#[test]
+fn stop_and_user_pause_ramp_rt_fade_and_pause_device() {
+    let output = WebOsAudioOutput::headless();
+    let mut sink = WebOsAudioSink::with_output(output, eq::shared());
+    let mut converter = Converter::new(None);
+
+    sink.start().expect("start");
+    assert!(!sink.output().is_paused());
+    assert_eq!(sink.output().rt_state().transport_fade.target_gain(), 1.0);
+
+    sink.write(
+        AudioPacket::Samples(vec![0.4_f64; 2048 * 2]),
+        &mut converter,
+    )
+    .expect("write");
+
+    sink.stop().expect("stop");
+    assert!(sink.output().is_paused());
+    assert_eq!(sink.output().rt_state().transport_fade.target_gain(), 0.0);
+    assert_eq!(sink.focus_state(), AudioFocusState::Idle);
+    assert!(sink.output().ring().is_empty());
+
+    sink.start().expect("restart");
+    assert!(!sink.output().is_paused());
+    assert_eq!(sink.output().rt_state().transport_fade.target_gain(), 1.0);
+
+    sink.user_pause();
+    assert!(sink.output().is_paused());
+    assert!(sink.output().is_user_paused());
+    assert_eq!(sink.output().rt_state().transport_fade.target_gain(), 0.0);
+
+    sink.user_resume();
+    assert!(!sink.output().is_paused());
+    assert!(!sink.output().is_user_paused());
+    assert_eq!(sink.output().rt_state().transport_fade.target_gain(), 1.0);
+}
+
+#[test]
+fn unaligned_sdl_audio_callback_stream_writes_safely() {
+    let ring = AudioRingBuffer::with_capacity(1024);
+    let rt = RtAudioState::new(WEBOS_SAMPLE_RATE);
+    rt.transport_fade.set_immediate(1.0);
+    rt.ducking_gain.set_immediate(1.0);
+
+    let samples: Vec<i16> = (0..128).map(|i| (i as i16) * 100 - 6_400).collect();
+    assert_eq!(ring.push_s16(&samples), 128);
+
+    // Intentionally offset by 1 byte to force odd alignment for `*mut u8`.
+    let mut backing = vec![0xAA_u8; 128 * 2 + 3];
+    let unaligned_ptr = unsafe { backing.as_mut_ptr().add(1) };
+    assert_ne!((unaligned_ptr as usize) % std::mem::align_of::<i16>(), 0);
+
+    unsafe {
+        fill_sdl_audio_stream(
+            &ring,
+            &rt,
+            false,
+            unaligned_ptr,
+            (128 * 2 + 1) as libc::c_int,
+        );
+    }
+
+    for (i, expected) in samples.iter().enumerate() {
+        let off = 1 + i * 2;
+        let got = i16::from_ne_bytes([backing[off], backing[off + 1]]);
+        assert_eq!(got, *expected, "unaligned mismatch at sample {i}");
+    }
+    // Trailing odd byte must be zeroed cleanly.
+    assert_eq!(backing[1 + 128 * 2], 0);
+
+    // Shutting down must zero the unaligned buffer.
+    unsafe {
+        fill_sdl_audio_stream(&ring, &rt, true, unaligned_ptr, (128 * 2) as libc::c_int);
+    }
+    assert!(backing[1..1 + 128 * 2].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn atomic_flush_preserves_post_seek_samples_pushed_before_consumer_drains() {
+    let ring = AudioRingBuffer::with_capacity(4096);
+
+    // Push pre-seek samples.
+    assert_eq!(ring.push_s16(&[-11_111_i16; 512]), 512);
+    assert_eq!(ring.len(), 512);
+
+    // Request flush, then immediately push post-seek samples BEFORE consumer runs!
+    let gen1 = ring.request_flush();
+    assert_eq!(gen1, 1);
+    assert_eq!(ring.len(), 0);
+
+    assert_eq!(ring.push_s16(&[9_999_i16; 256]), 256);
+    assert_eq!(
+        ring.len(),
+        256,
+        "post-seek samples must be visible in len()"
+    );
+
+    // Consumer drains: pre-seek samples are discarded, post-seek samples MUST survive!
+    let mut out = vec![0_i16; 256];
+    ring.drain_into(&mut out);
+    assert_eq!(ring.consumed_flush_generation(), 1);
+    assert!(
+        out.iter().all(|&s| s == 9_999),
+        "post-seek samples were wiped by flush!"
+    );
+    assert!(ring.is_empty());
+}
+
+#[test]
+fn underrun_applies_fade_out_tail_and_fade_in_recovery() {
+    let ring = AudioRingBuffer::with_capacity(4096);
+    let rt = RtAudioState::new(WEBOS_SAMPLE_RATE);
+    rt.transport_fade.set_immediate(1.0);
+    rt.ducking_gain.set_immediate(1.0);
+
+    // Push 128 stereo frames of constant 20_000, then drain 256 stereo frames -> partial underrun.
+    assert_eq!(ring.push_s16(&[20_000_i16; 128 * 2]), 128 * 2);
+    let mut out = vec![0_i16; 256 * 2];
+    ring.drain_into_with_rt(&mut out, &rt);
+    assert!(rt.is_in_underrun());
+    // Frame 0..64 should be ~20_000, tail frames 64..128 should ramp smoothly down to 0.
+    assert_eq!(out[0], 20_000);
+    assert_eq!(
+        out[127 * 2],
+        0,
+        "final frame before underrun silence must reach 0"
+    );
+    assert!(out[100 * 2] > 0 && out[100 * 2] < 20_000);
+
+    // Push 256 stereo frames of 20_000 and drain -> recovery fade-in over first 64 frames.
+    assert_eq!(ring.push_s16(&[20_000_i16; 256 * 2]), 256 * 2);
+    let mut rec = vec![0_i16; 256 * 2];
+    ring.drain_into_with_rt(&mut rec, &rt);
+    assert!(!rt.is_in_underrun());
+    assert!(
+        rec[0] > 0 && rec[0] < 1_000,
+        "recovery must fade in smoothly, got {}",
+        rec[0]
+    );
+    assert_eq!(rec[200 * 2], 20_000);
+}
+
+#[test]
+fn dynamic_source_sample_rate_rebuilds_eq_coefficients() {
+    let shared_eq = eq::shared();
+    {
+        let mut cfg = shared_eq.lock().unwrap();
+        cfg.on = true;
+        cfg.bands_db[4] = 12.0; // 1 kHz +12 dB
+    }
+    let output = WebOsAudioOutput::headless();
+    let mut sink = WebOsAudioSink::with_output(output, shared_eq);
+    let mut converter = Converter::new(None);
+    sink.start().expect("start");
+    assert!(sink.set_source_sample_rate(96_000));
+
+    // Generate 0.1s of 1 kHz sine at 96 kHz, low enough amplitude (0.1) to avoid limiter.
+    let frames = 9_600usize;
+    let samples: Vec<f64> = (0..frames)
+        .flat_map(|i| {
+            let s = 0.1 * (TAU * 1_000.0 * i as f64 / 96_000.0).sin();
+            [s, s]
+        })
+        .collect();
+    sink.write(AudioPacket::Samples(samples), &mut converter)
+        .expect("write 96kHz");
+
+    let buffered = sink.output().ring().len();
+    let mut out = vec![0_i16; buffered];
+    sink.output().ring().drain_into(&mut out);
+    // Skip initial fade-in & limiter lookahead and measure peak of boosted 1 kHz tone.
+    let peak = out[buffered / 2..]
+        .iter()
+        .map(|&s| i32::from(s).abs())
+        .max()
+        .unwrap_or(0);
+    // Unboosted 0.1 amplitude = ~3276; +12 dB (4x) = ~13100.
+    assert!(
+        peak > 9_000,
+        "expected 1 kHz EQ boost at 96 kHz (>9000), got peak={peak}"
+    );
+}
+
+#[test]
+fn volume_ramp_normalisation_factor_and_limiter_ordering() {
+    let tap = AudioTap::new();
+    let output = WebOsAudioOutput::headless();
+    let mut sink = WebOsAudioSink::with_output(output, eq::shared())
+        .with_tap(Arc::clone(&tap))
+        .with_normalisation_factor(0.5)
+        .with_volume(0.25);
+    let mut converter = Converter::new(None);
+    sink.start().expect("start");
+    assert!(sink.set_source_sample_rate(WEBOS_SAMPLE_RATE));
+
+    // Feed 0.1s (4800 frames) at 0.8 amplitude:
+    // norm=0.5 -> 0.4; volume ramps from 1.0 -> 0.25 over 30ms (1440 frames) -> tail is 0.4 * 0.25 = 0.1.
+    let samples = vec![0.8_f64; 4800 * 2];
+    sink.write(AudioPacket::Samples(samples), &mut converter)
+        .expect("write");
+
+    let win = tap.window(64, 0);
+    let tail_tap = win[63];
+    assert!(
+        (tail_tap - 0.1).abs() < 0.02,
+        "expected tap to receive scaled signal (~0.1), got {tail_tap}"
+    );
+}
+
+#[test]
+fn clock_sync_stall_detection_and_min_quantum_validation() {
+    // Quantum < MIN_BUFFER_SAMPLES (512) must be rejected.
+    assert!(validate_obtained_spec(48_000, 2, 1024, 48_000, 0x8010, 2, 256).is_err());
+    assert!(validate_obtained_spec(48_000, 2, 1024, 48_000, 0x8010, 2, MIN_BUFFER_SAMPLES).is_ok());
+
+    let output = WebOsAudioOutput::headless();
+    output.acquire_focus();
+    let filler = vec![100_i16; QUEUE_AHEAD_SAMPLES + 1024];
+    assert_eq!(output.ring().push_s16(&filler), filler.len());
+    assert!(output.ring_buffered_ms() > 200);
+    assert_eq!(output.played_frames(), 0);
+    assert_eq!(output.played_position_ms(), 0);
+
+    // No consumer drains -> wait_for_backpressure detects stall after timeout.
+    let flush_gen = output.ring().flush_generation();
+    let flushed = output.wait_for_backpressure(flush_gen);
+    assert!(!flushed);
+    assert!(output.is_stalled());
+    assert_eq!(output.stall_count(), 1);
+}
+
+#[test]
+fn lifecycle_audio_actions_shell_hook_and_luna_probe() {
+    let mut ctrl = LifecycleController::new(1280, 720);
+    let bg_actions = ctrl.handle_event(LifecycleEvent::WindowMinimized);
+    assert!(bg_actions.contains(&LifecycleAction::PauseAudioForBackground));
+
+    let fg_actions = ctrl.handle_event(LifecycleEvent::WindowRestored);
+    assert!(fg_actions.contains(&LifecycleAction::ResumeAudioFromForeground));
+
+    let term_actions = ctrl.handle_event(LifecycleEvent::TerminateRequested);
+    assert!(term_actions.contains(&LifecycleAction::ReleaseAudioFocus));
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    let hook: AudioLifecycleHook = Arc::new(move |ev| {
+        seen_cb.lock().unwrap().push(ev);
+    });
+    forward_audio_lifecycle_actions(&bg_actions, Some(&hook));
+    forward_audio_lifecycle_actions(&fg_actions, Some(&hook));
+    forward_audio_lifecycle_actions(&term_actions, Some(&hook));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            AudioLifecycleHookEvent::PauseForBackground,
+            AudioLifecycleHookEvent::ResumeFromForeground,
+            AudioLifecycleHookEvent::ReleaseFocus,
+        ]
+    );
+
+    // Luna probe must never panic on non-webOS Linux.
+    let luna = LunaAudioFocusHook::probe();
+    let _ = luna.is_luna_available();
+
+    struct CountingHook(Arc<std::sync::atomic::AtomicUsize>);
+    impl WebOsAudioFocusHook for CountingHook {
+        fn on_acquire(&self) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        fn on_release(&self) {
+            self.0.fetch_add(10, Ordering::Relaxed);
+        }
+        fn on_background(&self) {
+            self.0.fetch_add(100, Ordering::Relaxed);
+        }
+        fn on_foreground(&self) {
+            self.0.fetch_add(1000, Ordering::Relaxed);
+        }
+    }
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let output = WebOsAudioOutput::headless();
+    let mut sink = WebOsAudioSink::with_output(output, eq::shared())
+        .with_focus_hook(Arc::new(CountingHook(Arc::clone(&counter))));
+    sink.start().expect("start");
+    sink.on_lifecycle_background();
+    let _ = sink.on_lifecycle_foreground();
+    sink.stop().expect("stop");
+    assert!(counter.load(Ordering::Relaxed) >= 1111);
 }

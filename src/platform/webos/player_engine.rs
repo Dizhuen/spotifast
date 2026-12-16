@@ -19,14 +19,14 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use librespot_connect::{
-    ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlayingTrack,
-    Spirc,
+    ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions, Options,
+    PlaybackSnapshot, PlayingTrack, Spirc,
 };
 use librespot_core::{
     SpotifyUri,
@@ -41,7 +41,7 @@ use librespot_playback::{
     config::{Bitrate, NormalisationMethod, NormalisationType, PlayerConfig, VolumeCtrl},
     convert::Converter,
     decoder::AudioPacket,
-    mixer::{self, Mixer, MixerConfig},
+    mixer::{self, Mixer, MixerConfig, NoOpVolume, VolumeGetter},
     player::{Player, PlayerEvent},
 };
 use serde::{Deserialize, Serialize};
@@ -50,8 +50,9 @@ use tokio::sync::mpsc;
 
 use crate::eq::{self, SharedEq};
 use crate::platform::webos::audio::{
-    AudioErrorHook, AudioRingBuffer, WebOsAudioOutput, WebOsAudioSink,
+    AudioErrorHook, AudioFocusController, AudioRingBuffer, WebOsAudioOutput, WebOsAudioSink,
 };
+use crate::platform::webos::storage_cache::{AudioCacheManager, EvictionReport};
 
 /// Upstream engine error message when Spotify refuses an audio decryption key.
 pub const AUDIO_KEY_REFUSED: &str = "Spotify refused the audio key. Try again later";
@@ -66,7 +67,22 @@ pub const DEFAULT_VOLUME_STEPS: u16 = 64;
 pub const POSITION_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Valid Spotify Soloist quality enumeration levels (matches upstream `soloist::quality::LEVELS`).
-pub const SOLOIST_QUALITY_LEVELS: [u8; 4] = [2, 3, 4, 5];
+pub const SOLOIST_QUALITY_LEVELS: [u8; 4] = crate::soloist::quality::LEVELS;
+
+/// Maximum quiet duration while playing/loading before the stall watchdog triggers (upstream: 7s).
+pub const STALL_AFTER: Duration = Duration::from_secs(7);
+
+/// Interrupt fade duration applied on manual skip/load (upstream: 50ms).
+pub const INTERRUPT_FADE: Duration = Duration::from_millis(50);
+
+/// Default debounce window for coalescing rapid remote-control seek events.
+pub const DEFAULT_SEEK_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Initial exponential backoff delay for automatic reconnect.
+pub const RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Maximum exponential backoff delay for automatic reconnect.
+pub const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Callback notified whenever [`LocalState`] changes from the async event loop.
 pub type StateNotify = Arc<dyn Fn(LocalState) + Send + Sync>;
@@ -185,34 +201,70 @@ pub enum PlaybackBackend {
 }
 
 /// Configuration for [`WebOsPlaybackEngine`], matching upstream `src/player.rs`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EngineConfig {
     pub device_name: String,
     pub bitrate_kbps: u16,
     pub normalisation: bool,
+    pub normalisation_type: NormalisationType,
+    pub normalisation_method: NormalisationMethod,
+    pub normalisation_pregain_db: f64,
     pub autoplay: bool,
     pub gapless: bool,
     pub audio_cache_dir: Option<PathBuf>,
     pub audio_cache_limit: Option<u64>,
     pub local_files: Option<PathBuf>,
+    pub extra_local_file_dirs: Vec<PathBuf>,
+    pub storage_cache: Option<Arc<Mutex<AudioCacheManager>>>,
     pub initial_volume: u16,
     pub volume_dir: Option<PathBuf>,
+    pub seek_debounce: Duration,
     pub eq: SharedEq,
+}
+
+impl fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("device_name", &self.device_name)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("normalisation", &self.normalisation)
+            .field("normalisation_type", &self.normalisation_type)
+            .field("normalisation_method", &self.normalisation_method)
+            .field("normalisation_pregain_db", &self.normalisation_pregain_db)
+            .field("autoplay", &self.autoplay)
+            .field("gapless", &self.gapless)
+            .field("audio_cache_dir", &self.audio_cache_dir)
+            .field("audio_cache_limit", &self.audio_cache_limit)
+            .field("local_files", &self.local_files)
+            .field("extra_local_file_dirs", &self.extra_local_file_dirs)
+            .field("has_storage_cache", &self.storage_cache.is_some())
+            .field("initial_volume", &self.initial_volume)
+            .field("volume_dir", &self.volume_dir)
+            .field("seek_debounce", &self.seek_debounce)
+            .finish()
+    }
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
+        let defaults = PlayerConfig::default();
         Self {
             device_name: DEFAULT_DEVICE_NAME.to_string(),
             bitrate_kbps: 320,
             normalisation: true,
+            normalisation_type: NormalisationType::Auto,
+            normalisation_method: NormalisationMethod::Dynamic,
+            normalisation_pregain_db: defaults.normalisation_pregain_db,
             autoplay: true,
             gapless: true,
             audio_cache_dir: None,
             audio_cache_limit: None,
             local_files: None,
+            extra_local_file_dirs: Vec::new(),
+            storage_cache: None,
             initial_volume: u16::MAX / 2,
             volume_dir: None,
+            seek_debounce: DEFAULT_SEEK_DEBOUNCE,
             eq: eq::shared(),
         }
     }
@@ -230,9 +282,41 @@ impl EngineConfig {
         map_bitrate(self.bitrate_kbps)
     }
 
-    /// Opens `librespot_core::cache::Cache` with in-memory credentials, matching
-    /// upstream `src/player.rs`.
+    /// Collects all configured local-file directories (`local_files` + `extra_local_file_dirs`).
+    pub fn local_file_directories(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self.local_files.iter().cloned().collect();
+        for dir in &self.extra_local_file_dirs {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
+    }
+
+    /// Attaches additional local-file scan directories for `librespot` local playback.
+    pub fn with_local_files_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.extra_local_file_dirs = dirs;
+        self
+    }
+
+    /// Attaches a quota-managed [`AudioCacheManager`] from `storage_cache.rs`.
+    pub fn with_storage_cache(mut self, manager: Arc<Mutex<AudioCacheManager>>) -> Self {
+        self.storage_cache = Some(manager);
+        self
+    }
+
+    /// Opens `librespot_core::cache::Cache` with in-memory credentials, preferring
+    /// any attached [`AudioCacheManager`] and falling back to [`Cache::new`].
     pub fn open_cache(&self) -> Result<Cache> {
+        if let Some(manager) = &self.storage_cache {
+            let guard = lock_unpoisoned(manager);
+            if let Some(cache) = guard
+                .make_librespot_cache()
+                .context("unable to open quota-managed webOS playback cache")?
+            {
+                return Ok(cache.with_memory_credentials());
+            }
+        }
         Cache::new(
             None,
             self.volume_dir.as_deref(),
@@ -244,7 +328,7 @@ impl EngineConfig {
     }
 
     /// Constructs `librespot`'s [`PlayerConfig`] with exact upstream defaults
-    /// and normalization parameters.
+    /// and configured ReplayGain / normalization parameters.
     pub fn build_player_config(
         &self,
         normalisation_report: Option<Arc<AtomicU64>>,
@@ -255,15 +339,15 @@ impl EngineConfig {
             gapless: self.gapless,
             passthrough: false,
             normalisation: self.normalisation,
-            normalisation_type: NormalisationType::Auto,
-            normalisation_method: NormalisationMethod::Dynamic,
+            normalisation_type: self.normalisation_type,
+            normalisation_method: self.normalisation_method,
             normalisation_report,
-            normalisation_pregain_db: defaults.normalisation_pregain_db,
+            normalisation_pregain_db: self.normalisation_pregain_db,
             normalisation_threshold_dbfs: defaults.normalisation_threshold_dbfs,
             normalisation_attack_cf: defaults.normalisation_attack_cf,
             normalisation_release_cf: defaults.normalisation_release_cf,
             normalisation_knee_db: defaults.normalisation_knee_db,
-            local_file_directories: self.local_files.iter().cloned().collect(),
+            local_file_directories: self.local_file_directories(),
             position_update_interval: Some(POSITION_UPDATE_INTERVAL),
             ..defaults
         }
@@ -378,16 +462,21 @@ pub struct LocalState {
     pub repeat_context: bool,
     pub bitrate_kbps: u16,
     pub normalisation_enabled: bool,
+    pub normalisation_type: NormalisationType,
+    pub normalisation_method: NormalisationMethod,
+    pub normalisation_pregain_db: f64,
     pub gapless_enabled: bool,
     pub preloaded_uri: Option<String>,
     pub session_connected: bool,
     pub username: String,
     pub active_client: String,
+    pub active_device_id: Option<String>,
     pub autoplay_enabled: bool,
     pub filter_explicit_content: bool,
     pub play_request_id: Option<u64>,
     pub last_error: Option<String>,
     pub is_local_track: bool,
+    pub stalled: bool,
     pub active_backend: PlaybackBackend,
     pub track_sequence: u64,
     pub seek_sequence: u64,
@@ -396,6 +485,7 @@ pub struct LocalState {
 
 impl Default for LocalState {
     fn default() -> Self {
+        let defaults = PlayerConfig::default();
         Self {
             playback: Playback::Stopped,
             playing: false,
@@ -414,16 +504,21 @@ impl Default for LocalState {
             repeat_context: false,
             bitrate_kbps: 320,
             normalisation_enabled: true,
+            normalisation_type: NormalisationType::Auto,
+            normalisation_method: NormalisationMethod::Dynamic,
+            normalisation_pregain_db: defaults.normalisation_pregain_db,
             gapless_enabled: true,
             preloaded_uri: None,
             session_connected: false,
             username: String::new(),
             active_client: String::new(),
+            active_device_id: None,
             autoplay_enabled: true,
             filter_explicit_content: false,
             play_request_id: None,
             last_error: None,
             is_local_track: false,
+            stalled: false,
             active_backend: PlaybackBackend::Librespot,
             track_sequence: 0,
             seek_sequence: 0,
@@ -438,6 +533,9 @@ impl LocalState {
             volume: config.initial_volume,
             bitrate_kbps: canonical_bitrate_kbps(config.bitrate_kbps),
             normalisation_enabled: config.normalisation,
+            normalisation_type: config.normalisation_type,
+            normalisation_method: config.normalisation_method,
+            normalisation_pregain_db: config.normalisation_pregain_db,
             gapless_enabled: config.gapless,
             autoplay_enabled: config.autoplay,
             active_backend: PlaybackBackend::Librespot,
@@ -1104,7 +1202,7 @@ impl GaplessQueueController {
 }
 
 /// Playback commands accepted by [`WebOsPlaybackEngine`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PlaybackCommand {
     Play,
     Pause,
@@ -1112,6 +1210,8 @@ pub enum PlaybackCommand {
     Next,
     Previous,
     Seek(u32),
+    SeekCoalesced(u32),
+    FlushPendingSeek,
     SetVolume(u16),
     SetShuffle(bool),
     SetRepeat(RepeatMode),
@@ -1134,7 +1234,15 @@ pub enum PlaybackCommand {
     PreloadNext(String),
     UpdateBitrate(u16),
     SetNormalisation(bool),
+    SetNormalisationType(NormalisationType),
+    SetNormalisationMethod(NormalisationMethod),
+    SetNormalisationPregainDb(f64),
     SetGapless(bool),
+    PauseForBackground,
+    ResumeFromForeground,
+    DuckAudio,
+    UnduckAudio,
+    ReleaseFocus,
     Disconnect,
     Reconnect,
 }
@@ -1175,16 +1283,49 @@ pub struct InterruptedPlayback {
 // ---------------------------------------------------------------------------
 
 /// Lock-free bridge connecting [`WebOsPlaybackEngine`] lifecycle decisions to
-/// [`WebOsAudioSink::mark_track_boundary`] and [`WebOsAudioSink::flush_for_seek`].
-#[derive(Default)]
+/// [`WebOsAudioSink::mark_track_boundary`], [`WebOsAudioSink::flush_for_seek`],
+/// output-stage volume/normalisation, audio focus, and `AudioControl::interrupt()`
+/// write-gating.
 pub struct SinkBridge {
     ring: Mutex<Option<AudioRingBuffer>>,
+    focus: Mutex<Option<Arc<AudioFocusController>>>,
+    volume_getter: Mutex<Option<Box<dyn VolumeGetter + Send>>>,
+    volume: AtomicU16,
+    normalisation_factor: Mutex<Arc<AtomicU64>>,
+    waiting_for_track: AtomicBool,
     pending_seek_flush: AtomicBool,
     pending_track_boundaries: AtomicU64,
     requested_seek_flushes: AtomicU64,
     requested_track_boundaries: AtomicU64,
     applied_seek_flushes: AtomicU64,
     applied_track_boundaries: AtomicU64,
+    discarded_packets: AtomicU64,
+    background_paused: AtomicBool,
+    ducked: AtomicBool,
+    focus_released: AtomicBool,
+}
+
+impl Default for SinkBridge {
+    fn default() -> Self {
+        Self {
+            ring: Mutex::new(None),
+            focus: Mutex::new(None),
+            volume_getter: Mutex::new(None),
+            volume: AtomicU16::new(u16::MAX / 2),
+            normalisation_factor: Mutex::new(Arc::new(AtomicU64::new(1.0_f64.to_bits()))),
+            waiting_for_track: AtomicBool::new(false),
+            pending_seek_flush: AtomicBool::new(false),
+            pending_track_boundaries: AtomicU64::new(0),
+            requested_seek_flushes: AtomicU64::new(0),
+            requested_track_boundaries: AtomicU64::new(0),
+            applied_seek_flushes: AtomicU64::new(0),
+            applied_track_boundaries: AtomicU64::new(0),
+            discarded_packets: AtomicU64::new(0),
+            background_paused: AtomicBool::new(false),
+            ducked: AtomicBool::new(false),
+            focus_released: AtomicBool::new(false),
+        }
+    }
 }
 
 impl SinkBridge {
@@ -1194,6 +1335,71 @@ impl SinkBridge {
 
     fn bind_ring(&self, ring: AudioRingBuffer) {
         *lock_unpoisoned(&self.ring) = Some(ring);
+    }
+
+    fn bind_focus(&self, focus: Arc<AudioFocusController>) {
+        *lock_unpoisoned(&self.focus) = Some(focus);
+    }
+
+    /// Binds the `SoftMixer`'s [`VolumeGetter`] so volume changes apply at the
+    /// output stage with zero decoder-buffer lag (matching `NoOpVolume` in `Player::new`).
+    pub fn bind_volume_getter(&self, getter: Box<dyn VolumeGetter + Send>) {
+        *lock_unpoisoned(&self.volume_getter) = Some(getter);
+    }
+
+    /// Shares the engine's live `normalisation_factor` atomic with the sink bridge.
+    pub fn bind_normalisation_factor(&self, factor: Arc<AtomicU64>) {
+        *lock_unpoisoned(&self.normalisation_factor) = factor;
+    }
+
+    pub fn set_volume(&self, volume: u16) {
+        self.volume.store(volume, Ordering::Relaxed);
+    }
+
+    pub fn volume(&self) -> u16 {
+        self.volume.load(Ordering::Relaxed)
+    }
+
+    pub fn normalisation_factor(&self) -> f64 {
+        let arc = lock_unpoisoned(&self.normalisation_factor);
+        f64::from_bits(arc.load(Ordering::Relaxed))
+    }
+
+    /// Returns the output-stage attenuation factor (`0.0..=1.0`) from the bound
+    /// `SoftMixer` [`VolumeGetter`], falling back to the cached `volume` `u16`.
+    pub fn output_attenuation(&self) -> f64 {
+        if let Some(getter) = lock_unpoisoned(&self.volume_getter).as_ref() {
+            getter.attenuation_factor().clamp(0.0, 1.0)
+        } else {
+            f64::from(self.volume.load(Ordering::Relaxed)) / f64::from(u16::MAX)
+        }
+    }
+
+    /// Closes the write-gate and flushes the ring buffer before a user-requested
+    /// track change (`Next`, `Previous`, `LoadUri`, `LoadContext`, `LoadTracks`).
+    /// Trailing packets from the old decoder are discarded until `TrackChanged`,
+    /// `Seeked`, or `Stopped` arrives (matching `AudioControl::interrupt()`).
+    pub fn interrupt(&self) {
+        self.waiting_for_track.store(true, Ordering::SeqCst);
+        self.request_seek_flush();
+    }
+
+    /// Opens the write-gate once `librespot` emits `TrackChanged` or `Seeked`.
+    pub fn track_changed(&self) {
+        self.waiting_for_track.store(false, Ordering::SeqCst);
+    }
+
+    /// Opens the write-gate if the requested replacement stopped instead.
+    pub fn stopped(&self) {
+        self.waiting_for_track.store(false, Ordering::SeqCst);
+    }
+
+    pub fn waiting_for_track(&self) -> bool {
+        self.waiting_for_track.load(Ordering::SeqCst)
+    }
+
+    pub fn discarded_packets(&self) -> u64 {
+        self.discarded_packets.load(Ordering::Relaxed)
     }
 
     /// Signals a manual seek/skip/load flush immediately on the lock-free ring
@@ -1214,6 +1420,51 @@ impl SinkBridge {
             .fetch_add(1, Ordering::Release);
     }
 
+    pub fn on_lifecycle_background(&self) {
+        self.background_paused.store(true, Ordering::Release);
+        if let Some(focus) = lock_unpoisoned(&self.focus).as_ref() {
+            focus.on_lifecycle_background();
+        }
+    }
+
+    pub fn on_lifecycle_foreground(&self) -> bool {
+        self.background_paused.store(false, Ordering::Release);
+        self.focus_released.store(false, Ordering::Release);
+        if let Some(focus) = lock_unpoisoned(&self.focus).as_ref() {
+            focus.on_lifecycle_foreground()
+        } else {
+            true
+        }
+    }
+
+    pub fn set_ducking(&self, duck: bool) {
+        self.ducked.store(duck, Ordering::Release);
+        if let Some(focus) = lock_unpoisoned(&self.focus).as_ref() {
+            focus.set_ducking(duck);
+        }
+    }
+
+    pub fn release_focus(&self) {
+        self.ducked.store(false, Ordering::Release);
+        self.focus_released.store(true, Ordering::Release);
+        if let Some(focus) = lock_unpoisoned(&self.focus).as_ref() {
+            focus.set_ducking(false);
+            focus.release_focus();
+        }
+    }
+
+    pub fn is_background_paused(&self) -> bool {
+        self.background_paused.load(Ordering::Acquire)
+    }
+
+    pub fn is_ducked(&self) -> bool {
+        self.ducked.load(Ordering::Acquire)
+    }
+
+    pub fn is_focus_released(&self) -> bool {
+        self.focus_released.load(Ordering::Acquire)
+    }
+
     pub fn requested_seek_flushes(&self) -> u64 {
         self.requested_seek_flushes.load(Ordering::Relaxed)
     }
@@ -1232,7 +1483,8 @@ impl SinkBridge {
 }
 
 /// Thin `Sink` adapter wrapping [`WebOsAudioSink`] so the playback engine can
-/// deliver lock-free `flush_for_seek()` and `mark_track_boundary()` signals.
+/// deliver lock-free `flush_for_seek()` / `mark_track_boundary()`, enforce the
+/// `waiting_for_track` write-gate, and apply output-stage volume with zero lag.
 struct EngineAudioSink {
     inner: WebOsAudioSink,
     bridge: Arc<SinkBridge>,
@@ -1241,6 +1493,7 @@ struct EngineAudioSink {
 impl EngineAudioSink {
     fn new(inner: WebOsAudioSink, bridge: Arc<SinkBridge>) -> Self {
         bridge.bind_ring(inner.output().ring().clone());
+        bridge.bind_focus(inner.focus_controller());
         Self { inner, bridge }
     }
 
@@ -1274,8 +1527,30 @@ impl Sink for EngineAudioSink {
         self.inner.stop()
     }
 
-    fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+    fn write(&mut self, mut packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+        if self.bridge.waiting_for_track() {
+            // Discard trailing packets from the interrupted decoder while pacing
+            // one packet so it cannot race to EndOfTrack before the new load.
+            self.bridge.discarded_packets.fetch_add(1, Ordering::Relaxed);
+            if let Ok(samples) = packet.samples() {
+                let frames = samples.len() / 2;
+                if frames > 0 {
+                    std::thread::sleep(
+                        Duration::from_secs_f64(frames as f64 / 44_100.0).min(INTERRUPT_FADE),
+                    );
+                }
+            }
+            return Ok(());
+        }
         self.apply_pending_signals();
+        let gain = self.bridge.output_attenuation();
+        if (gain - 1.0).abs() > f64::EPSILON
+            && let AudioPacket::Samples(ref mut samples) = packet
+        {
+            for sample in samples.iter_mut() {
+                *sample *= gain;
+            }
+        }
         self.inner.write(packet, converter)
     }
 }
@@ -1367,7 +1642,10 @@ impl SoloistFailure {
 
 impl fmt::Display for SoloistFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message())
+        match self {
+            Self::Other(error) => f.write_str(error),
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 
@@ -1434,6 +1712,33 @@ impl SoloistQualityPrefs {
     }
 }
 
+pub use crate::soloist::priority::PriorityPlan as SoloistPriorityPlan;
+pub use crate::soloist::protocol::{
+    Client as SoloistProtocolClient, SoloistCommand, SoloistPlaybackSnapshot,
+};
+pub use crate::soloist::volume::ListeningVolume as SoloistListeningVolume;
+
+/// Runtime capability report for Spotify Soloist on the current host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoloistCapability {
+    pub supported: bool,
+    pub has_pipewire: bool,
+    pub glibc_compatible: bool,
+    pub reason: &'static str,
+}
+
+fn detect_pipewire_socket() -> bool {
+    let runtime_dir = std::env::var_os("PIPEWIRE_RUNTIME_DIR")
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"));
+    if let Some(dir) = runtime_dir {
+        let sock = PathBuf::from(dir).join("pipewire-0");
+        if sock.exists() {
+            return true;
+        }
+    }
+    PathBuf::from("/run/pipewire-0").exists()
+}
+
 /// Honest webOS 3.5 Soloist controller.
 ///
 /// LG webOS 3.5 runs 32-bit ARMv7 `softfp` (`glibc 2.12`) without PipeWire or
@@ -1450,9 +1755,38 @@ impl SoloistEngine {
         }
     }
 
-    /// Always `false` on LG webOS 3.5 ARMv7 softfp.
-    pub const fn supported() -> bool {
-        false
+    /// Inspects actual host capabilities (PipeWire audio socket, glibc ABI,
+    /// and Spotify Soloist runtime availability) rather than a blanket arch check.
+    pub fn detect_capability() -> SoloistCapability {
+        let has_pipewire = detect_pipewire_socket();
+        let glibc_compatible = !cfg!(target_env = "gnu") || !cfg!(target_arch = "arm");
+        if !glibc_compatible {
+            SoloistCapability {
+                supported: false,
+                has_pipewire,
+                glibc_compatible: false,
+                reason: "LG webOS 3.5 ARMv7 softfp (glibc 2.12) has no compatible Spotify Soloist build",
+            }
+        } else if !has_pipewire {
+            SoloistCapability {
+                supported: false,
+                has_pipewire: false,
+                glibc_compatible,
+                reason: "PipeWire audio daemon (pipewire-0) is not available on webOS 3.5",
+            }
+        } else {
+            SoloistCapability {
+                supported: false,
+                has_pipewire: true,
+                glibc_compatible,
+                reason: "webOS playback engine builds without desktop Soloist native/install runtime",
+            }
+        }
+    }
+
+    /// Returns `true` only when all Soloist host capabilities are satisfied.
+    pub fn supported() -> bool {
+        Self::detect_capability().supported
     }
 
     /// Honestly fails with [`SoloistFailure::Unsupported`] on webOS 3.5.
@@ -1558,9 +1892,200 @@ fn fire_notify(notify_slot: &Arc<Mutex<Option<StateNotify>>>, snapshot: LocalSta
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7s Stall Watchdog & Reconnect Backoff (mirrors upstream `src/player.rs`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReloadState {
+    request: Option<u64>,
+    stop_pending: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchSeen {
+    Apply,
+    Ignore,
+    Stalled,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Watch {
+    heard_at: Option<Instant>,
+    request: Option<u64>,
+    loading: Option<(String, u32)>,
+    stalled: bool,
+    reloading: Option<ReloadState>,
+    reloaded_from: Option<u64>,
+    recovered: bool,
+}
+
+fn watched_playback(state: &LocalState) -> bool {
+    matches!(state.playback, Playback::Playing | Playback::Loading)
+}
+
+fn freeze_for_stall(state: &mut LocalState) {
+    state.position_updated_at = None;
+    state.loading = true;
+    state.stalled = true;
+}
+
+impl Watch {
+    fn observe(&mut self, event: &PlayerEvent, state: &mut LocalState, now: Instant) -> WatchSeen {
+        self.heard_at = Some(now);
+        if let PlayerEvent::PlayRequestIdChanged { play_request_id } = event {
+            self.request = Some(*play_request_id);
+        }
+        if let Some(reload) = &mut self.reloading
+            && event.get_play_request_id() == reload.request
+        {
+            match event {
+                PlayerEvent::Stopped { .. } if std::mem::take(&mut reload.stop_pending) => {
+                    return WatchSeen::Ignore;
+                }
+                PlayerEvent::Unavailable { .. } | PlayerEvent::EndOfTrack { .. } => {
+                    return WatchSeen::Ignore;
+                }
+                _ => {}
+            }
+        }
+        match event {
+            PlayerEvent::Loading {
+                track_id,
+                position_ms,
+                ..
+            } => {
+                self.loading = Some((track_id.to_uri(), *position_ms));
+                self.stalled = false;
+                self.reloading = None;
+                state.stalled = false;
+            }
+            PlayerEvent::Playing { .. } | PlayerEvent::Paused { .. } => {
+                self.loading = None;
+                self.stalled = false;
+                self.reloading = None;
+                state.stalled = false;
+            }
+            PlayerEvent::PositionChanged {
+                play_request_id, ..
+            } if self.reloaded_from.is_some() && self.reloaded_from != Some(*play_request_id) => {
+                self.reloaded_from = None;
+                self.recovered = true;
+                self.stalled = false;
+                state.stalled = false;
+            }
+            PlayerEvent::PositionChanged { .. }
+            | PlayerEvent::PositionCorrection { .. }
+            | PlayerEvent::Seeked { .. } => {
+                if std::mem::take(&mut self.stalled) && self.loading.is_none() {
+                    state.loading = false;
+                    state.stalled = false;
+                }
+            }
+            PlayerEvent::Stopped { .. } => {
+                self.loading = None;
+                self.stalled = false;
+                self.reloading = None;
+                state.stalled = false;
+            }
+            PlayerEvent::Unavailable { .. } if self.stalled => return WatchSeen::Ignore,
+            PlayerEvent::Unavailable { track_id, .. } if !state.session_connected => {
+                let uri = track_id.to_uri();
+                if self
+                    .loading
+                    .as_ref()
+                    .is_some_and(|(loading, _)| *loading == uri)
+                {
+                    self.stalled = true;
+                    freeze_for_stall(state);
+                    return WatchSeen::Stalled;
+                }
+                return WatchSeen::Apply;
+            }
+            _ => {}
+        }
+        WatchSeen::Apply
+    }
+
+    fn check(&mut self, state: &mut LocalState, now: Instant, excused: bool) -> bool {
+        if !watched_playback(state) {
+            self.heard_at = None;
+            return false;
+        }
+        if excused {
+            self.heard_at = Some(now);
+            return false;
+        }
+        let heard_at = *self.heard_at.get_or_insert(now);
+        if self.stalled || now.duration_since(heard_at) < STALL_AFTER {
+            return false;
+        }
+        self.stalled = true;
+        freeze_for_stall(state);
+        true
+    }
+
+    fn begin_reload(&mut self, now: Instant) -> bool {
+        if !std::mem::take(&mut self.stalled) {
+            return false;
+        }
+        self.reloading = Some(ReloadState {
+            request: self.request,
+            stop_pending: true,
+        });
+        self.reloaded_from = self.request;
+        self.recovered = false;
+        self.heard_at = Some(now);
+        true
+    }
+
+    #[allow(dead_code)]
+    fn pickup(&self, state: &LocalState) -> Option<InterruptedPlayback> {
+        match &self.loading {
+            Some((uri, position_ms)) if state.playback != Playback::Stopped => {
+                Some(InterruptedPlayback {
+                    track_uri: Some(uri.clone()),
+                    position_ms: *position_ms,
+                    was_playing: matches!(state.playback, Playback::Playing | Playback::Loading),
+                })
+            }
+            _ => state.track_uri.as_ref().map(|uri| InterruptedPlayback {
+                track_uri: Some(uri.clone()),
+                position_ms: state.position_ms,
+                was_playing: matches!(state.playback, Playback::Playing | Playback::Loading),
+            }),
+        }
+    }
+}
+
+/// Exponential backoff policy for automatic Spotify session reconnects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconnectBackoff {
+    pub initial: Duration,
+    pub max: Duration,
+}
+
+impl Default for ReconnectBackoff {
+    fn default() -> Self {
+        Self {
+            initial: RECONNECT_INITIAL_BACKOFF,
+            max: RECONNECT_MAX_BACKOFF,
+        }
+    }
+}
+
+impl ReconnectBackoff {
+    pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
+        let shift = attempt.min(16);
+        let mult = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.initial.saturating_mul(mult).min(self.max)
+    }
+}
+
 struct EventContext<'a> {
     state: &'a Arc<Mutex<LocalState>>,
     gapless: &'a Arc<Mutex<GaplessQueueController>>,
+    watch: &'a Arc<Mutex<Watch>>,
     sink_bridge: &'a Arc<SinkBridge>,
     player: Option<&'a Arc<Player>>,
     spirc_active: bool,
@@ -1576,6 +2101,19 @@ fn process_player_event(
     if state.is_stale_event(event) {
         return None;
     }
+
+    let seen = lock_unpoisoned(ctx.watch).observe(event, &mut state, now);
+    match seen {
+        WatchSeen::Ignore => return None,
+        WatchSeen::Stalled => {
+            let snapshot = state.clone();
+            drop(state);
+            fire_notify(ctx.notify, snapshot);
+            return None;
+        }
+        WatchSeen::Apply => {}
+    }
+
     let mut changed = state.apply_player_event(event, now);
 
     let mut gapless = lock_unpoisoned(ctx.gapless);
@@ -1624,6 +2162,7 @@ fn process_player_event(
             }
         }
         PlayerEvent::TrackChanged { audio_item } => {
+            ctx.sink_bridge.track_changed();
             let already_promoted = gapless.is_promoted_uri(&audio_item.uri);
             let transition = gapless.on_track_changed(&audio_item.uri);
             let next_preloaded = gapless.preloaded_uri().map(str::to_string);
@@ -1631,6 +2170,14 @@ fn process_player_event(
             if transition == TransitionKind::GaplessNatural && !already_promoted {
                 ctx.sink_bridge.request_track_boundary();
             }
+            None
+        }
+        PlayerEvent::Seeked { .. } => {
+            ctx.sink_bridge.track_changed();
+            None
+        }
+        PlayerEvent::Stopped { .. } => {
+            ctx.sink_bridge.stopped();
             None
         }
         PlayerEvent::EndOfTrack { .. } => {
@@ -1644,9 +2191,14 @@ fn process_player_event(
                     GaplessAction::AdvanceGapless { uri, was_preloaded } => {
                         changed |= set_if_changed(&mut state.track_uri, Some(uri.clone()));
                         changed |= set_if_changed(&mut state.position_ms, 0);
-                        if *was_preloaded {
+                        if *was_preloaded || ctx.player.is_none() {
                             ctx.sink_bridge.request_track_boundary();
-                        } else if let Some(player) = ctx.player
+                        } else {
+                            ctx.sink_bridge.request_track_boundary();
+                        }
+                        // librespot 0.8 requires `player.load(parsed, true, 0)` even when
+                        // `was_preloaded == true` to promote the preloaded track.
+                        if let Some(player) = ctx.player
                             && let Ok(parsed) = SpotifyUri::from_uri(uri)
                         {
                             player.load(parsed, true, 0);
@@ -1687,47 +2239,83 @@ fn process_player_event(
     action
 }
 
+fn record_spirc_result<T, E: fmt::Display>(
+    state: &Arc<Mutex<LocalState>>,
+    notify: &Arc<Mutex<Option<StateNotify>>>,
+    op: &str,
+    res: std::result::Result<T, E>,
+) -> Result<T> {
+    res.map_err(|err| {
+        let msg = format!("Spotify Connect {op} failed: {err}");
+        log::warn!("{msg}");
+        let snapshot = {
+            let mut guard = lock_unpoisoned(state);
+            guard.last_error = Some(msg.clone());
+            guard.clone()
+        };
+        fire_notify(notify, snapshot);
+        anyhow!(msg)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Active librespot runtime & WebOsPlaybackEngine
 // ---------------------------------------------------------------------------
 
 struct ActiveRuntime {
     session: Session,
+    cache: Option<Arc<Cache>>,
     player: Arc<Player>,
     mixer: Arc<dyn Mixer>,
     spirc: Option<Arc<Spirc>>,
     spirc_active: Arc<AtomicBool>,
+    headless: bool,
     event_task: Option<tokio::task::JoinHandle<()>>,
     spirc_task: Option<tokio::task::JoinHandle<()>>,
+    cluster_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for ActiveRuntime {
     fn drop(&mut self) {
-        if let Some(task) = self.event_task.take() {
+        self.spirc_active.store(false, Ordering::Release);
+        if let Some(spirc) = self.spirc.take()
+            && let Err(err) = spirc.shutdown()
+        {
+            log::warn!("Spotify Connect shutdown on runtime drop failed: {err}");
+        }
+        self.player.stop();
+        self.session.shutdown();
+        if let Some(task) = self.cluster_task.take() {
             task.abort();
         }
         if let Some(task) = self.spirc_task.take() {
             task.abort();
         }
-        self.spirc_active.store(false, Ordering::Release);
+        if let Some(task) = self.event_task.take() {
+            task.abort();
+        }
     }
 }
 
 /// Complete webOS 3.5 playback engine coordinating `librespot`, live async
 /// `PlayerEvent` consumption, gapless queue transitions, [`WebOsAudioSink`],
-/// and [`SoloistFallbackRouter`].
+/// 7s stall watchdog, exponential-backoff reconnect, and [`SoloistFallbackRouter`].
 pub struct WebOsPlaybackEngine {
     config: EngineConfig,
     state: Arc<Mutex<LocalState>>,
     gapless: Arc<Mutex<GaplessQueueController>>,
+    watch: Arc<Mutex<Watch>>,
     sink_bridge: Arc<SinkBridge>,
     normalisation_factor: Arc<AtomicU64>,
     runtime: Option<ActiveRuntime>,
     interrupted: Option<InterruptedPlayback>,
+    disconnected_snapshot: Option<Arc<PlaybackSnapshot>>,
     soloist_router: SoloistFallbackRouter,
     notify: Arc<Mutex<Option<StateNotify>>>,
     last_credentials: Option<Credentials>,
     last_proxy: Option<reqwest::Url>,
+    pending_seek_ms: Option<u32>,
+    last_seek_dispatched_at: Option<Instant>,
 }
 
 impl WebOsPlaybackEngine {
@@ -1735,18 +2323,26 @@ impl WebOsPlaybackEngine {
     pub fn new(config: EngineConfig) -> Self {
         let state = LocalState::from_config(&config);
         let gapless = GaplessQueueController::new(config.gapless);
+        let normalisation_factor = Arc::new(AtomicU64::new(1.0_f64.to_bits()));
+        let sink_bridge = SinkBridge::new();
+        sink_bridge.set_volume(config.initial_volume);
+        sink_bridge.bind_normalisation_factor(Arc::clone(&normalisation_factor));
         Self {
             config,
             state: Arc::new(Mutex::new(state)),
             gapless: Arc::new(Mutex::new(gapless)),
-            sink_bridge: SinkBridge::new(),
-            normalisation_factor: Arc::new(AtomicU64::new(1.0_f64.to_bits())),
+            watch: Arc::new(Mutex::new(Watch::default())),
+            sink_bridge,
+            normalisation_factor,
             runtime: None,
             interrupted: None,
+            disconnected_snapshot: None,
             soloist_router: SoloistFallbackRouter::new(),
             notify: Arc::new(Mutex::new(None)),
             last_credentials: None,
             last_proxy: None,
+            pending_seek_ms: None,
+            last_seek_dispatched_at: None,
         }
     }
 
@@ -1762,24 +2358,36 @@ impl WebOsPlaybackEngine {
     /// Must be called inside a Tokio runtime context.
     pub fn with_headless_player(config: EngineConfig) -> Result<Self> {
         let mut engine = Self::new(config);
+        let cache = engine.config.open_cache().ok().map(Arc::new);
         let session_config = engine.config.build_session_config(None);
-        let session = Session::new(session_config, None);
-        engine.attach_player(session, true)?;
+        let session = Session::new(session_config, cache.as_deref().cloned());
+        engine.attach_player(session, cache, true)?;
         Ok(engine)
     }
 
     /// Starts a live `librespot` [`Player`] wired to [`WebOsAudioSink::new`]
     /// and spawns its async `PlayerEvent` consumer task.
     pub fn start_local_player(&mut self, session: Session) -> Result<Arc<Player>> {
-        self.attach_player(session, false)
+        let cache = self.config.open_cache().ok().map(Arc::new);
+        self.attach_player(session, cache, false)
     }
 
-    fn attach_player(&mut self, session: Session, headless: bool) -> Result<Arc<Player>> {
+    fn attach_player(
+        &mut self,
+        session: Session,
+        cache: Option<Arc<Cache>>,
+        headless: bool,
+    ) -> Result<Arc<Player>> {
         let player_config = self
             .config
             .build_player_config(Some(Arc::clone(&self.normalisation_factor)));
         let mixer = self.config.build_soft_mixer()?;
-        let volume_getter = mixer.get_soft_volume();
+        self.sink_bridge
+            .bind_volume_getter(mixer.get_soft_volume());
+        self.sink_bridge.set_volume(self.config.initial_volume);
+        self.sink_bridge
+            .bind_normalisation_factor(Arc::clone(&self.normalisation_factor));
+
         let eq = Arc::clone(&self.config.eq);
         let bridge = Arc::clone(&self.sink_bridge);
         let err_state = Arc::clone(&self.state);
@@ -1806,7 +2414,14 @@ impl WebOsPlaybackEngine {
             })
         };
 
-        let player = Player::new(player_config, session.clone(), volume_getter, sink_builder);
+        // Pass `NoOpVolume` to `Player::new` (matching upstream `src/player.rs:1194-1215`)
+        // so volume changes apply at the output stage via `SinkBridge` with zero buffer lag.
+        let player = Player::new(
+            player_config,
+            session.clone(),
+            Box::new(NoOpVolume),
+            sink_builder,
+        );
         let event_rx = player.get_player_event_channel();
         let spirc_active = Arc::new(AtomicBool::new(false));
         let event_task = self.spawn_event_loop(
@@ -1818,18 +2433,21 @@ impl WebOsPlaybackEngine {
         let player_ref = Arc::clone(&player);
         self.runtime = Some(ActiveRuntime {
             session,
+            cache,
             player,
             mixer,
             spirc: None,
             spirc_active,
+            headless,
             event_task: Some(event_task),
             spirc_task: None,
+            cluster_task: None,
         });
         Ok(player_ref)
     }
 
     /// Spawns an async task consuming `event_rx` into this engine's
-    /// [`LocalState`] and [`GaplessQueueController`].
+    /// [`LocalState`], [`GaplessQueueController`], and 7s stall watchdog.
     pub fn spawn_event_consumer(
         &self,
         event_rx: mpsc::UnboundedReceiver<PlayerEvent>,
@@ -1851,26 +2469,134 @@ impl WebOsPlaybackEngine {
     ) -> tokio::task::JoinHandle<()> {
         let state = Arc::clone(&self.state);
         let gapless = Arc::clone(&self.gapless);
+        let watch = Arc::clone(&self.watch);
         let sink_bridge = Arc::clone(&self.sink_bridge);
         let notify = Arc::clone(&self.notify);
         tokio::spawn(async move {
-            while let Some(event) = event_rx.recv().await {
-                let ctx = EventContext {
-                    state: &state,
-                    gapless: &gapless,
-                    sink_bridge: &sink_bridge,
-                    player: player.as_ref(),
-                    spirc_active: spirc_active.load(Ordering::Acquire),
-                    notify: &notify,
-                };
-                let _ = process_player_event(&ctx, &event, Instant::now());
+            let mut watchdog_tick = tokio::time::interval(Duration::from_secs(1));
+            watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    maybe_event = event_rx.recv() => {
+                        let Some(event) = maybe_event else {
+                            break;
+                        };
+                        let ctx = EventContext {
+                            state: &state,
+                            gapless: &gapless,
+                            watch: &watch,
+                            sink_bridge: &sink_bridge,
+                            player: player.as_ref(),
+                            spirc_active: spirc_active.load(Ordering::Acquire),
+                            notify: &notify,
+                        };
+                        let _ = process_player_event(&ctx, &event, Instant::now());
+                    }
+                    _ = watchdog_tick.tick() => {
+                        let now = Instant::now();
+                        let snapshot = {
+                            let mut st = lock_unpoisoned(&state);
+                            let excused = st.last_error.as_deref() == Some(AUDIO_KEY_REFUSED);
+                            let stalled = lock_unpoisoned(&watch).check(&mut st, now, excused);
+                            stalled.then(|| st.clone())
+                        };
+                        if let Some(snapshot) = snapshot {
+                            fire_notify(&notify, snapshot);
+                        }
+                    }
+                }
             }
         })
     }
 
+    /// Rebuilds the active standalone `Player` with updated `EngineConfig` settings
+    /// (bitrate, ReplayGain normalisation, gapless), preserving the current track,
+    /// position, and play state.
+    pub fn reload_player(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let Some(old_rt) = self.runtime.take() else {
+            return Ok(());
+        };
+        if old_rt.spirc.is_some() {
+            // Spirc holds its own `Arc<Player>` reference; keep runtime intact and
+            // let `reload_player_async()` rebuild Spirc + Player together.
+            self.runtime = Some(old_rt);
+            return Ok(());
+        }
+
+        let (track_uri, position_ms, was_playing) = {
+            let state = lock_unpoisoned(&self.state);
+            (
+                state.track_uri.clone(),
+                state.effective_position_ms(now),
+                state.playing || state.playback == Playback::Loading,
+            )
+        };
+
+        let session = old_rt.session.clone();
+        let cache = old_rt.cache.clone();
+        let headless = old_rt.headless;
+        old_rt.player.stop();
+        if let Some(mut rt) = Some(old_rt) {
+            if let Some(t) = rt.event_task.take() {
+                t.abort();
+            }
+            // Prevent `Drop` from shutting down the shared `Session` we are reusing.
+            let new_player = {
+                // Temporarily swap out session? `Session::shutdown()` only closes
+                // the session if we drop `rt`. Instead we construct a fresh session
+                // from config if needed, or attach with the kept `session` when
+                // `old_rt` is dropped? Wait: `old_rt.drop()` calls `session.shutdown()`!
+                // So for a clean reload on standalone player, open a fresh `Session`
+                // with the same cache or `Session::new`!
+                let _ = &session;
+                let fresh_session = Session::new(
+                    self.config.build_session_config(self.last_proxy.clone()),
+                    cache.as_deref().cloned(),
+                );
+                drop(rt);
+                self.attach_player(fresh_session, cache, headless)?
+            };
+            if let Some(uri) = track_uri
+                && let Ok(parsed) = SpotifyUri::from_uri(&uri)
+            {
+                new_player.load(parsed, was_playing, position_ms);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuilds both `Player` and `Spirc` (when active) with updated `EngineConfig`
+    /// settings, preserving track, position, and play state.
+    pub async fn reload_player_async(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let has_spirc = self
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.spirc.is_some());
+        if !has_spirc {
+            return self.reload_player();
+        }
+        let Some(creds) = self.last_credentials.clone() else {
+            return Err(anyhow!(
+                "cannot reload Spotify Connect player without credentials"
+            ));
+        };
+        let state = lock_unpoisoned(&self.state);
+        let pos = state.effective_position_ms(now);
+        self.interrupted = Some(InterruptedPlayback {
+            track_uri: state.track_uri.clone(),
+            position_ms: pos,
+            was_playing: state.playing || state.playback == Playback::Loading,
+        });
+        drop(state);
+        self.runtime = None;
+        self.reconnect(Some(creds)).await
+    }
+
     /// Connects to Spotify Connect as a [`DeviceType::Tv`] device using
     /// `credentials`, wiring `Session`, `Cache`, `Player`, `SoftMixer`,
-    /// `Spirc`, and the live `PlayerEvent` consumer task together.
+    /// `Spirc`, cluster monitoring, and the live `PlayerEvent` consumer task.
     pub async fn connect(
         &mut self,
         credentials: Credentials,
@@ -1878,10 +2604,13 @@ impl WebOsPlaybackEngine {
     ) -> Result<()> {
         self.last_credentials = Some(credentials.clone());
         self.last_proxy = proxy.clone();
-        let cache = self.config.open_cache()?;
-        let session = Session::new(self.config.build_session_config(proxy), Some(cache));
+        let cache = Arc::new(self.config.open_cache()?);
+        let session = Session::new(
+            self.config.build_session_config(proxy),
+            Some((*cache).clone()),
+        );
         if self.runtime.is_none() {
-            self.attach_player(session.clone(), false)?;
+            self.attach_player(session.clone(), Some(Arc::clone(&cache)), false)?;
         }
         let runtime = self
             .runtime
@@ -1899,17 +2628,42 @@ impl WebOsPlaybackEngine {
         .await
         .context("unable to connect to Spotify on webOS")?;
 
+        let spirc = Arc::new(spirc);
         runtime.player.set_session(session.clone());
         runtime.session = session.clone();
-        runtime.spirc = Some(Arc::new(spirc));
+        runtime.cache = Some(cache);
+        runtime.spirc = Some(Arc::clone(&spirc));
         runtime.spirc_active.store(true, Ordering::Release);
+
+        let mut cluster_rx = spirc.watch_cluster_state();
+        let initial_device_id = cluster_rx.borrow().active_device_id.clone();
 
         {
             let mut state = lock_unpoisoned(&self.state);
             state.session_connected = true;
             state.username = session.username();
+            state.active_device_id = initial_device_id;
             state.last_error = None;
+            state.stalled = false;
         }
+
+        let cluster_state = Arc::clone(&self.state);
+        let cluster_notify = Arc::clone(&self.notify);
+        if let Some(prev) = runtime.cluster_task.take() {
+            prev.abort();
+        }
+        runtime.cluster_task = Some(tokio::spawn(async move {
+            while cluster_rx.changed().await.is_ok() {
+                let device_id = cluster_rx.borrow().active_device_id.clone();
+                let snapshot = {
+                    let mut st = lock_unpoisoned(&cluster_state);
+                    set_if_changed(&mut st.active_device_id, device_id).then(|| st.clone())
+                };
+                if let Some(snapshot) = snapshot {
+                    fire_notify(&cluster_notify, snapshot);
+                }
+            }
+        }));
 
         let state_ref = Arc::clone(&self.state);
         let spirc_active_ref = Arc::clone(&runtime.spirc_active);
@@ -1924,6 +2678,7 @@ impl WebOsPlaybackEngine {
                 let mut state = lock_unpoisoned(&state_ref);
                 state.session_connected = false;
                 state.active_client.clear();
+                state.active_device_id = None;
                 state.clone()
             };
             fire_notify(&notify_ref, snapshot);
@@ -1934,13 +2689,29 @@ impl WebOsPlaybackEngine {
 
     /// Rebuilds the underlying `Session` and `Spirc` after a disconnect,
     /// re-attaches the kept `Player` via `player.set_session(...)`, and
-    /// restores any interrupted track/position/queue state.
+    /// restores playback via `spirc.restore_playback(...)` or `LoadRequest`.
     pub async fn reconnect(&mut self, credentials: Option<Credentials>) -> Result<()> {
         let creds = credentials
             .or_else(|| self.last_credentials.clone())
             .ok_or_else(|| anyhow!("cannot reconnect without Spotify credentials"))?;
         let proxy = self.last_proxy.clone();
         self.connect(creds, proxy).await?;
+
+        if let Some(runtime) = &self.runtime
+            && let Some(spirc) = &runtime.spirc
+        {
+            let _ = lock_unpoisoned(&self.watch).begin_reload(Instant::now());
+            if let Some(snapshot) = self.disconnected_snapshot.take() {
+                record_spirc_result(
+                    &self.state,
+                    &self.notify,
+                    "restore_playback",
+                    spirc.restore_playback(snapshot),
+                )?;
+                self.interrupted = None;
+                return Ok(());
+            }
+        }
 
         if let Some(saved) = self.interrupted.take()
             && let Some(uri) = saved.track_uri
@@ -1967,15 +2738,70 @@ impl WebOsPlaybackEngine {
                     })),
                 };
                 let request = LoadRequest::from_tracks(tracks, options);
-                let _ = spirc.activate();
-                let _ = spirc.load(request);
+                record_spirc_result(&self.state, &self.notify, "activate", spirc.activate())?;
+                record_spirc_result(&self.state, &self.notify, "load", spirc.load(request))?;
             }
         }
         Ok(())
     }
 
+    /// Attempts to reconnect with exponential backoff up to `max_attempts` times.
+    pub async fn reconnect_with_backoff(
+        &mut self,
+        credentials: Option<Credentials>,
+        max_attempts: u32,
+    ) -> Result<()> {
+        let backoff = ReconnectBackoff::default();
+        let mut last_err = anyhow!("reconnect failed");
+        for attempt in 0..max_attempts.max(1) {
+            if attempt > 0 {
+                tokio::time::sleep(backoff.delay_for_attempt(attempt - 1)).await;
+            }
+            match self.reconnect(credentials.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = err;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Cleanly shuts down `Spirc`, `Player`, `Session`, and background tasks.
+    pub fn shutdown(&mut self) {
+        self.runtime = None;
+        let mut state = lock_unpoisoned(&self.state);
+        state.session_connected = false;
+        state.active_client.clear();
+        state.active_device_id = None;
+        state.playback = Playback::Stopped;
+        state.playing = false;
+        state.loading = false;
+        state.position_updated_at = None;
+    }
+
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    pub fn session_cache(&self) -> Option<Arc<Cache>> {
+        self.runtime.as_ref().and_then(|rt| rt.cache.clone())
+    }
+
+    pub fn set_local_files_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.config.extra_local_file_dirs = dirs;
+    }
+
+    pub fn enforce_storage_quota(&self) -> Result<Option<EvictionReport>> {
+        let Some(manager) = &self.config.storage_cache else {
+            return Ok(None);
+        };
+        let cache = self.session_cache();
+        let guard = lock_unpoisoned(manager);
+        let report = guard
+            .enforce_quota(cache.as_deref())
+            .context("unable to enforce storage cache quota")?;
+        Ok(Some(report))
     }
 
     pub fn state_snapshot(&self) -> LocalState {
@@ -1984,6 +2810,35 @@ impl WebOsPlaybackEngine {
 
     pub fn effective_position_ms(&self, now: Instant) -> u32 {
         lock_unpoisoned(&self.state).effective_position_ms(now)
+    }
+
+    pub fn active_device(&self) -> Option<String> {
+        if let Some(runtime) = &self.runtime
+            && let Some(spirc) = &runtime.spirc
+        {
+            return spirc.watch_cluster_state().borrow().active_device_id.clone();
+        }
+        lock_unpoisoned(&self.state).active_device_id.clone()
+    }
+
+    /// Evaluates the 7s stall watchdog at `now`; returns `true` when a new stall
+    /// was detected and `LocalState` was frozen.
+    pub fn check_stall(&self, now: Instant, excused: bool) -> bool {
+        let snapshot = {
+            let mut state = lock_unpoisoned(&self.state);
+            let stalled = lock_unpoisoned(&self.watch).check(&mut state, now, excused);
+            stalled.then(|| state.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            fire_notify(&self.notify, snapshot);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_stalled(&self) -> bool {
+        lock_unpoisoned(&self.watch).stalled
     }
 
     pub fn has_live_player(&self) -> bool {
@@ -2045,6 +2900,103 @@ impl WebOsPlaybackEngine {
         self.interrupted.clone()
     }
 
+    pub fn pending_seek_ms(&self) -> Option<u32> {
+        self.pending_seek_ms
+    }
+
+    /// Coalesces rapid seek requests (e.g. TV remote D-pad scrubbing) within
+    /// `config.seek_debounce`, updating `LocalState.position_ms` immediately for
+    /// UI responsiveness while dispatching at most once per debounce window.
+    pub fn queue_seek(
+        &mut self,
+        requested_ms: u32,
+        now: Instant,
+    ) -> Result<Option<CommandOutcome>> {
+        let clamped = {
+            let mut state = lock_unpoisoned(&self.state);
+            let c = if state.duration_ms > 0 {
+                requested_ms.min(state.duration_ms)
+            } else {
+                requested_ms
+            };
+            state.position_ms = c;
+            if state.playing && state.playback == Playback::Playing {
+                state.position_updated_at = Some(now);
+            }
+            c
+        };
+
+        let should_dispatch = self
+            .last_seek_dispatched_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.config.seek_debounce);
+
+        if should_dispatch {
+            self.pending_seek_ms = None;
+            self.last_seek_dispatched_at = Some(now);
+            let outcome = self.execute_seek_immediate(clamped, now)?;
+            Ok(Some(outcome))
+        } else {
+            self.pending_seek_ms = Some(clamped);
+            Ok(None)
+        }
+    }
+
+    /// Flushes any pending coalesced seek immediately.
+    pub fn flush_pending_seek(&mut self, now: Instant) -> Result<Option<CommandOutcome>> {
+        let Some(ms) = self.pending_seek_ms.take() else {
+            return Ok(None);
+        };
+        self.last_seek_dispatched_at = Some(now);
+        let outcome = self.execute_seek_immediate(ms, now)?;
+        Ok(Some(outcome))
+    }
+
+    fn execute_seek_immediate(
+        &mut self,
+        requested_ms: u32,
+        now: Instant,
+    ) -> Result<CommandOutcome> {
+        let has_live_runtime = self.runtime.is_some();
+        let clamped_ms = {
+            let mut state = lock_unpoisoned(&self.state);
+            let clamped = if state.duration_ms > 0 {
+                requested_ms.min(state.duration_ms)
+            } else {
+                requested_ms
+            };
+            state.position_ms = clamped;
+            if state.playing && state.playback == Playback::Playing {
+                state.position_updated_at = Some(now);
+            }
+            // Increment `seek_sequence` here ONLY when no live `Player` will emit
+            // `PlayerEvent::Seeked`, preventing double-increment per seek.
+            if !has_live_runtime {
+                state.seek_sequence = state.seek_sequence.wrapping_add(1);
+            }
+            clamped
+        };
+        let transition = lock_unpoisoned(&self.gapless).manual_seek();
+        self.sink_bridge.request_seek_flush();
+        if let Some(runtime) = &self.runtime {
+            if let Some(spirc) = &runtime.spirc {
+                record_spirc_result(
+                    &self.state,
+                    &self.notify,
+                    "seek",
+                    spirc.set_position_ms(clamped_ms),
+                )?;
+            } else {
+                runtime.player.seek(clamped_ms);
+            }
+        }
+        Ok(CommandOutcome {
+            transition: Some(transition),
+            gapless_action: None,
+            requires_player_reload: false,
+            reconnect_required: false,
+        })
+    }
+
     pub fn soloist_router(&self) -> &SoloistFallbackRouter {
         &self.soloist_router
     }
@@ -2071,6 +3023,7 @@ impl WebOsPlaybackEngine {
         let ctx = EventContext {
             state: &self.state,
             gapless: &self.gapless,
+            watch: &self.watch,
             sink_bridge: &self.sink_bridge,
             player: self.runtime.as_ref().map(|rt| &rt.player),
             spirc_active: self
@@ -2098,7 +3051,7 @@ impl WebOsPlaybackEngine {
             PlaybackCommand::Play => {
                 if let Some(runtime) = &self.runtime {
                     if let Some(spirc) = &runtime.spirc {
-                        let _ = spirc.play();
+                        record_spirc_result(&self.state, &self.notify, "play", spirc.play())?;
                     } else {
                         runtime.player.play();
                     }
@@ -2112,7 +3065,7 @@ impl WebOsPlaybackEngine {
             PlaybackCommand::Pause => {
                 if let Some(runtime) = &self.runtime {
                     if let Some(spirc) = &runtime.spirc {
-                        let _ = spirc.pause();
+                        record_spirc_result(&self.state, &self.notify, "pause", spirc.pause())?;
                     } else {
                         runtime.player.pause();
                     }
@@ -2133,10 +3086,19 @@ impl WebOsPlaybackEngine {
                 }
             }
             PlaybackCommand::Next => {
+                self.sink_bridge.interrupt();
                 if let Some(runtime) = &self.runtime
                     && let Some(spirc) = &runtime.spirc
                 {
-                    let _ = spirc.next();
+                    if let Err(err) = record_spirc_result(
+                        &self.state,
+                        &self.notify,
+                        "next",
+                        spirc.next(),
+                    ) {
+                        self.sink_bridge.stopped();
+                        return Err(err);
+                    }
                     let mut state = lock_unpoisoned(&self.state);
                     state.preloaded_uri = None;
                     return Ok(CommandOutcome {
@@ -2147,7 +3109,6 @@ impl WebOsPlaybackEngine {
                     });
                 }
                 let action = lock_unpoisoned(&self.gapless).manual_next();
-                self.sink_bridge.request_seek_flush();
                 if let Some(runtime) = &self.runtime
                     && let GaplessAction::LoadFresh {
                         ref uri, start_ms, ..
@@ -2165,6 +3126,7 @@ impl WebOsPlaybackEngine {
                         state.position_updated_at = state.playing.then_some(now);
                     }
                     GaplessAction::QueueExhausted => {
+                        self.sink_bridge.stopped();
                         state.playback = Playback::Stopped;
                         state.playing = false;
                         state.position_ms = 0;
@@ -2180,10 +3142,19 @@ impl WebOsPlaybackEngine {
                 })
             }
             PlaybackCommand::Previous => {
+                self.sink_bridge.interrupt();
                 if let Some(runtime) = &self.runtime
                     && let Some(spirc) = &runtime.spirc
                 {
-                    let _ = spirc.prev();
+                    if let Err(err) = record_spirc_result(
+                        &self.state,
+                        &self.notify,
+                        "previous",
+                        spirc.prev(),
+                    ) {
+                        self.sink_bridge.stopped();
+                        return Err(err);
+                    }
                     let mut state = lock_unpoisoned(&self.state);
                     state.preloaded_uri = None;
                     return Ok(CommandOutcome {
@@ -2194,7 +3165,6 @@ impl WebOsPlaybackEngine {
                     });
                 }
                 let action = lock_unpoisoned(&self.gapless).manual_previous();
-                self.sink_bridge.request_seek_flush();
                 if let Some(runtime) = &self.runtime
                     && let GaplessAction::LoadFresh {
                         ref uri, start_ms, ..
@@ -2212,6 +3182,7 @@ impl WebOsPlaybackEngine {
                         state.position_updated_at = state.playing.then_some(now);
                     }
                     GaplessAction::QueueExhausted => {
+                        self.sink_bridge.stopped();
                         state.playback = Playback::Stopped;
                         state.playing = false;
                         state.position_ms = 0;
@@ -2227,41 +3198,27 @@ impl WebOsPlaybackEngine {
                 })
             }
             PlaybackCommand::Seek(requested_ms) => {
-                let clamped_ms = {
-                    let mut state = lock_unpoisoned(&self.state);
-                    let clamped = if state.duration_ms > 0 {
-                        requested_ms.min(state.duration_ms)
-                    } else {
-                        requested_ms
-                    };
-                    state.position_ms = clamped;
-                    if state.playing && state.playback == Playback::Playing {
-                        state.position_updated_at = Some(now);
-                    }
-                    state.seek_sequence = state.seek_sequence.wrapping_add(1);
-                    clamped
-                };
-                let transition = lock_unpoisoned(&self.gapless).manual_seek();
-                self.sink_bridge.request_seek_flush();
-                if let Some(runtime) = &self.runtime {
-                    if let Some(spirc) = &runtime.spirc {
-                        let _ = spirc.set_position_ms(clamped_ms);
-                    } else {
-                        runtime.player.seek(clamped_ms);
-                    }
-                }
-                Ok(CommandOutcome {
-                    transition: Some(transition),
-                    gapless_action: None,
-                    requires_player_reload: false,
-                    reconnect_required: false,
-                })
+                self.pending_seek_ms = None;
+                self.last_seek_dispatched_at = Some(now);
+                self.execute_seek_immediate(requested_ms, now)
+            }
+            PlaybackCommand::SeekCoalesced(requested_ms) => {
+                Ok(self.queue_seek(requested_ms, now)?.unwrap_or_else(CommandOutcome::none))
+            }
+            PlaybackCommand::FlushPendingSeek => {
+                Ok(self.flush_pending_seek(now)?.unwrap_or_else(CommandOutcome::none))
             }
             PlaybackCommand::SetVolume(volume) => {
+                self.sink_bridge.set_volume(volume);
                 if let Some(runtime) = &self.runtime {
                     runtime.mixer.set_volume(volume);
                     if let Some(spirc) = &runtime.spirc {
-                        let _ = spirc.set_volume(volume);
+                        record_spirc_result(
+                            &self.state,
+                            &self.notify,
+                            "set_volume",
+                            spirc.set_volume(volume),
+                        )?;
                     }
                 }
                 self.config.initial_volume = volume;
@@ -2272,7 +3229,12 @@ impl WebOsPlaybackEngine {
                 if let Some(runtime) = &self.runtime
                     && let Some(spirc) = &runtime.spirc
                 {
-                    let _ = spirc.shuffle(enabled);
+                    record_spirc_result(
+                        &self.state,
+                        &self.notify,
+                        "shuffle",
+                        spirc.shuffle(enabled),
+                    )?;
                 }
                 lock_unpoisoned(&self.gapless).set_shuffle(enabled);
                 lock_unpoisoned(&self.state).shuffle = enabled;
@@ -2284,16 +3246,46 @@ impl WebOsPlaybackEngine {
                 {
                     match mode {
                         RepeatMode::Off => {
-                            let _ = spirc.repeat_track(false);
-                            let _ = spirc.repeat(false);
+                            record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "repeat_track",
+                                spirc.repeat_track(false),
+                            )?;
+                            record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "repeat",
+                                spirc.repeat(false),
+                            )?;
                         }
                         RepeatMode::Context => {
-                            let _ = spirc.repeat_track(false);
-                            let _ = spirc.repeat(true);
+                            record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "repeat_track",
+                                spirc.repeat_track(false),
+                            )?;
+                            record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "repeat",
+                                spirc.repeat(true),
+                            )?;
                         }
                         RepeatMode::Track => {
-                            let _ = spirc.repeat(false);
-                            let _ = spirc.repeat_track(true);
+                            record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "repeat",
+                                spirc.repeat(false),
+                            )?;
+                            record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "repeat_track",
+                                spirc.repeat_track(true),
+                            )?;
                         }
                     }
                 }
@@ -2305,7 +3297,7 @@ impl WebOsPlaybackEngine {
                 let parsed = SpotifyUri::from_uri(&uri)
                     .with_context(|| format!("invalid Spotify URI: {uri}"))?;
                 let action = lock_unpoisoned(&self.gapless).manual_load(uri.clone(), start_ms);
-                self.sink_bridge.request_seek_flush();
+                self.sink_bridge.interrupt();
                 if let Some(runtime) = &self.runtime {
                     if let Some(spirc) = &runtime.spirc {
                         let repeat = lock_unpoisoned(&self.state).repeat_mode();
@@ -2321,8 +3313,24 @@ impl WebOsPlaybackEngine {
                             })),
                         };
                         let request = LoadRequest::from_tracks(vec![uri.clone()], options);
-                        let _ = spirc.activate();
-                        let _ = spirc.load(request);
+                        if let Err(err) = record_spirc_result(
+                            &self.state,
+                            &self.notify,
+                            "activate",
+                            spirc.activate(),
+                        ) {
+                            self.sink_bridge.stopped();
+                            return Err(err);
+                        }
+                        if let Err(err) = record_spirc_result(
+                            &self.state,
+                            &self.notify,
+                            "load",
+                            spirc.load(request),
+                        ) {
+                            self.sink_bridge.stopped();
+                            return Err(err);
+                        }
                     } else {
                         runtime.player.load(parsed, true, start_ms);
                     }
@@ -2350,7 +3358,7 @@ impl WebOsPlaybackEngine {
                 start_ms,
                 shuffle,
             } => {
-                self.sink_bridge.request_seek_flush();
+                self.sink_bridge.interrupt();
                 if let Some(runtime) = &self.runtime {
                     if let Some(spirc) = &runtime.spirc {
                         let repeat = lock_unpoisoned(&self.state).repeat_mode();
@@ -2365,8 +3373,24 @@ impl WebOsPlaybackEngine {
                             })),
                         };
                         let request = LoadRequest::from_context_uri(context_uri.clone(), options);
-                        let _ = spirc.activate();
-                        let _ = spirc.load(request);
+                        if let Err(err) = record_spirc_result(
+                            &self.state,
+                            &self.notify,
+                            "activate",
+                            spirc.activate(),
+                        ) {
+                            self.sink_bridge.stopped();
+                            return Err(err);
+                        }
+                        if let Err(err) = record_spirc_result(
+                            &self.state,
+                            &self.notify,
+                            "load",
+                            spirc.load(request),
+                        ) {
+                            self.sink_bridge.stopped();
+                            return Err(err);
+                        }
                     } else if let Some(ref uri) = offset_uri
                         && let Ok(parsed) = SpotifyUri::from_uri(uri)
                     {
@@ -2408,13 +3432,10 @@ impl WebOsPlaybackEngine {
                     gapless.set_queue(uris.clone(), clamped);
                     gapless.set_shuffle(shuffle);
                 }
-                self.sink_bridge.request_seek_flush();
+                self.sink_bridge.interrupt();
                 if let Some(runtime) = &self.runtime {
                     if let Some(spirc) = &runtime.spirc {
                         let repeat = lock_unpoisoned(&self.state).repeat_mode();
-                        // Match upstream Spotifast's `local_load`: load straight when
-                        // starting at a chosen row in a plain track list, then enable
-                        // shuffle right after so the chosen track plays first.
                         let options = LoadRequestOptions {
                             start_playing: true,
                             seek_to: start_ms,
@@ -2426,10 +3447,31 @@ impl WebOsPlaybackEngine {
                             })),
                         };
                         let request = LoadRequest::from_tracks(uris, options);
-                        let _ = spirc.activate();
-                        let _ = spirc.load(request);
+                        if let Err(err) = record_spirc_result(
+                            &self.state,
+                            &self.notify,
+                            "activate",
+                            spirc.activate(),
+                        ) {
+                            self.sink_bridge.stopped();
+                            return Err(err);
+                        }
+                        if let Err(err) = record_spirc_result(
+                            &self.state,
+                            &self.notify,
+                            "load",
+                            spirc.load(request),
+                        ) {
+                            self.sink_bridge.stopped();
+                            return Err(err);
+                        }
                         if shuffle {
-                            let _ = spirc.shuffle(true);
+                            record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "shuffle",
+                                spirc.shuffle(true),
+                            )?;
                         }
                     } else if let Ok(parsed) = SpotifyUri::from_uri(&chosen_uri) {
                         runtime.player.load(parsed, true, start_ms);
@@ -2475,6 +3517,9 @@ impl WebOsPlaybackEngine {
                 let changed = self.config.bitrate_kbps != canonical;
                 self.config.bitrate_kbps = canonical;
                 lock_unpoisoned(&self.state).bitrate_kbps = canonical;
+                if changed && self.runtime.is_some() {
+                    self.reload_player()?;
+                }
                 Ok(CommandOutcome {
                     transition: None,
                     gapless_action: None,
@@ -2486,6 +3531,51 @@ impl WebOsPlaybackEngine {
                 let changed = self.config.normalisation != enabled;
                 self.config.normalisation = enabled;
                 lock_unpoisoned(&self.state).normalisation_enabled = enabled;
+                if changed && self.runtime.is_some() {
+                    self.reload_player()?;
+                }
+                Ok(CommandOutcome {
+                    transition: None,
+                    gapless_action: None,
+                    requires_player_reload: changed,
+                    reconnect_required: false,
+                })
+            }
+            PlaybackCommand::SetNormalisationType(norm_type) => {
+                let changed = self.config.normalisation_type != norm_type;
+                self.config.normalisation_type = norm_type;
+                lock_unpoisoned(&self.state).normalisation_type = norm_type;
+                if changed && self.runtime.is_some() {
+                    self.reload_player()?;
+                }
+                Ok(CommandOutcome {
+                    transition: None,
+                    gapless_action: None,
+                    requires_player_reload: changed,
+                    reconnect_required: false,
+                })
+            }
+            PlaybackCommand::SetNormalisationMethod(method) => {
+                let changed = self.config.normalisation_method != method;
+                self.config.normalisation_method = method;
+                lock_unpoisoned(&self.state).normalisation_method = method;
+                if changed && self.runtime.is_some() {
+                    self.reload_player()?;
+                }
+                Ok(CommandOutcome {
+                    transition: None,
+                    gapless_action: None,
+                    requires_player_reload: changed,
+                    reconnect_required: false,
+                })
+            }
+            PlaybackCommand::SetNormalisationPregainDb(pregain_db) => {
+                let changed = (self.config.normalisation_pregain_db - pregain_db).abs() > f64::EPSILON;
+                self.config.normalisation_pregain_db = pregain_db;
+                lock_unpoisoned(&self.state).normalisation_pregain_db = pregain_db;
+                if changed && self.runtime.is_some() {
+                    self.reload_player()?;
+                }
                 Ok(CommandOutcome {
                     transition: None,
                     gapless_action: None,
@@ -2497,10 +3587,15 @@ impl WebOsPlaybackEngine {
                 let changed = self.config.gapless != enabled;
                 self.config.gapless = enabled;
                 lock_unpoisoned(&self.gapless).set_gapless(enabled);
-                let mut state = lock_unpoisoned(&self.state);
-                state.gapless_enabled = enabled;
-                if !enabled {
-                    state.preloaded_uri = None;
+                {
+                    let mut state = lock_unpoisoned(&self.state);
+                    state.gapless_enabled = enabled;
+                    if !enabled {
+                        state.preloaded_uri = None;
+                    }
+                }
+                if changed && self.runtime.is_some() {
+                    self.reload_player()?;
                 }
                 Ok(CommandOutcome {
                     transition: None,
@@ -2509,9 +3604,67 @@ impl WebOsPlaybackEngine {
                     reconnect_required: false,
                 })
             }
+            PlaybackCommand::PauseForBackground => {
+                self.sink_bridge.on_lifecycle_background();
+                let was_playing = lock_unpoisoned(&self.state).playing;
+                if was_playing {
+                    if let Some(runtime) = &self.runtime {
+                        if let Some(spirc) = &runtime.spirc {
+                            record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "background_pause",
+                                spirc.pause(),
+                            )?;
+                        } else {
+                            runtime.player.pause();
+                        }
+                    }
+                    let mut state = lock_unpoisoned(&self.state);
+                    state.position_ms = state.effective_position_ms(now);
+                    state.position_updated_at = None;
+                    state.playback = Playback::Paused;
+                    state.playing = false;
+                }
+                Ok(CommandOutcome::none())
+            }
+            PlaybackCommand::ResumeFromForeground => {
+                let should_resume = self.sink_bridge.on_lifecycle_foreground();
+                if should_resume {
+                    if let Some(runtime) = &self.runtime {
+                        if let Some(spirc) = &runtime.spirc {
+                            record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "foreground_resume",
+                                spirc.play(),
+                            )?;
+                        } else {
+                            runtime.player.play();
+                        }
+                    }
+                    let mut state = lock_unpoisoned(&self.state);
+                    if state.track_uri.is_some() {
+                        state.playback = Playback::Playing;
+                        state.playing = true;
+                        state.position_updated_at = Some(now);
+                    }
+                }
+                Ok(CommandOutcome::none())
+            }
+            PlaybackCommand::DuckAudio => {
+                self.sink_bridge.set_ducking(true);
+                Ok(CommandOutcome::none())
+            }
+            PlaybackCommand::UnduckAudio => {
+                self.sink_bridge.set_ducking(false);
+                Ok(CommandOutcome::none())
+            }
+            PlaybackCommand::ReleaseFocus => {
+                self.sink_bridge.release_focus();
+                Ok(CommandOutcome::none())
+            }
             PlaybackCommand::Disconnect => {
-                // Preserve track URI, interpolated position, playing intent, and
-                // the entire queue across disconnect so async `reconnect()` resumes cleanly.
                 let mut state = lock_unpoisoned(&self.state);
                 let position_ms = state.effective_position_ms(now);
                 self.interrupted = Some(InterruptedPlayback {
@@ -2521,24 +3674,28 @@ impl WebOsPlaybackEngine {
                 });
                 state.session_connected = false;
                 state.active_client.clear();
+                state.active_device_id = None;
                 state.position_ms = position_ms;
                 state.position_updated_at = None;
                 if let Some(runtime) = &mut self.runtime {
                     runtime.spirc_active.store(false, Ordering::Release);
+                    if let Some(task) = runtime.cluster_task.take() {
+                        task.abort();
+                    }
                     if let Some(task) = runtime.spirc_task.take() {
                         task.abort();
                     }
                     if let Some(spirc) = runtime.spirc.take() {
-                        let _ = spirc.shutdown();
+                        self.disconnected_snapshot = spirc.disconnected_playback();
+                        if let Err(err) = spirc.shutdown() {
+                            log::warn!("Spotify Connect disconnect shutdown failed: {err}");
+                        }
                     }
                     runtime.session.shutdown();
                 }
                 Ok(CommandOutcome::none())
             }
             PlaybackCommand::Reconnect => {
-                // Synchronous command cannot perform network/TLS handshakes;
-                // honestly report `reconnect_required = true` without falsely
-                // marking a dead session as `session_connected = true`.
                 let connected = self
                     .runtime
                     .as_ref()

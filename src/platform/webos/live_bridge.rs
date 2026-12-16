@@ -31,7 +31,10 @@ use crate::account_cache;
 use crate::eq::{self, EqSettings};
 use crate::lyrics::{self, Line as LyricLine, Lyrics, Query as LyricsQuery};
 use crate::platform::webos::log_server;
+use crate::platform::webos::local_files::{self, CachedLocalTrack};
+use crate::platform::webos::paths as webos_paths;
 use crate::platform::webos::player_engine::{EngineConfig, PlaybackCommand, WebOsPlaybackEngine};
+use crate::platform::webos::storage_cache::{self, WEBOS_DEFAULT_AUDIO_CACHE_MB};
 use librespot_core::{SpotifyUri, spotify_id::SpotifyId};
 use librespot_metadata::{Metadata as _, Track as SessionTrack, artist::Artist as SessionArtist};
 
@@ -273,6 +276,16 @@ pub enum LiveCommand {
     ClearSearch,
     UpdateEq(EqSettings),
     RequestCover(String),
+    PauseForBackground,
+    ResumeFromForeground,
+    ReleaseAudioFocus,
+    ClearAudioCache,
+    ClearArtworkCache,
+    ClearPlayHistory,
+    RefreshStorageUsage,
+    SetAudioCacheQuotaMb(u64),
+    SetLocalFilesFolder(Option<String>),
+    RescanLocalFiles,
     ClearSession,
 }
 
@@ -654,9 +667,12 @@ impl WebOsLiveBridge {
         let cover_worker = thread::Builder::new()
             .name("webos-cover-loader".to_string())
             .spawn(move || {
+                let dirs = webos_paths::discover();
+                let _ = webos_paths::migrate_legacy_covers_cache(&dirs);
+                let art_dir = webos_paths::image_cache_dir_from_cache_root(&cache_dir);
                 run_cover_worker(
                     http,
-                    cache_dir.join("covers"),
+                    art_dir,
                     cover_rx,
                     decoded_ref,
                     on_change,
@@ -682,6 +698,11 @@ impl WebOsLiveBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    #[must_use]
+    pub fn command_sender(&self) -> mpsc::Sender<LiveCommand> {
+        self.cmd_tx.clone()
     }
 
     pub fn send(&self, cmd: LiveCommand) {
@@ -1185,8 +1206,11 @@ fn run_live_worker(
                 if local_engine.is_none()
                     && let Some(creds) = (auth.playback_credentials)()
                 {
+                    let initial_eq = snapshot.lock().unwrap_or_else(|e| e.into_inner()).eq;
                     local_engine = rt.block_on(try_start_local_engine(
                         creds,
+                        &cache_dir,
+                        initial_eq,
                         on_change.clone(),
                         &auth.on_playback_connected,
                     ));
@@ -1543,8 +1567,11 @@ fn run_live_worker(
                 if local_engine.is_none()
                     && let Some(creds) = (auth.playback_credentials)()
                 {
+                    let initial_eq = snapshot.lock().unwrap_or_else(|e| e.into_inner()).eq;
                     local_engine = rt.block_on(try_start_local_engine(
                         creds,
+                        &cache_dir,
+                        initial_eq,
                         on_change.clone(),
                         &auth.on_playback_connected,
                     ));
@@ -1618,7 +1645,20 @@ fn run_live_worker(
                             (!shuffle && !track.uri.is_empty()).then_some(track.uri.as_str()),
                         ))
                     } else {
-                        rt.block_on(transport.connect_play_uris(&token, &uris, start_index))
+                        let remote_uris: Vec<String> = uris
+                            .iter()
+                            .filter(|u| !local_files::is_local_uri(u))
+                            .cloned()
+                            .collect();
+                        if remote_uris.is_empty() {
+                            Err("локальные треки нельзя отправить на удалённое устройство Connect".to_string())
+                        } else {
+                            let remote_start = uris
+                                .get(start_index)
+                                .and_then(|sel| remote_uris.iter().position(|u| u == sel))
+                                .unwrap_or(0);
+                            rt.block_on(transport.connect_play_uris(&token, &remote_uris, remote_start))
+                        }
                     };
                     match connect_res {
                         Ok(()) => {
@@ -1999,6 +2039,82 @@ fn run_live_worker(
                 });
             }
             LiveCommand::RequestCover(_) => {}
+            LiveCommand::PauseForBackground => {
+                if let Some(ref mut engine) = local_engine {
+                    let _ = engine.execute_command(PlaybackCommand::PauseForBackground);
+                }
+            }
+            LiveCommand::ResumeFromForeground => {
+                if let Some(ref mut engine) = local_engine {
+                    let _ = engine.execute_command(PlaybackCommand::ResumeFromForeground);
+                }
+            }
+            LiveCommand::ReleaseAudioFocus => {
+                if let Some(ref mut engine) = local_engine {
+                    let _ = engine.execute_command(PlaybackCommand::ReleaseFocus);
+                }
+            }
+            LiveCommand::ClearAudioCache => {
+                let dirs = webos_paths::discover();
+                let live_cache = local_engine.as_ref().and_then(|e| e.session_cache());
+                let protected = std::collections::HashSet::new();
+                let clearing = std::sync::atomic::AtomicBool::new(false);
+                match storage_cache::clear_audio_cache(&dirs, live_cache.as_deref(), &protected, &clearing, false, None) {
+                    Ok(_) => log_server::push_log("INFO", "[CACHE] Audio cache cleared safely"),
+                    Err(e) => log_server::push_log("WARN", &format!("[CACHE] Clear audio cache failed: {e}")),
+                }
+            }
+            LiveCommand::ClearArtworkCache => {
+                let dirs = webos_paths::discover();
+                let clearing = std::sync::atomic::AtomicBool::new(false);
+                match storage_cache::clear_image_cache(&dirs, &clearing, None) {
+                    Ok(_) => log_server::push_log("INFO", "[CACHE] Artwork cache cleared safely"),
+                    Err(e) => log_server::push_log("WARN", &format!("[CACHE] Clear artwork cache failed: {e}")),
+                }
+            }
+            LiveCommand::ClearPlayHistory => {
+                let dirs = webos_paths::discover();
+                match storage_cache::clear_play_history(&dirs, None) {
+                    Ok(_) => log_server::push_log("INFO", "[CACHE] Play history cleared safely"),
+                    Err(e) => log_server::push_log("WARN", &format!("[CACHE] Clear play history failed: {e}")),
+                }
+            }
+            LiveCommand::RefreshStorageUsage => {
+                let dirs = webos_paths::discover();
+                let audio_b = storage_cache::measure_path(&dirs.audio_cache_dir(), true).unwrap_or(0);
+                let art_b = storage_cache::measure_path(&dirs.art_cache_dir(), true).unwrap_or(0);
+                log_server::push_log(
+                    "INFO",
+                    &format!("[CACHE] Usage audio={} art={}", storage_cache::format_bytes(audio_b), storage_cache::format_bytes(art_b)),
+                );
+            }
+            LiveCommand::SetAudioCacheQuotaMb(mb) => {
+                let clamped = mb.clamp(storage_cache::MIN_AUDIO_CACHE_MB, storage_cache::WEBOS_MAX_AUDIO_CACHE_MB);
+                if let Some(ref engine) = local_engine {
+                    let _ = engine.enforce_storage_quota();
+                }
+                log_server::push_log("INFO", &format!("[CACHE] Audio cache quota set to {clamped} MiB"));
+            }
+            LiveCommand::SetLocalFilesFolder(dir_opt) => {
+                let dirs: Vec<PathBuf> = dir_opt.into_iter().map(PathBuf::from).collect();
+                if let Some(ref mut engine) = local_engine {
+                    engine.set_local_files_dirs(dirs.clone());
+                }
+                let index = local_files::scan_local_folders(&dirs);
+                log_server::push_log(
+                    "INFO",
+                    &format!("[LOCAL] Indexed {} local audio tracks", index.len()),
+                );
+            }
+            LiveCommand::RescanLocalFiles => {
+                let app_dirs = webos_paths::discover();
+                let dirs = webos_paths::default_local_files_dirs_for(&app_dirs);
+                let index = local_files::scan_local_folders(&dirs);
+                log_server::push_log(
+                    "INFO",
+                    &format!("[LOCAL] Rescanned {} local audio tracks", index.len()),
+                );
+            }
         }
     }
 }
@@ -2037,11 +2153,28 @@ fn persist_snapshot(
 
 async fn try_start_local_engine(
     creds: Credentials,
+    cache_dir: &Path,
+    initial_eq: EqSettings,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     on_playback_connected: &Arc<dyn Fn(Credentials) + Send + Sync>,
 ) -> Option<WebOsPlaybackEngine> {
+    let eq_shared = eq::shared();
+    if let Ok(mut g) = eq_shared.lock() {
+        *g = initial_eq;
+    }
+    let app_dirs = webos_paths::discover();
+    let audio_cache_dir = app_dirs.audio_cache_dir();
+    let volume_dir = cache_dir.join("volume");
+    let quota_bytes = WEBOS_DEFAULT_AUDIO_CACHE_MB * storage_cache::BYTES_PER_MIB;
+    let local_dir = webos_paths::default_local_files_dirs_for(&app_dirs)
+        .into_iter()
+        .next();
     let config = EngineConfig {
-        eq: eq::shared(),
+        eq: eq_shared,
+        audio_cache_dir: Some(audio_cache_dir),
+        volume_dir: Some(volume_dir),
+        audio_cache_limit: Some(quota_bytes),
+        local_files: local_dir,
         ..EngineConfig::default()
     };
     let mut engine = WebOsPlaybackEngine::new(config.clone());
@@ -2051,9 +2184,8 @@ async fn try_start_local_engine(
     }
     match engine.connect(creds.clone(), None).await {
         Ok(()) => {
-            let reusable = config
-                .open_cache()
-                .ok()
+            let reusable = engine
+                .session_cache()
                 .and_then(|c| c.credentials())
                 .unwrap_or(creds);
             (on_playback_connected)(reusable);
@@ -2818,14 +2950,28 @@ fn join_artists(val: &Value) -> String {
 
 fn parse_track_object(track: &Value) -> Option<LiveTrackItem> {
     let uri = track.get("uri").and_then(Value::as_str)?.to_string();
-    let title = track.get("name").and_then(Value::as_str)?.to_string();
-    let artist = join_artists(track);
-    let album = track
+    let mut title = track.get("name").and_then(Value::as_str)?.to_string();
+    let mut artist = join_artists(track);
+    let mut album = track
         .get("album")
         .and_then(|a| a.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if local_files::is_local_uri(&uri) {
+        let mut local = CachedLocalTrack {
+            uri: uri.clone(),
+            title,
+            artist,
+            album,
+            duration_ms: track.get("duration_ms").and_then(Value::as_u64).unwrap_or(0) as u32,
+            is_local: true,
+        };
+        local.normalize_labels();
+        title = local.title;
+        artist = local.artist;
+        album = local.album;
+    }
     let duration_ms = track
         .get("duration_ms")
         .and_then(Value::as_u64)
@@ -3127,6 +3273,20 @@ async fn fetch_playlist_tracks_via_session(
         .map_err(|e| format!("session playlist read failed: {e}"))?;
     let mut out = Vec::new();
     for track_uri in pl.tracks().take(60) {
+        let uri_str = track_uri.to_uri();
+        if local_files::is_local_uri(&uri_str) {
+            if let Some(local) = CachedLocalTrack::from_uri(&uri_str) {
+                out.push(LiveTrackItem {
+                    uri: local.uri,
+                    title: local.title,
+                    artist: local.artist,
+                    album: local.album,
+                    duration_ms: local.duration_ms,
+                    image_url: None,
+                });
+            }
+            continue;
+        }
         if let Ok(tr) = Track::get(session, track_uri).await {
             let artist = tr
                 .artists

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -124,6 +124,7 @@ pub struct AudioCacheManager {
     dirs: AppDirs,
     policy: CacheQuotaPolicy,
     clearing_audio_cache: Arc<AtomicBool>,
+    clearing_image_cache: Arc<AtomicBool>,
 }
 
 impl AudioCacheManager {
@@ -132,6 +133,7 @@ impl AudioCacheManager {
             dirs,
             policy,
             clearing_audio_cache: Arc::new(AtomicBool::new(false)),
+            clearing_image_cache: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -157,6 +159,14 @@ impl AudioCacheManager {
 
     pub fn clearing_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.clearing_audio_cache)
+    }
+
+    pub fn is_clearing_image(&self) -> bool {
+        self.clearing_image_cache.load(Ordering::Acquire)
+    }
+
+    pub fn clearing_image_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.clearing_image_cache)
     }
 
     /// Creates a `librespot_core::cache::Cache` matching upstream `src/player.rs:78-87`
@@ -273,18 +283,86 @@ impl AudioCacheManager {
         let root = self.audio_cache_dir();
         reject_symlinks_in_hierarchy(&self.dirs.cache, &root, relative_path)?;
 
+        // Pre-write quota enforcement: if adding `data` would exceed `quota_bytes`,
+        // evict oldest entries first so the cache stays within budget.
+        let mut pre_eviction = None;
+        if self.policy.enabled {
+            let current_bytes = measure_path(&root, true)?;
+            let incoming_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+            if current_bytes.saturating_add(incoming_bytes) > self.policy.quota_bytes {
+                let target_bytes = self.policy.quota_bytes.saturating_sub(incoming_bytes);
+                let report =
+                    self.enforce_limit_internal(target_bytes, cache, protected_files, false)?;
+                if report.files_evicted > 0 {
+                    pre_eviction = Some(report);
+                }
+            }
+        }
+
         let target = root.join(relative_path);
         let write_once = || -> io::Result<()> {
+            use std::io::Write;
+            static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             // Re-verify after directory creation to guard against symlink races.
             reject_symlinks_in_hierarchy(&self.dirs.cache, &root, relative_path)?;
-            std::fs::write(&target, data)
+
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stem = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("cache");
+            let tmp_name = format!(".{stem}.{}.{seq}.tmp", std::process::id());
+            let tmp_path = match target.parent() {
+                Some(parent) => parent.join(tmp_name),
+                None => root.join(tmp_name),
+            };
+
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+
+            let write_res = (|| -> io::Result<()> {
+                let mut file = opts.open(&tmp_path)?;
+                file.write_all(data)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+
+            // Re-check target immediately before atomic rename.
+            if let Ok(meta) = std::fs::symlink_metadata(&target)
+                && meta.is_symlink()
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to traverse or write through symlink: {}",
+                        target.display()
+                    ),
+                ));
+            }
+
+            if let Err(err) = std::fs::rename(&tmp_path, &target) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            Ok(())
         };
 
         match write_once() {
-            Ok(()) => Ok(None),
+            Ok(()) => Ok(pre_eviction),
             Err(err) if is_enospc(&err) => {
                 let report = self.emergency_evict(cache, protected_files)?;
                 write_once()?;
@@ -301,21 +379,34 @@ impl AudioCacheManager {
         protected_files: &HashSet<PathBuf>,
         tracker: Option<&mut StorageUsageTracker>,
     ) -> Result<ClearReport, ClearCacheError> {
+        self.clear_audio_cache_checked(cache, protected_files, false, tracker)
+    }
+
+    /// Safely clears the audio cache directory, refusing with
+    /// [`ClearCacheError::Reconnecting`] when `is_reconnecting` is `true`.
+    pub fn clear_audio_cache_checked(
+        &self,
+        cache: Option<&Cache>,
+        protected_files: &HashSet<PathBuf>,
+        is_reconnecting: bool,
+        tracker: Option<&mut StorageUsageTracker>,
+    ) -> Result<ClearReport, ClearCacheError> {
         clear_audio_cache(
             &self.dirs,
             cache,
             protected_files,
             &self.clearing_audio_cache,
+            is_reconnecting,
             tracker,
         )
     }
 
-    /// Safely clears the artwork / image cache directory.
+    /// Safely clears the artwork / image cache directory using this manager's atomic guard.
     pub fn clear_image_cache(
         &self,
         tracker: Option<&mut StorageUsageTracker>,
     ) -> Result<ClearReport, ClearCacheError> {
-        clear_image_cache(&self.dirs, tracker)
+        clear_image_cache(&self.dirs, &self.clearing_image_cache, tracker)
     }
 
     /// Safely clears both audio and image caches.
@@ -325,11 +416,24 @@ impl AudioCacheManager {
         protected_files: &HashSet<PathBuf>,
         tracker: Option<&mut StorageUsageTracker>,
     ) -> Result<AllCachesClearReport, ClearCacheError> {
+        self.clear_all_caches_checked(cache, protected_files, false, tracker)
+    }
+
+    /// Safely clears both audio and image caches, respecting `is_reconnecting`.
+    pub fn clear_all_caches_checked(
+        &self,
+        cache: Option<&Cache>,
+        protected_files: &HashSet<PathBuf>,
+        is_reconnecting: bool,
+        tracker: Option<&mut StorageUsageTracker>,
+    ) -> Result<AllCachesClearReport, ClearCacheError> {
         clear_all_caches(
             &self.dirs,
             cache,
             protected_files,
             &self.clearing_audio_cache,
+            &self.clearing_image_cache,
+            is_reconnecting,
             tracker,
         )
     }
@@ -554,6 +658,8 @@ struct CacheFileEntry {
 fn collect_cache_files(root: &Path) -> io::Result<Vec<CacheFileEntry>> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
 
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir)? {
@@ -570,6 +676,13 @@ fn collect_cache_files(root: &Path) -> io::Result<Vec<CacheFileEntry>> {
             if meta.is_dir() {
                 stack.push(path);
             } else if meta.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
+                        continue;
+                    }
+                }
                 let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 files.push(CacheFileEntry {
                     path,
@@ -735,9 +848,54 @@ impl StorageSnapshot {
     }
 }
 
+/// Upstream `src/storage.rs` 3-bucket measurement parity:
+/// `[art_cache_dir, audio_cache_dir, history_file]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpstreamStorageBuckets {
+    pub art_cache: StorageSize,
+    pub audio_cache: StorageSize,
+    pub play_history: StorageSize,
+}
+
+impl UpstreamStorageBuckets {
+    pub const fn checking() -> Self {
+        Self {
+            art_cache: StorageSize::Checking,
+            audio_cache: StorageSize::Checking,
+            play_history: StorageSize::Checking,
+        }
+    }
+
+    pub const fn unavailable() -> Self {
+        Self {
+            art_cache: StorageSize::Unavailable,
+            audio_cache: StorageSize::Unavailable,
+            play_history: StorageSize::Unavailable,
+        }
+    }
+
+    pub const fn as_array(self) -> [StorageSize; 3] {
+        [self.art_cache, self.audio_cache, self.play_history]
+    }
+
+    pub fn total_bytes(self) -> Option<u64> {
+        match (self.art_cache, self.audio_cache, self.play_history) {
+            (StorageSize::Bytes(art), StorageSize::Bytes(audio), StorageSize::Bytes(hist)) => {
+                art.checked_add(audio)?.checked_add(hist)
+            }
+            _ => None,
+        }
+    }
+}
+
+enum ScanReceiver {
+    Snapshot(Receiver<StorageSnapshot>),
+    Full(Receiver<(StorageSnapshot, StorageSize)>),
+}
+
 struct PendingScan {
     generation: u64,
-    rx: Receiver<StorageSnapshot>,
+    rx: ScanReceiver,
 }
 
 /// Off-UI-thread storage usage tracker with generation-based invalidation.
@@ -748,6 +906,7 @@ struct PendingScan {
 /// never overwrite a post-clear `0 B` reading.
 pub struct StorageUsageTracker {
     snapshot: StorageSnapshot,
+    play_history: StorageSize,
     generation: u64,
     pending: Option<PendingScan>,
     checked: Option<Instant>,
@@ -764,6 +923,7 @@ impl StorageUsageTracker {
     pub fn new() -> Self {
         Self {
             snapshot: StorageSnapshot::checking(),
+            play_history: StorageSize::Checking,
             generation: 0,
             pending: None,
             checked: None,
@@ -782,6 +942,15 @@ impl StorageUsageTracker {
         self.snapshot
     }
 
+    /// Returns upstream-parity 3-bucket sizes `[art_cache, audio_cache, play_history]`.
+    pub fn upstream_buckets(&self) -> UpstreamStorageBuckets {
+        UpstreamStorageBuckets {
+            art_cache: self.snapshot.image_cache,
+            audio_cache: self.snapshot.audio_cache,
+            play_history: self.play_history,
+        }
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -795,6 +964,7 @@ impl StorageUsageTracker {
     pub fn invalidate(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.snapshot = StorageSnapshot::checking();
+        self.play_history = StorageSize::Checking;
         self.checked = None;
         self.generation
     }
@@ -803,7 +973,10 @@ impl StorageUsageTracker {
     /// Useful for custom executors and deterministic invalidation-race tests.
     pub fn attach_pending_scan(&mut self, rx: Receiver<StorageSnapshot>) -> u64 {
         let generation = self.generation;
-        self.pending = Some(PendingScan { generation, rx });
+        self.pending = Some(PendingScan {
+            generation,
+            rx: ScanReceiver::Snapshot(rx),
+        });
         generation
     }
 
@@ -814,11 +987,16 @@ impl StorageUsageTracker {
             return false;
         };
         let pending_gen = pending.generation;
-        match pending.rx.try_recv() {
-            Ok(measured) => {
+        let recv_result = match &pending.rx {
+            ScanReceiver::Snapshot(rx) => rx.try_recv().map(|s| (s, self.play_history)),
+            ScanReceiver::Full(rx) => rx.try_recv(),
+        };
+        match recv_result {
+            Ok((measured, history)) => {
                 self.pending = None;
                 if pending_gen == self.generation {
                     self.snapshot = measured;
+                    self.play_history = history;
                     self.checked = Some(Instant::now());
                     true
                 } else {
@@ -829,6 +1007,7 @@ impl StorageUsageTracker {
                 self.pending = None;
                 if pending_gen == self.generation {
                     self.snapshot = StorageSnapshot::unavailable();
+                    self.play_history = StorageSize::Unavailable;
                     self.checked = Some(Instant::now());
                 }
                 false
@@ -862,10 +1041,11 @@ impl StorageUsageTracker {
         });
     }
 
-    /// Synchronously measures all 3 buckets and updates the tracker snapshot.
+    /// Synchronously measures all buckets and updates the tracker snapshot.
     pub fn refresh_blocking(&mut self, dirs: &AppDirs) -> StorageSnapshot {
         self.pending = None;
         let measured = measure_storage_snapshot(dirs);
+        self.play_history = measure_path(&paths::history_file(dirs), false).into();
         self.snapshot = measured;
         self.checked = Some(Instant::now());
         measured
@@ -884,7 +1064,8 @@ impl StorageUsageTracker {
             .name("webos-storage-usage".into())
             .spawn(move || {
                 let measured = measure_storage_snapshot(&dirs);
-                let _ = tx.send(measured);
+                let history = measure_path(&paths::history_file(&dirs), false).into();
+                let _ = tx.send((measured, history));
                 if let Some(ctx) = ctx {
                     ctx.request_repaint();
                 }
@@ -892,12 +1073,13 @@ impl StorageUsageTracker {
             Ok(_) => {
                 self.pending = Some(PendingScan {
                     generation: scan_gen,
-                    rx,
+                    rx: ScanReceiver::Full(rx),
                 });
             }
             Err(error) => {
                 log::warn!("could not start webOS storage measurement: {error}");
                 self.snapshot = StorageSnapshot::unavailable();
+                self.play_history = StorageSize::Unavailable;
                 self.checked = Some(Instant::now());
             }
         }
@@ -917,6 +1099,16 @@ pub fn measure_storage_snapshot(dirs: &AppDirs) -> StorageSnapshot {
         audio_cache,
         image_cache,
         app_data,
+    }
+}
+
+/// Measures upstream's exact 3 buckets (`[art_cache_dir, audio_cache_dir, history_file]`)
+/// synchronously.
+pub fn measure_upstream_buckets(dirs: &AppDirs) -> UpstreamStorageBuckets {
+    UpstreamStorageBuckets {
+        art_cache: measure_path(&paths::image_cache_dir(dirs), false).into(),
+        audio_cache: measure_path(&paths::audio_cache_dir(dirs), true).into(),
+        play_history: measure_path(&paths::history_file(dirs), false).into(),
     }
 }
 
@@ -941,8 +1133,16 @@ pub fn measure_app_data(dirs: &AppDirs) -> io::Result<u64> {
     };
 
     let mut total = 0_u64;
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     for root in roots {
-        let size = measure_path_excluding(root, true, &excluded)?;
+        let size = measure_path_excluding_inner(
+            root,
+            true,
+            &excluded,
+            #[cfg(unix)]
+            &mut seen_inodes,
+        )?;
         total = total
             .checked_add(size)
             .ok_or_else(|| io::Error::other("storage size overflow"))?;
@@ -958,8 +1158,26 @@ pub fn measure_path(path: &Path, recursive: bool) -> io::Result<u64> {
 }
 
 /// Like [`measure_path`], skipping any directory or file whose normalized path
-/// matches or lies under any entry in `excluded`.
+/// matches or lies under any entry in `excluded`, and deduplicating Unix
+/// hardlinks (`(dev, ino)` when `nlink() > 1`).
 pub fn measure_path_excluding(path: &Path, recursive: bool, excluded: &[&Path]) -> io::Result<u64> {
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    measure_path_excluding_inner(
+        path,
+        recursive,
+        excluded,
+        #[cfg(unix)]
+        &mut seen_inodes,
+    )
+}
+
+fn measure_path_excluding_inner(
+    path: &Path,
+    recursive: bool,
+    excluded: &[&Path],
+    #[cfg(unix)] seen_inodes: &mut HashSet<(u64, u64)>,
+) -> io::Result<u64> {
     let excluded_norm: Vec<PathBuf> = excluded.iter().map(|p| normalize_lexical(p)).collect();
     let mut total = 0_u64;
     let mut stack = vec![path.to_path_buf()];
@@ -982,6 +1200,13 @@ pub fn measure_path_excluding(path: &Path, recursive: bool, excluded: &[&Path]) 
             continue;
         }
         if metadata.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() > 1 && !seen_inodes.insert((metadata.dev(), metadata.ino())) {
+                    continue;
+                }
+            }
             total = total
                 .checked_add(metadata.len())
                 .ok_or_else(|| io::Error::other("storage size overflow"))?;
@@ -1066,8 +1291,11 @@ impl AllCachesClearReport {
 /// Structured errors returned when cache clearing is refused or fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClearCacheError {
-    /// Another audio cache clear is already running concurrently.
+    /// Another cache clear of the same kind is already running concurrently.
     AlreadyInProgress,
+    /// Playback / session is reconnecting; clearing audio cache is deferred
+    /// (matches upstream `ClearAudioError::Reconnecting`).
+    Reconnecting,
     /// Target cache folder (or an ancestor inside `dirs.cache`) is a symlink
     /// (matches upstream `ClearAudioError::FolderIsLink`).
     FolderIsLink,
@@ -1082,6 +1310,7 @@ impl std::fmt::Display for ClearCacheError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AlreadyInProgress => write!(f, "cache clear already in progress"),
+            Self::Reconnecting => write!(f, "cannot clear audio cache while reconnecting"),
             Self::FolderIsLink => write!(f, "cache folder is a symbolic link"),
             Self::UnsafePath(reason) => write!(f, "refused unsafe cache clear path: {reason}"),
             Self::Failed(detail) => write!(f, "cache clear failed: {detail}"),
@@ -1268,8 +1497,13 @@ pub fn clear_audio_cache(
     cache: Option<&Cache>,
     protected_files: &HashSet<PathBuf>,
     clearing_audio_cache: &AtomicBool,
+    is_reconnecting: bool,
     mut tracker: Option<&mut StorageUsageTracker>,
 ) -> Result<ClearReport, ClearCacheError> {
+    if is_reconnecting {
+        return Err(ClearCacheError::Reconnecting);
+    }
+
     let audio_dir = paths::audio_cache_dir(dirs);
     validate_clearable_cache_path(&audio_dir, dirs)?;
 
@@ -1301,19 +1535,45 @@ pub fn clear_audio_cache(
 }
 
 /// Safely clears the artwork / image cache directory (`paths::image_cache_dir(dirs)`),
-/// keeping the root directory intact and invalidating `tracker`.
+/// using an atomic `clearing_image_cache` guard against concurrent double-clears,
+/// keeping the root directory intact, and invalidating `tracker`.
 pub fn clear_image_cache(
     dirs: &AppDirs,
+    clearing_image_cache: &AtomicBool,
     mut tracker: Option<&mut StorageUsageTracker>,
 ) -> Result<ClearReport, ClearCacheError> {
     let image_dir = paths::image_cache_dir(dirs);
     validate_clearable_cache_path(&image_dir, dirs)?;
 
+    if clearing_image_cache
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(ClearCacheError::AlreadyInProgress);
+    }
+    let _guard = ClearingGuard(clearing_image_cache);
+
     if let Some(t) = tracker.as_deref_mut() {
         t.invalidate();
     }
 
-    let report = clear_dir_contents(&image_dir, None, &HashSet::new())?;
+    let mut report = clear_dir_contents(&image_dir, None, &HashSet::new())?;
+
+    // Also clean up any legacy `<cache>/covers` files if present and safe.
+    let legacy_covers = paths::legacy_covers_cache_dir(dirs);
+    if legacy_covers.exists() && validate_clearable_cache_path(&legacy_covers, dirs).is_ok() {
+        let legacy_report = clear_dir_contents(&legacy_covers, None, &HashSet::new())?;
+        report.bytes_cleared = report
+            .bytes_cleared
+            .saturating_add(legacy_report.bytes_cleared);
+        report.files_removed = report
+            .files_removed
+            .saturating_add(legacy_report.files_removed);
+        report.empty_dirs_pruned = report
+            .empty_dirs_pruned
+            .saturating_add(legacy_report.empty_dirs_pruned);
+        let _ = std::fs::remove_dir(&legacy_covers);
+    }
 
     if !image_dir.exists() {
         std::fs::create_dir_all(&image_dir)
@@ -1333,6 +1593,8 @@ pub fn clear_all_caches(
     cache: Option<&Cache>,
     protected_files: &HashSet<PathBuf>,
     clearing_audio_cache: &AtomicBool,
+    clearing_image_cache: &AtomicBool,
+    is_reconnecting: bool,
     mut tracker: Option<&mut StorageUsageTracker>,
 ) -> Result<AllCachesClearReport, ClearCacheError> {
     let audio = clear_audio_cache(
@@ -1340,10 +1602,71 @@ pub fn clear_all_caches(
         cache,
         protected_files,
         clearing_audio_cache,
+        is_reconnecting,
         tracker.as_deref_mut(),
     )?;
-    let image = clear_image_cache(dirs, tracker)?;
+    let image = clear_image_cache(dirs, clearing_image_cache, tracker)?;
     Ok(AllCachesClearReport { audio, image })
+}
+
+/// Safely removes the local play history file (`dirs.history_file()`) without
+/// following symlinks, invalidating `tracker` before and after removal.
+pub fn clear_play_history(
+    dirs: &AppDirs,
+    mut tracker: Option<&mut StorageUsageTracker>,
+) -> Result<ClearReport, ClearCacheError> {
+    let history = paths::history_file(dirs);
+    let meta = match std::fs::symlink_metadata(&history) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(t) = tracker {
+                t.invalidate();
+            }
+            return Ok(ClearReport::default());
+        }
+        Err(err) => {
+            return Err(ClearCacheError::Failed(format!(
+                "{}: {err}",
+                history.display()
+            )));
+        }
+    };
+    if meta.is_symlink() {
+        return Err(ClearCacheError::FolderIsLink);
+    }
+    if !meta.is_file() {
+        return Err(ClearCacheError::UnsafePath(format!(
+            "history path is not a regular file: {}",
+            history.display()
+        )));
+    }
+
+    if let Some(t) = tracker.as_deref_mut() {
+        t.invalidate();
+    }
+
+    match std::fs::remove_file(&history) {
+        Ok(()) => {
+            if let Some(t) = tracker {
+                t.invalidate();
+            }
+            Ok(ClearReport {
+                bytes_cleared: meta.len(),
+                files_removed: 1,
+                ..ClearReport::default()
+            })
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(t) = tracker {
+                t.invalidate();
+            }
+            Ok(ClearReport::default())
+        }
+        Err(err) => Err(ClearCacheError::Failed(format!(
+            "{}: {err}",
+            history.display()
+        ))),
+    }
 }
 
 fn clear_dir_contents(
@@ -1465,6 +1788,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 pub enum StoragePathKind {
     AudioCache,
     ImageCache,
+    PlayHistory,
     AppData,
     Credentials,
     Logs,
@@ -1501,8 +1825,26 @@ impl StoragePathsView {
         quota_policy: CacheQuotaPolicy,
         usage_snapshot: StorageSnapshot,
     ) -> Self {
+        let play_history = measure_path(&paths::history_file(dirs), false).into();
+        Self::from_dirs_with_history(
+            dirs,
+            local_files_folder,
+            quota_policy,
+            usage_snapshot,
+            play_history,
+        )
+    }
+
+    pub fn from_dirs_with_history(
+        dirs: &AppDirs,
+        local_files_folder: Option<&Path>,
+        quota_policy: CacheQuotaPolicy,
+        usage_snapshot: StorageSnapshot,
+        play_history: StorageSize,
+    ) -> Self {
         let audio_path = paths::audio_cache_dir(dirs);
         let image_path = paths::image_cache_dir(dirs);
+        let history_path = paths::history_file(dirs);
         let app_data_path = dirs.state.clone();
         let creds_path = paths::credentials_dir(dirs);
         let logs_path = paths::logs_path(dirs);
@@ -1533,6 +1875,17 @@ impl StoragePathsView {
                 path: image_path,
                 size: Some(usage_snapshot.image_cache),
                 size_display: format_storage_size(usage_snapshot.image_cache),
+                quota_bytes: None,
+                quota_display: None,
+                clearable: true,
+            },
+            StoragePathRow {
+                kind: StoragePathKind::PlayHistory,
+                label: "Play history".to_string(),
+                path_display: history_path.display().to_string(),
+                path: history_path,
+                size: Some(play_history),
+                size_display: format_storage_size(play_history),
                 quota_bytes: None,
                 quota_display: None,
                 clearable: true,
@@ -1917,13 +2270,13 @@ mod tests {
         std::fs::create_dir_all(nested_dirs.audio_cache_dir()).unwrap();
         std::fs::write(nested_dirs.audio_cache_dir().join("song"), [1; 16]).unwrap();
         let busy = AtomicBool::new(false);
-        let cleared = clear_audio_cache(&nested_dirs, None, &empty, &busy, None).unwrap();
+        let cleared = clear_audio_cache(&nested_dirs, None, &empty, &busy, false, None).unwrap();
         assert_eq!(cleared.bytes_cleared, 16);
 
         // Concurrent double-clear race guard:
         let busy = AtomicBool::new(true);
         assert_eq!(
-            clear_audio_cache(&dirs, None, &empty, &busy, None),
+            clear_audio_cache(&dirs, None, &empty, &busy, false, None),
             Err(ClearCacheError::AlreadyInProgress)
         );
         assert!(dirs.credentials_dir().join("token").exists());
@@ -1943,7 +2296,7 @@ mod tests {
         let local_music = sb.root.join("usb_music");
         let view = StoragePathsView::from_dirs(&dirs, Some(&local_music), policy, snap);
 
-        assert_eq!(view.rows.len(), 6);
+        assert_eq!(view.rows.len(), 7);
         let audio = view.row(StoragePathKind::AudioCache).unwrap();
         assert_eq!(audio.size_display, "64.0 MB");
         assert_eq!(audio.quota_bytes, Some(128 * BYTES_PER_MIB));

@@ -53,6 +53,10 @@ pub const MAX_POLYPHASE_UPSAMPLE: usize = 2048;
 /// Maximum directory nesting depth when scanning a local files folder on TV/USB.
 pub const MAX_SCAN_DEPTH: usize = 16;
 
+/// Maximum number of local audio files indexed from a USB/TV folder scan to
+/// bound memory usage on 512 MB ARMv7 TVs.
+pub const MAX_INDEXED_FILES: usize = 10_000;
+
 /// Allowed duration difference (in seconds) when matching a `spotify:local:`
 /// URI against a scanned local file, matching upstream tolerance.
 pub const DURATION_MATCH_TOLERANCE_SECS: u32 = 2;
@@ -76,7 +80,7 @@ const CONTINUOUS_LUT_PHASES: usize = 256;
 /// Minimum and maximum half-filter lengths for `ContinuousSincResampler`.
 /// Always a multiple of 8 so the stereo inner loop uses `as_chunks::<8>()`.
 const CONTINUOUS_MIN_HALF: usize = 16;
-const CONTINUOUS_MAX_HALF: usize = 64;
+const CONTINUOUS_MAX_HALF: usize = 128;
 
 /// Vector lanes for stereo dot product in `ContinuousSincResampler`.
 const CONTINUOUS_LANES: usize = 8;
@@ -148,17 +152,38 @@ struct ContinuousSincResampler {
     phase_num: u64,
 }
 
+/// Zero-th order modified Bessel function of the first kind `I_0(z)` for
+/// Kaiser window computation.
+fn bessel_i0(z: f64) -> f64 {
+    let half_z = 0.5 * z;
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for k in 1..=32 {
+        let ratio = half_z / f64::from(k);
+        term *= ratio * ratio;
+        sum += term;
+        if term < sum * 1e-15 {
+            break;
+        }
+    }
+    sum
+}
+
 impl ContinuousSincResampler {
     fn new(from_hz: u32, to_hz: u32, channels: usize) -> Self {
         let ratio = f64::from(to_hz) / f64::from(from_hz);
-        let cutoff = 0.475 * ratio.min(1.0);
-        // Scale half-length with downsampling ratio so we keep >= 8 sinc
-        // zero-crossings per side, rounded up to a multiple of 8 for SIMD lanes.
+        let cutoff = 0.45 * ratio.min(1.0);
+        // Scale half-length with downsampling ratio so we keep >= 10 sinc
+        // zero-crossings per side (up to 256 taps), rounded up to a multiple of 8.
         let downsample = (f64::from(from_hz) / f64::from(to_hz)).max(1.0);
-        let desired_half = (8.0 * downsample).ceil() as usize;
+        let desired_half = (10.0 * downsample).ceil() as usize;
         let aligned_half = desired_half.div_ceil(CONTINUOUS_LANES) * CONTINUOUS_LANES;
         let half = aligned_half.clamp(CONTINUOUS_MIN_HALF, CONTINUOUS_MAX_HALF);
         let taps = half * 2;
+
+        // Kaiser window with beta = 9.0 (~90+ dB stopband attenuation).
+        const KAISER_BETA: f64 = 9.0;
+        let inv_i0_beta = 1.0 / bessel_i0(KAISER_BETA);
 
         let half_f64 = half as f64;
         let mut lut = Vec::with_capacity((CONTINUOUS_LUT_PHASES + 1) * taps);
@@ -169,7 +194,11 @@ impl ContinuousSincResampler {
             for k in 0..taps {
                 let u = offset + half_f64 - 1.0 - k as f64;
                 let x = u / half_f64;
-                let window = 0.42 + 0.5 * (PI * x).cos() + 0.08 * (2.0 * PI * x).cos();
+                let window = if x.abs() >= 1.0 {
+                    0.0
+                } else {
+                    bessel_i0(KAISER_BETA * (1.0 - x * x).sqrt()) * inv_i0_beta
+                };
                 let angle = 2.0 * PI * cutoff * u;
                 let sinc = if u.abs() < 1e-12 {
                     1.0
@@ -307,7 +336,8 @@ impl UniversalResampler {
             ResamplerBackend::PassThrough
         } else {
             let up = polyphase_upsample_factor(from_hz, to_hz);
-            if up <= MAX_POLYPHASE_UPSAMPLE {
+            let is_high_ratio_downsample = u64::from(from_hz) > u64::from(to_hz) * 2;
+            if up <= MAX_POLYPHASE_UPSAMPLE && !is_high_ratio_downsample {
                 match Resampler::new(from_hz, to_hz, channels) {
                     Some(resampler) => ResamplerBackend::Polyphase(resampler),
                     None => ResamplerBackend::PassThrough,
@@ -657,14 +687,17 @@ impl WavBackend {
                         let mut off = 4usize;
                         while off + 8 <= list_buf.len() {
                             let sub_id = &list_buf[off..off + 4];
-                            let sub_len = u32::from_le_bytes([
+                            let sub_len = u64::from(u32::from_le_bytes([
                                 list_buf[off + 4],
                                 list_buf[off + 5],
                                 list_buf[off + 6],
                                 list_buf[off + 7],
-                            ]) as usize;
+                            ]));
                             let val_start = off + 8;
-                            let val_end = val_start.saturating_add(sub_len).min(list_buf.len());
+                            let val_end = (val_start as u64)
+                                .saturating_add(sub_len)
+                                .min(list_buf.len() as u64)
+                                as usize;
                             let raw_str = String::from_utf8_lossy(&list_buf[val_start..val_end]);
                             let trimmed = raw_str.trim_end_matches('\0').trim();
                             if !trimmed.is_empty() {
@@ -676,15 +709,19 @@ impl WavBackend {
                                     _ => {}
                                 }
                             }
-                            let padded = sub_len + (sub_len & 1);
-                            off = val_start.saturating_add(padded);
+                            let padded = sub_len.saturating_add(sub_len & 1);
+                            let next_off = (val_start as u64).saturating_add(padded);
+                            if next_off >= list_buf.len() as u64 {
+                                break;
+                            }
+                            off = next_off as usize;
                         }
                     }
                 }
                 _ => {}
             }
 
-            let padded_size = chunk_size + (chunk_size & 1);
+            let padded_size = chunk_size.saturating_add(chunk_size & 1);
             pos = chunk_data_start.saturating_add(padded_size);
         }
 
@@ -954,16 +991,28 @@ impl SymphoniaBackend {
             };
 
             let spec = *decoded.spec();
-            self.channels = spec.channels.count().max(1);
+            let new_channels = spec.channels.count().max(1);
+            let rate_changed = spec.rate > 0 && spec.rate != self.sample_rate;
+            let channels_changed = new_channels != self.channels;
+            if spec.rate > 0 {
+                self.sample_rate = spec.rate;
+            }
+            self.channels = new_channels;
             let frames = decoded.frames();
             if frames == 0 {
                 continue;
             }
 
-            let needs_realloc = self
-                .sample_buf
-                .as_ref()
-                .is_none_or(|b| b.capacity() < decoded.capacity() * self.channels);
+            let required_samples = decoded
+                .capacity()
+                .checked_mul(self.channels)
+                .ok_or_else(|| LocalFileError::Decode("sample buffer capacity overflow".into()))?;
+            let needs_realloc = rate_changed
+                || channels_changed
+                || self
+                    .sample_buf
+                    .as_ref()
+                    .is_none_or(|b| b.capacity() < required_samples);
             if needs_realloc {
                 self.sample_buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
             }
@@ -1029,6 +1078,11 @@ pub struct LocalFileDecoder {
 }
 
 impl LocalFileDecoder {
+    /// Opens `path` configured for LG webOS 3.5's 48 kHz stereo output.
+    pub fn open_for_tv(path: &Path) -> Result<Self, LocalFileError> {
+        Self::open(path, TV_TARGET_SAMPLE_RATE)
+    }
+
     /// Opens `path` and prepares decoding + stereo normalization + resampling
     /// to `target_hz`.
     pub fn open(path: &Path, target_hz: u32) -> Result<Self, LocalFileError> {
@@ -1098,6 +1152,28 @@ impl LocalFileDecoder {
         }
     }
 
+    /// Decodes the next chunk of stereo `i16` samples at `target_hz` into `buf`
+    /// (clearing `buf` first). Returns the number of stereo frames written
+    /// (`buf.len() / 2`), or `Ok(0)` at end-of-stream.
+    pub fn next_chunk_i16(&mut self, buf: &mut Vec<i16>) -> Result<usize, LocalFileError> {
+        buf.clear();
+        let mut f32_buf = Vec::new();
+        let frames = self.next_chunk_f32(&mut f32_buf)?;
+        if frames == 0 {
+            return Ok(0);
+        }
+        buf.reserve(f32_buf.len());
+        for s in f32_buf {
+            let clamped = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            buf.push((clamped * 32767.0).round() as i16);
+        }
+        Ok(frames)
+    }
+
     /// Decodes the next chunk of stereo `f32` samples at `target_hz` into `buf`
     /// (clearing `buf` first). Returns the number of stereo frames written
     /// (`buf.len() / 2`), or `Ok(0)` at end-of-stream.
@@ -1108,14 +1184,14 @@ impl LocalFileDecoder {
         }
 
         loop {
-            let (source_frames, source_channels) = match &mut self.backend {
+            let (source_frames, source_channels, source_rate) = match &mut self.backend {
                 DecoderBackend::Wav(wav) => {
                     let frames = wav.read_chunk_f32(&mut self.raw_interleaved)?;
-                    (frames, wav.channels)
+                    (frames, wav.channels, self.metadata.sample_rate)
                 }
                 DecoderBackend::Symphonia(sym) => {
                     let frames = sym.read_chunk_f32(&mut self.raw_interleaved)?;
-                    (frames, sym.channels)
+                    (frames, sym.channels, sym.sample_rate)
                 }
             };
 
@@ -1126,6 +1202,13 @@ impl LocalFileDecoder {
                 self.emitted_output_frames += out_frames as u64;
                 return Ok(out_frames);
             }
+
+            if source_rate > 0 && source_rate != self.resampler.from_hz() {
+                self.resampler.flush(buf);
+                self.resampler = UniversalResampler::new(source_rate, self.target_hz, 2)?;
+                self.metadata.sample_rate = source_rate;
+            }
+            self.metadata.channels = source_channels;
 
             self.stereo_source.clear();
             normalize_to_stereo(
@@ -1206,20 +1289,105 @@ const HANGUL_T_COUNT: u32 = 28;
 const HANGUL_N_COUNT: u32 = HANGUL_V_COUNT * HANGUL_T_COUNT; // 588
 const HANGUL_S_COUNT: u32 = HANGUL_L_COUNT * HANGUL_N_COUNT; // 11172
 
-/// Canonical Combining Class (CCC) for combining marks used in NFC ordering.
+/// Canonical Combining Class (CCC) for combining marks across Latin,
+/// Cyrillic, Greek, Hebrew, Arabic, Thai, and Japanese Kana.
 const fn combining_class(c: char) -> u8 {
     match c {
         // Japanese Kana Voiced / Semi-voiced sound marks
         '\u{3099}' | '\u{309A}' => 8,
-        // Cedilla / Ogonek
-        '\u{0327}' | '\u{0328}' => 202,
-        // Horn (Vietnamese ơ / ư)
+        // Thai Phinthu
+        '\u{0E3A}' => 9,
+        // Hebrew points (Sheva .. Rafe, Shin/Sin dots)
+        '\u{05B0}' => 10,
+        '\u{05B1}' => 11,
+        '\u{05B2}' => 12,
+        '\u{05B3}' => 13,
+        '\u{05B4}' => 14,
+        '\u{05B5}' => 15,
+        '\u{05B6}' => 16,
+        '\u{05B7}' => 17,
+        '\u{05B8}' | '\u{05C7}' => 18,
+        '\u{05B9}'..='\u{05BA}' => 19,
+        '\u{05BB}' => 20,
+        '\u{05BC}' => 21,
+        '\u{05BD}' => 22,
+        '\u{05BF}' => 23,
+        '\u{05C1}' => 24,
+        '\u{05C2}' => 25,
+        // Arabic tashkeel (Fathatan .. Sukun, Superscript Alef)
+        '\u{064B}' => 27,
+        '\u{064C}' => 28,
+        '\u{064D}' => 29,
+        '\u{064E}' => 30,
+        '\u{064F}' => 31,
+        '\u{0650}' => 32,
+        '\u{0651}' => 33,
+        '\u{0652}' => 34,
+        '\u{0670}' => 35,
+        // Thai vowels below & tone marks
+        '\u{0E38}'..='\u{0E39}' => 103,
+        '\u{0E48}'..='\u{0E4B}' => 107,
+        // Overlays (Combining Diacritical Marks)
+        '\u{0334}'..='\u{0338}' => 1,
+        // Attached below (Palatalized/Retroflex hook, Cedilla, Ogonek)
+        '\u{0321}'..='\u{0322}' | '\u{0327}'..='\u{0328}' => 202,
+        // Attached top-right (Horn for Vietnamese ơ / ư)
         '\u{031B}' => 216,
-        // Below marks (dot below, comma below, etc.)
-        '\u{0323}' | '\u{0326}' => 220,
-        // Above marks (grave, acute, circumflex, tilde, macron, breve, dot above,
-        // diaeresis, hook above, ring above, double acute, caron, Greek marks)
-        '\u{0300}'..='\u{0314}' | '\u{0342}'..='\u{0344}' => 230,
+        // Below marks (Latin/Greek/Hebrew/Arabic)
+        '\u{0316}'..='\u{0319}'
+        | '\u{031C}'..='\u{0320}'
+        | '\u{0323}'..='\u{0326}'
+        | '\u{0329}'..='\u{0333}'
+        | '\u{0339}'..='\u{033C}'
+        | '\u{0347}'..='\u{0349}'
+        | '\u{034D}'..='\u{034E}'
+        | '\u{0353}'..='\u{0356}'
+        | '\u{0359}'..='\u{035A}'
+        | '\u{0591}'
+        | '\u{0596}'
+        | '\u{059B}'
+        | '\u{05A2}'..='\u{05A7}'
+        | '\u{05AA}'
+        | '\u{05C5}'
+        | '\u{0655}'..='\u{0656}'
+        | '\u{065C}'
+        | '\u{06E3}'
+        | '\u{06EA}'
+        | '\u{06ED}' => 220,
+        // Hebrew below-right / left marks
+        '\u{059A}' | '\u{05AD}' => 222,
+        '\u{05AE}' => 228,
+        // Above marks (Latin, Greek, Cyrillic, Hebrew, Arabic)
+        '\u{0300}'..='\u{0314}'
+        | '\u{033D}'..='\u{0344}'
+        | '\u{0346}'
+        | '\u{034A}'..='\u{034C}'
+        | '\u{0350}'..='\u{0352}'
+        | '\u{0357}'
+        | '\u{035B}'
+        | '\u{0363}'..='\u{036F}'
+        | '\u{0483}'..='\u{0487}'
+        | '\u{0592}'..='\u{0595}'
+        | '\u{0597}'..='\u{0599}'
+        | '\u{059C}'..='\u{05A1}'
+        | '\u{05A8}'..='\u{05A9}'
+        | '\u{05AB}'..='\u{05AC}'
+        | '\u{05AF}'
+        | '\u{05C4}'
+        | '\u{0610}'..='\u{061A}'
+        | '\u{0653}'..='\u{0654}'
+        | '\u{0657}'..='\u{065B}'
+        | '\u{065D}'..='\u{065F}'
+        | '\u{06D6}'..='\u{06DC}'
+        | '\u{06DF}'..='\u{06E2}'
+        | '\u{06E4}'
+        | '\u{06E7}'..='\u{06E8}'
+        | '\u{06EB}'..='\u{06EC}' => 230,
+        // Above-right marks
+        '\u{0315}' | '\u{031A}' | '\u{0358}' => 232,
+        // Double below / double above marks
+        '\u{035C}' | '\u{035F}' | '\u{0362}' => 233,
+        '\u{035D}'..='\u{035E}' | '\u{0360}'..='\u{0361}' => 234,
         // Greek ypogegrammeni
         '\u{0345}' => 240,
         _ => 0,
@@ -1232,11 +1400,48 @@ const fn combining_class(c: char) -> u8 {
 /// - Algorithmic Korean Hangul Jamo composition (`L + V [+ T] -> Syllable`).
 /// - Canonical composition for Latin-1, Latin Extended-A/B/Additional,
 ///   Vietnamese, Pinyin, Cyrillic, Greek, and Japanese Hiragana/Katakana.
+/// Recursively pushes the canonical NFD decomposition of `c` into `out`.
+fn push_nfd(c: char, out: &mut Vec<char>) {
+    let cp = c as u32;
+    // Hangul algorithmic decomposition (Unicode Standard §3.12).
+    if (HANGUL_S_BASE..HANGUL_S_BASE + HANGUL_S_COUNT).contains(&cp) {
+        let s_idx = cp - HANGUL_S_BASE;
+        let l = HANGUL_L_BASE + s_idx / HANGUL_N_COUNT;
+        let v = HANGUL_V_BASE + (s_idx % HANGUL_N_COUNT) / HANGUL_T_COUNT;
+        let t_idx = s_idx % HANGUL_T_COUNT;
+        if let Some(ch) = char::from_u32(l) {
+            out.push(ch);
+        }
+        if let Some(ch) = char::from_u32(v) {
+            out.push(ch);
+        }
+        if t_idx > 0
+            && let Some(ch) = char::from_u32(HANGUL_T_BASE + t_idx)
+        {
+            out.push(ch);
+        }
+        return;
+    }
+    if let Some(single) = singleton_decomposition(c) {
+        push_nfd(single, out);
+        return;
+    }
+    if let Some((base, mark)) = decompose_pair(c) {
+        push_nfd(base, out);
+        out.push(mark);
+        return;
+    }
+    out.push(c);
+}
+
 pub fn normalize_nfc(input: &str) -> String {
     if input.is_ascii() {
         return input.to_owned();
     }
-    let chars: Vec<char> = input.chars().collect();
+    let mut chars = Vec::with_capacity(input.len());
+    for c in input.chars() {
+        push_nfd(c, &mut chars);
+    }
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
 
@@ -1740,6 +1945,475 @@ const fn compose_pair(base: char, mark: char) -> Option<char> {
         ('ヘ', '\u{309A}') => Some('ペ'),
         ('ホ', '\u{309A}') => Some('ポ'),
 
+        // Extra Cyrillic compositions
+        ('И', '\u{0300}') => Some('Ѝ'),
+        ('и', '\u{0300}') => Some('ѝ'),
+        ('Е', '\u{0300}') => Some('Ѐ'),
+        ('е', '\u{0300}') => Some('ѐ'),
+        ('Ж', '\u{0306}') => Some('Ӂ'),
+        ('ж', '\u{0306}') => Some('ӂ'),
+        ('А', '\u{0306}') => Some('Ӑ'),
+        ('а', '\u{0306}') => Some('ӑ'),
+        ('Е', '\u{0306}') => Some('Ӗ'),
+        ('е', '\u{0306}') => Some('ӗ'),
+        ('А', '\u{0308}') => Some('Ӓ'),
+        ('а', '\u{0308}') => Some('ӓ'),
+        ('О', '\u{0308}') => Some('Ӧ'),
+        ('о', '\u{0308}') => Some('ӧ'),
+        ('У', '\u{0308}') => Some('Ӱ'),
+        ('у', '\u{0308}') => Some('ӱ'),
+        ('Ч', '\u{0308}') => Some('Ӵ'),
+        ('ч', '\u{0308}') => Some('ӵ'),
+        ('Э', '\u{0308}') => Some('Ӭ'),
+        ('э', '\u{0308}') => Some('ӭ'),
+        ('Ы', '\u{0308}') => Some('Ӹ'),
+        ('ы', '\u{0308}') => Some('ӹ'),
+        ('И', '\u{0304}') => Some('Ӣ'),
+        ('и', '\u{0304}') => Some('ӣ'),
+        ('У', '\u{0304}') => Some('Ӯ'),
+        ('у', '\u{0304}') => Some('ӯ'),
+
+        // Arabic compositions
+        ('ا', '\u{0653}') => Some('آ'),
+        ('ا', '\u{0654}') => Some('أ'),
+        ('ا', '\u{0655}') => Some('إ'),
+        ('و', '\u{0654}') => Some('ؤ'),
+        ('ي', '\u{0654}') => Some('ئ'),
+        ('ه', '\u{0654}') => Some('ۀ'),
+        ('ے', '\u{0654}') => Some('ۓ'),
+        ('ە', '\u{0654}') => Some('ۂ'),
+
+        _ => None,
+    }
+}
+
+/// Canonical singleton decompositions (Unicode Composition Exclusions / singletons).
+const fn singleton_decomposition(c: char) -> Option<char> {
+    match c {
+        '\u{212B}' => Some('Å'),        // Angstrom sign -> A with ring above
+        '\u{2126}' => Some('Ω'),        // Ohm sign -> Greek Omega
+        '\u{212A}' => Some('K'),        // Kelvin sign -> K
+        '\u{037E}' => Some(';'),        // Greek question mark
+        '\u{0387}' => Some('\u{00B7}'), // Greek ano teleia
+        '\u{1FBE}' => Some('ι'),        // Greek prosgegrammeni
+        _ => None,
+    }
+}
+
+/// Canonical pairwise NFD decomposition (inverse of `compose_pair` plus
+/// standard composition exclusions).
+const fn decompose_pair(c: char) -> Option<(char, char)> {
+    match c {
+        'À' => Some(('A', '\u{0300}')),
+        'È' => Some(('E', '\u{0300}')),
+        'Ì' => Some(('I', '\u{0300}')),
+        'Ò' => Some(('O', '\u{0300}')),
+        'Ù' => Some(('U', '\u{0300}')),
+        'Ẁ' => Some(('W', '\u{0300}')),
+        'Ỳ' => Some(('Y', '\u{0300}')),
+        'Ǹ' => Some(('N', '\u{0300}')),
+        'à' => Some(('a', '\u{0300}')),
+        'è' => Some(('e', '\u{0300}')),
+        'ì' => Some(('i', '\u{0300}')),
+        'ò' => Some(('o', '\u{0300}')),
+        'ù' => Some(('u', '\u{0300}')),
+        'ẁ' => Some(('w', '\u{0300}')),
+        'ỳ' => Some(('y', '\u{0300}')),
+        'ǹ' => Some(('n', '\u{0300}')),
+        'Ầ' => Some(('Â', '\u{0300}')),
+        'ầ' => Some(('â', '\u{0300}')),
+        'Ằ' => Some(('Ă', '\u{0300}')),
+        'ằ' => Some(('ă', '\u{0300}')),
+        'Ề' => Some(('Ê', '\u{0300}')),
+        'ề' => Some(('ê', '\u{0300}')),
+        'Ồ' => Some(('Ô', '\u{0300}')),
+        'ồ' => Some(('ô', '\u{0300}')),
+        'Ờ' => Some(('Ơ', '\u{0300}')),
+        'ờ' => Some(('ơ', '\u{0300}')),
+        'Ừ' => Some(('Ư', '\u{0300}')),
+        'ừ' => Some(('ư', '\u{0300}')),
+        'Ǜ' => Some(('Ü', '\u{0300}')),
+        'ǜ' => Some(('ü', '\u{0300}')),
+        'Á' => Some(('A', '\u{0301}')),
+        'Ć' => Some(('C', '\u{0301}')),
+        'É' => Some(('E', '\u{0301}')),
+        'Í' => Some(('I', '\u{0301}')),
+        'Ĺ' => Some(('L', '\u{0301}')),
+        'Ń' => Some(('N', '\u{0301}')),
+        'Ó' => Some(('O', '\u{0301}')),
+        'Ŕ' => Some(('R', '\u{0301}')),
+        'Ś' => Some(('S', '\u{0301}')),
+        'Ú' => Some(('U', '\u{0301}')),
+        'Ẃ' => Some(('W', '\u{0301}')),
+        'Ý' => Some(('Y', '\u{0301}')),
+        'Ź' => Some(('Z', '\u{0301}')),
+        'á' => Some(('a', '\u{0301}')),
+        'ć' => Some(('c', '\u{0301}')),
+        'é' => Some(('e', '\u{0301}')),
+        'í' => Some(('i', '\u{0301}')),
+        'ĺ' => Some(('l', '\u{0301}')),
+        'ń' => Some(('n', '\u{0301}')),
+        'ó' => Some(('o', '\u{0301}')),
+        'ŕ' => Some(('r', '\u{0301}')),
+        'ś' => Some(('s', '\u{0301}')),
+        'ú' => Some(('u', '\u{0301}')),
+        'ẃ' => Some(('w', '\u{0301}')),
+        'ý' => Some(('y', '\u{0301}')),
+        'ź' => Some(('z', '\u{0301}')),
+        'Ấ' => Some(('Â', '\u{0301}')),
+        'ấ' => Some(('â', '\u{0301}')),
+        'Ắ' => Some(('Ă', '\u{0301}')),
+        'ắ' => Some(('ă', '\u{0301}')),
+        'Ế' => Some(('Ê', '\u{0301}')),
+        'ế' => Some(('ê', '\u{0301}')),
+        'Ố' => Some(('Ô', '\u{0301}')),
+        'ố' => Some(('ô', '\u{0301}')),
+        'Ớ' => Some(('Ơ', '\u{0301}')),
+        'ớ' => Some(('ơ', '\u{0301}')),
+        'Ứ' => Some(('Ư', '\u{0301}')),
+        'ứ' => Some(('ư', '\u{0301}')),
+        'Ǘ' => Some(('Ü', '\u{0301}')),
+        'ǘ' => Some(('ü', '\u{0301}')),
+        'Ѓ' => Some(('Г', '\u{0301}')),
+        'ѓ' => Some(('г', '\u{0301}')),
+        'Ќ' => Some(('К', '\u{0301}')),
+        'ќ' => Some(('к', '\u{0301}')),
+        'Ά' => Some(('Α', '\u{0301}')),
+        'Έ' => Some(('Ε', '\u{0301}')),
+        'Ή' => Some(('Η', '\u{0301}')),
+        'Ί' => Some(('Ι', '\u{0301}')),
+        'Ό' => Some(('Ο', '\u{0301}')),
+        'Ύ' => Some(('Υ', '\u{0301}')),
+        'Ώ' => Some(('Ω', '\u{0301}')),
+        'ά' => Some(('α', '\u{0301}')),
+        'έ' => Some(('ε', '\u{0301}')),
+        'ή' => Some(('η', '\u{0301}')),
+        'ί' => Some(('ι', '\u{0301}')),
+        'ό' => Some(('ο', '\u{0301}')),
+        'ύ' => Some(('υ', '\u{0301}')),
+        'ώ' => Some(('ω', '\u{0301}')),
+        'ΐ' => Some(('ϊ', '\u{0301}')),
+        'ΰ' => Some(('ϋ', '\u{0301}')),
+        'Â' => Some(('A', '\u{0302}')),
+        'Ĉ' => Some(('C', '\u{0302}')),
+        'Ê' => Some(('E', '\u{0302}')),
+        'Ĝ' => Some(('G', '\u{0302}')),
+        'Ĥ' => Some(('H', '\u{0302}')),
+        'Î' => Some(('I', '\u{0302}')),
+        'Ĵ' => Some(('J', '\u{0302}')),
+        'Ô' => Some(('O', '\u{0302}')),
+        'Ŝ' => Some(('S', '\u{0302}')),
+        'Û' => Some(('U', '\u{0302}')),
+        'Ŵ' => Some(('W', '\u{0302}')),
+        'Ŷ' => Some(('Y', '\u{0302}')),
+        'â' => Some(('a', '\u{0302}')),
+        'ĉ' => Some(('c', '\u{0302}')),
+        'ê' => Some(('e', '\u{0302}')),
+        'ĝ' => Some(('g', '\u{0302}')),
+        'ĥ' => Some(('h', '\u{0302}')),
+        'î' => Some(('i', '\u{0302}')),
+        'ĵ' => Some(('j', '\u{0302}')),
+        'ô' => Some(('o', '\u{0302}')),
+        'ŝ' => Some(('s', '\u{0302}')),
+        'û' => Some(('u', '\u{0302}')),
+        'ŵ' => Some(('w', '\u{0302}')),
+        'ŷ' => Some(('y', '\u{0302}')),
+        'Ậ' => Some(('Ạ', '\u{0302}')),
+        'ậ' => Some(('ạ', '\u{0302}')),
+        'Ệ' => Some(('Ẹ', '\u{0302}')),
+        'ệ' => Some(('ẹ', '\u{0302}')),
+        'Ộ' => Some(('Ọ', '\u{0302}')),
+        'ộ' => Some(('ọ', '\u{0302}')),
+        'Ã' => Some(('A', '\u{0303}')),
+        'Ẽ' => Some(('E', '\u{0303}')),
+        'Ĩ' => Some(('I', '\u{0303}')),
+        'Ñ' => Some(('N', '\u{0303}')),
+        'Õ' => Some(('O', '\u{0303}')),
+        'Ũ' => Some(('U', '\u{0303}')),
+        'Ỹ' => Some(('Y', '\u{0303}')),
+        'ã' => Some(('a', '\u{0303}')),
+        'ẽ' => Some(('e', '\u{0303}')),
+        'ĩ' => Some(('i', '\u{0303}')),
+        'ñ' => Some(('n', '\u{0303}')),
+        'õ' => Some(('o', '\u{0303}')),
+        'ũ' => Some(('u', '\u{0303}')),
+        'ỹ' => Some(('y', '\u{0303}')),
+        'Ẫ' => Some(('Â', '\u{0303}')),
+        'ẫ' => Some(('â', '\u{0303}')),
+        'Ẵ' => Some(('Ă', '\u{0303}')),
+        'ẵ' => Some(('ă', '\u{0303}')),
+        'Ễ' => Some(('Ê', '\u{0303}')),
+        'ễ' => Some(('ê', '\u{0303}')),
+        'Ỗ' => Some(('Ô', '\u{0303}')),
+        'ỗ' => Some(('ô', '\u{0303}')),
+        'Ỡ' => Some(('Ơ', '\u{0303}')),
+        'ỡ' => Some(('ơ', '\u{0303}')),
+        'Ữ' => Some(('Ư', '\u{0303}')),
+        'ữ' => Some(('ư', '\u{0303}')),
+        'Ā' => Some(('A', '\u{0304}')),
+        'Ē' => Some(('E', '\u{0304}')),
+        'Ī' => Some(('I', '\u{0304}')),
+        'Ō' => Some(('O', '\u{0304}')),
+        'Ū' => Some(('U', '\u{0304}')),
+        'ā' => Some(('a', '\u{0304}')),
+        'ē' => Some(('e', '\u{0304}')),
+        'ī' => Some(('i', '\u{0304}')),
+        'ō' => Some(('o', '\u{0304}')),
+        'ū' => Some(('u', '\u{0304}')),
+        'Ǖ' => Some(('Ü', '\u{0304}')),
+        'ǖ' => Some(('ü', '\u{0304}')),
+        'Ă' => Some(('A', '\u{0306}')),
+        'Ĕ' => Some(('E', '\u{0306}')),
+        'Ğ' => Some(('G', '\u{0306}')),
+        'Ĭ' => Some(('I', '\u{0306}')),
+        'Ŏ' => Some(('O', '\u{0306}')),
+        'Ŭ' => Some(('U', '\u{0306}')),
+        'ă' => Some(('a', '\u{0306}')),
+        'ĕ' => Some(('e', '\u{0306}')),
+        'ğ' => Some(('g', '\u{0306}')),
+        'ĭ' => Some(('i', '\u{0306}')),
+        'ŏ' => Some(('o', '\u{0306}')),
+        'ŭ' => Some(('u', '\u{0306}')),
+        'Ặ' => Some(('Ạ', '\u{0306}')),
+        'ặ' => Some(('ạ', '\u{0306}')),
+        'Й' => Some(('И', '\u{0306}')),
+        'й' => Some(('и', '\u{0306}')),
+        'Ў' => Some(('У', '\u{0306}')),
+        'ў' => Some(('у', '\u{0306}')),
+        'Ċ' => Some(('C', '\u{0307}')),
+        'Ė' => Some(('E', '\u{0307}')),
+        'Ġ' => Some(('G', '\u{0307}')),
+        'İ' => Some(('I', '\u{0307}')),
+        'Ż' => Some(('Z', '\u{0307}')),
+        'ċ' => Some(('c', '\u{0307}')),
+        'ė' => Some(('e', '\u{0307}')),
+        'ġ' => Some(('g', '\u{0307}')),
+        'ż' => Some(('z', '\u{0307}')),
+        'Ä' => Some(('A', '\u{0308}')),
+        'Ë' => Some(('E', '\u{0308}')),
+        'Ï' => Some(('I', '\u{0308}')),
+        'Ö' => Some(('O', '\u{0308}')),
+        'Ü' => Some(('U', '\u{0308}')),
+        'Ẅ' => Some(('W', '\u{0308}')),
+        'Ÿ' => Some(('Y', '\u{0308}')),
+        'ä' => Some(('a', '\u{0308}')),
+        'ë' => Some(('e', '\u{0308}')),
+        'ï' => Some(('i', '\u{0308}')),
+        'ö' => Some(('o', '\u{0308}')),
+        'ü' => Some(('u', '\u{0308}')),
+        'ẅ' => Some(('w', '\u{0308}')),
+        'ÿ' => Some(('y', '\u{0308}')),
+        'Ё' => Some(('Е', '\u{0308}')),
+        'ё' => Some(('е', '\u{0308}')),
+        'Ї' => Some(('І', '\u{0308}')),
+        'ї' => Some(('і', '\u{0308}')),
+        'Ϊ' => Some(('Ι', '\u{0308}')),
+        'Ϋ' => Some(('Υ', '\u{0308}')),
+        'ϊ' => Some(('ι', '\u{0308}')),
+        'ϋ' => Some(('υ', '\u{0308}')),
+        'Ả' => Some(('A', '\u{0309}')),
+        'Ẻ' => Some(('E', '\u{0309}')),
+        'Ỉ' => Some(('I', '\u{0309}')),
+        'Ỏ' => Some(('O', '\u{0309}')),
+        'Ủ' => Some(('U', '\u{0309}')),
+        'Ỷ' => Some(('Y', '\u{0309}')),
+        'ả' => Some(('a', '\u{0309}')),
+        'ẻ' => Some(('e', '\u{0309}')),
+        'ỉ' => Some(('i', '\u{0309}')),
+        'ỏ' => Some(('o', '\u{0309}')),
+        'ủ' => Some(('u', '\u{0309}')),
+        'ỷ' => Some(('y', '\u{0309}')),
+        'Ẩ' => Some(('Â', '\u{0309}')),
+        'ẩ' => Some(('â', '\u{0309}')),
+        'Ẳ' => Some(('Ă', '\u{0309}')),
+        'ẳ' => Some(('ă', '\u{0309}')),
+        'Ể' => Some(('Ê', '\u{0309}')),
+        'ể' => Some(('ê', '\u{0309}')),
+        'Ổ' => Some(('Ô', '\u{0309}')),
+        'ổ' => Some(('ô', '\u{0309}')),
+        'Ở' => Some(('Ơ', '\u{0309}')),
+        'ở' => Some(('ơ', '\u{0309}')),
+        'Ử' => Some(('Ư', '\u{0309}')),
+        'ử' => Some(('ư', '\u{0309}')),
+        'Å' => Some(('A', '\u{030A}')),
+        'Ů' => Some(('U', '\u{030A}')),
+        'å' => Some(('a', '\u{030A}')),
+        'ů' => Some(('u', '\u{030A}')),
+        'Ő' => Some(('O', '\u{030B}')),
+        'Ű' => Some(('U', '\u{030B}')),
+        'ő' => Some(('o', '\u{030B}')),
+        'ű' => Some(('u', '\u{030B}')),
+        'Ǎ' => Some(('A', '\u{030C}')),
+        'Č' => Some(('C', '\u{030C}')),
+        'Ď' => Some(('D', '\u{030C}')),
+        'Ě' => Some(('E', '\u{030C}')),
+        'Ǐ' => Some(('I', '\u{030C}')),
+        'Ľ' => Some(('L', '\u{030C}')),
+        'Ň' => Some(('N', '\u{030C}')),
+        'Ǒ' => Some(('O', '\u{030C}')),
+        'Ř' => Some(('R', '\u{030C}')),
+        'Š' => Some(('S', '\u{030C}')),
+        'Ť' => Some(('T', '\u{030C}')),
+        'Ǔ' => Some(('U', '\u{030C}')),
+        'Ž' => Some(('Z', '\u{030C}')),
+        'ǎ' => Some(('a', '\u{030C}')),
+        'č' => Some(('c', '\u{030C}')),
+        'ď' => Some(('d', '\u{030C}')),
+        'ě' => Some(('e', '\u{030C}')),
+        'ǐ' => Some(('i', '\u{030C}')),
+        'ľ' => Some(('l', '\u{030C}')),
+        'ň' => Some(('n', '\u{030C}')),
+        'ǒ' => Some(('o', '\u{030C}')),
+        'ř' => Some(('r', '\u{030C}')),
+        'š' => Some(('s', '\u{030C}')),
+        'ť' => Some(('t', '\u{030C}')),
+        'ǔ' => Some(('u', '\u{030C}')),
+        'ž' => Some(('z', '\u{030C}')),
+        'Ǚ' => Some(('Ü', '\u{030C}')),
+        'ǚ' => Some(('ü', '\u{030C}')),
+        'Ơ' => Some(('O', '\u{031B}')),
+        'ơ' => Some(('o', '\u{031B}')),
+        'Ư' => Some(('U', '\u{031B}')),
+        'ư' => Some(('u', '\u{031B}')),
+        'Ạ' => Some(('A', '\u{0323}')),
+        'Ẹ' => Some(('E', '\u{0323}')),
+        'Ị' => Some(('I', '\u{0323}')),
+        'Ọ' => Some(('O', '\u{0323}')),
+        'Ụ' => Some(('U', '\u{0323}')),
+        'Ỵ' => Some(('Y', '\u{0323}')),
+        'ạ' => Some(('a', '\u{0323}')),
+        'ẹ' => Some(('e', '\u{0323}')),
+        'ị' => Some(('i', '\u{0323}')),
+        'ọ' => Some(('o', '\u{0323}')),
+        'ụ' => Some(('u', '\u{0323}')),
+        'ỵ' => Some(('y', '\u{0323}')),
+        'Ợ' => Some(('Ơ', '\u{0323}')),
+        'ợ' => Some(('ơ', '\u{0323}')),
+        'Ự' => Some(('Ư', '\u{0323}')),
+        'ự' => Some(('ư', '\u{0323}')),
+        'Ș' => Some(('S', '\u{0326}')),
+        'Ț' => Some(('T', '\u{0326}')),
+        'ș' => Some(('s', '\u{0326}')),
+        'ț' => Some(('t', '\u{0326}')),
+        'Ç' => Some(('C', '\u{0327}')),
+        'Ģ' => Some(('G', '\u{0327}')),
+        'Ķ' => Some(('K', '\u{0327}')),
+        'Ļ' => Some(('L', '\u{0327}')),
+        'Ņ' => Some(('N', '\u{0327}')),
+        'Ŗ' => Some(('R', '\u{0327}')),
+        'Ş' => Some(('S', '\u{0327}')),
+        'Ţ' => Some(('T', '\u{0327}')),
+        'ç' => Some(('c', '\u{0327}')),
+        'ģ' => Some(('g', '\u{0327}')),
+        'ķ' => Some(('k', '\u{0327}')),
+        'ļ' => Some(('l', '\u{0327}')),
+        'ņ' => Some(('n', '\u{0327}')),
+        'ŗ' => Some(('r', '\u{0327}')),
+        'ş' => Some(('s', '\u{0327}')),
+        'ţ' => Some(('t', '\u{0327}')),
+        'Ą' => Some(('A', '\u{0328}')),
+        'Ę' => Some(('E', '\u{0328}')),
+        'Į' => Some(('I', '\u{0328}')),
+        'Ų' => Some(('U', '\u{0328}')),
+        'ą' => Some(('a', '\u{0328}')),
+        'ę' => Some(('e', '\u{0328}')),
+        'į' => Some(('i', '\u{0328}')),
+        'ų' => Some(('u', '\u{0328}')),
+        'ゔ' => Some(('う', '\u{3099}')),
+        'が' => Some(('か', '\u{3099}')),
+        'ぎ' => Some(('き', '\u{3099}')),
+        'ぐ' => Some(('く', '\u{3099}')),
+        'げ' => Some(('け', '\u{3099}')),
+        'ご' => Some(('こ', '\u{3099}')),
+        'ざ' => Some(('さ', '\u{3099}')),
+        'じ' => Some(('し', '\u{3099}')),
+        'ず' => Some(('す', '\u{3099}')),
+        'ぜ' => Some(('せ', '\u{3099}')),
+        'ぞ' => Some(('そ', '\u{3099}')),
+        'だ' => Some(('た', '\u{3099}')),
+        'ぢ' => Some(('ち', '\u{3099}')),
+        'づ' => Some(('つ', '\u{3099}')),
+        'で' => Some(('て', '\u{3099}')),
+        'ど' => Some(('と', '\u{3099}')),
+        'ば' => Some(('は', '\u{3099}')),
+        'び' => Some(('ひ', '\u{3099}')),
+        'ぶ' => Some(('ふ', '\u{3099}')),
+        'べ' => Some(('へ', '\u{3099}')),
+        'ぼ' => Some(('ほ', '\u{3099}')),
+        'ぱ' => Some(('は', '\u{309A}')),
+        'ぴ' => Some(('ひ', '\u{309A}')),
+        'ぷ' => Some(('ふ', '\u{309A}')),
+        'ぺ' => Some(('へ', '\u{309A}')),
+        'ぽ' => Some(('ほ', '\u{309A}')),
+        'ヴ' => Some(('ウ', '\u{3099}')),
+        'ガ' => Some(('カ', '\u{3099}')),
+        'ギ' => Some(('キ', '\u{3099}')),
+        'グ' => Some(('ク', '\u{3099}')),
+        'ゲ' => Some(('ケ', '\u{3099}')),
+        'ゴ' => Some(('コ', '\u{3099}')),
+        'ザ' => Some(('サ', '\u{3099}')),
+        'ジ' => Some(('シ', '\u{3099}')),
+        'ズ' => Some(('ス', '\u{3099}')),
+        'ゼ' => Some(('セ', '\u{3099}')),
+        'ゾ' => Some(('ソ', '\u{3099}')),
+        'ダ' => Some(('タ', '\u{3099}')),
+        'ヂ' => Some(('チ', '\u{3099}')),
+        'ヅ' => Some(('ツ', '\u{3099}')),
+        'デ' => Some(('テ', '\u{3099}')),
+        'ド' => Some(('ト', '\u{3099}')),
+        'バ' => Some(('ハ', '\u{3099}')),
+        'ビ' => Some(('ヒ', '\u{3099}')),
+        'ブ' => Some(('フ', '\u{3099}')),
+        'ベ' => Some(('ヘ', '\u{3099}')),
+        'ボ' => Some(('ホ', '\u{3099}')),
+        'パ' => Some(('ハ', '\u{309A}')),
+        'ピ' => Some(('ヒ', '\u{309A}')),
+        'プ' => Some(('フ', '\u{309A}')),
+        'ペ' => Some(('ヘ', '\u{309A}')),
+        'ポ' => Some(('ホ', '\u{309A}')),
+        'Ѝ' => Some(('И', '\u{0300}')),
+        'ѝ' => Some(('и', '\u{0300}')),
+        'Ѐ' => Some(('Е', '\u{0300}')),
+        'ѐ' => Some(('е', '\u{0300}')),
+        'Ӂ' => Some(('Ж', '\u{0306}')),
+        'ӂ' => Some(('ж', '\u{0306}')),
+        'Ӑ' => Some(('А', '\u{0306}')),
+        'ӑ' => Some(('а', '\u{0306}')),
+        'Ӗ' => Some(('Е', '\u{0306}')),
+        'ӗ' => Some(('е', '\u{0306}')),
+        'Ӓ' => Some(('А', '\u{0308}')),
+        'ӓ' => Some(('а', '\u{0308}')),
+        'Ӧ' => Some(('О', '\u{0308}')),
+        'ӧ' => Some(('о', '\u{0308}')),
+        'Ӱ' => Some(('У', '\u{0308}')),
+        'ӱ' => Some(('у', '\u{0308}')),
+        'Ӵ' => Some(('Ч', '\u{0308}')),
+        'ӵ' => Some(('ч', '\u{0308}')),
+        'Ӭ' => Some(('Э', '\u{0308}')),
+        'ӭ' => Some(('э', '\u{0308}')),
+        'Ӹ' => Some(('Ы', '\u{0308}')),
+        'ӹ' => Some(('ы', '\u{0308}')),
+        'Ӣ' => Some(('И', '\u{0304}')),
+        'ӣ' => Some(('и', '\u{0304}')),
+        'Ӯ' => Some(('У', '\u{0304}')),
+        'ӯ' => Some(('у', '\u{0304}')),
+        'آ' => Some(('ا', '\u{0653}')),
+        'أ' => Some(('ا', '\u{0654}')),
+        'إ' => Some(('ا', '\u{0655}')),
+        'ؤ' => Some(('و', '\u{0654}')),
+        'ئ' => Some(('ي', '\u{0654}')),
+        'ۀ' => Some(('ه', '\u{0654}')),
+        'ۓ' => Some(('ے', '\u{0654}')),
+        'ۂ' => Some(('ە', '\u{0654}')),
+        '\u{FB2A}' => Some(('ש', '\u{05C1}')),
+        '\u{FB2B}' => Some(('ש', '\u{05C2}')),
+        '\u{1F71}' => Some(('α', '\u{0301}')),
+        '\u{1F73}' => Some(('ε', '\u{0301}')),
+        '\u{1F75}' => Some(('η', '\u{0301}')),
+        '\u{1F77}' => Some(('ι', '\u{0301}')),
+        '\u{1F79}' => Some(('ο', '\u{0301}')),
+        '\u{1F7B}' => Some(('υ', '\u{0301}')),
+        '\u{1F7D}' => Some(('ω', '\u{0301}')),
         _ => None,
     }
 }
@@ -1896,37 +2570,55 @@ impl CachedLocalTrack {
 
     /// Repairs URI-derived labels (including older cached snapshots that stored
     /// raw `+`/`%XX` fields), matching upstream `session_reads::normalize_local_track_labels`
-    /// line-for-line:
-    /// - Parses `self.uri` via `librespot_core::SpotifyUri::from_uri`.
-    /// - Compares each field against the raw URI component first so custom
-    ///   names and already-decoded labels stay completely untouched.
+    /// and normalizing decoded UTF-8 to Unicode NFC.
     pub fn normalize_labels(&mut self) {
-        if !self.uri.starts_with(LOCAL_URI_PREFIX) {
+        normalize_local_track_labels(
+            &self.uri,
+            &mut self.title,
+            &mut self.artist,
+            &mut self.album,
+        );
+    }
+}
+
+/// Returns `true` if `uri` is a `spotify:local:` track URI.
+pub fn is_local_uri(uri: &str) -> bool {
+    uri.starts_with(LOCAL_URI_PREFIX)
+}
+
+/// Repairs URI-derived labels (`title`, `artist`, `album`) for a
+/// `spotify:local:` track, decoding `+`/`%XX` UTF-8 and normalizing to NFC.
+pub fn normalize_local_track_labels(
+    uri: &str,
+    title: &mut String,
+    artist: &mut String,
+    album: &mut String,
+) {
+    if !uri.starts_with(LOCAL_URI_PREFIX) {
+        return;
+    }
+    let Ok(SpotifyUri::Local {
+        artist: uri_artist,
+        album_title,
+        track_title,
+        ..
+    }) = SpotifyUri::from_uri(uri)
+    else {
+        return;
+    };
+    let decode = |name: &mut String, encoded: &str| {
+        if name != encoded || !encoded.contains(['+', '%']) {
             return;
         }
-        let Ok(SpotifyUri::Local {
-            artist,
-            album_title,
-            track_title,
-            ..
-        }) = SpotifyUri::from_uri(&self.uri)
-        else {
-            return;
-        };
-        let decode = |name: &mut String, encoded: &str| {
-            if name != encoded || !encoded.contains(['+', '%']) {
-                return;
-            }
-            // Replace spaces before unescaping, so %2B stays a literal plus.
-            let spaced = encoded.replace('+', " ");
-            if let Ok(decoded) = percent_encoding::percent_decode_str(&spaced).decode_utf8() {
-                *name = decoded.into_owned();
-            }
-        };
-        decode(&mut self.title, &track_title);
-        decode(&mut self.artist, &artist);
-        decode(&mut self.album, &album_title);
-    }
+        // Replace spaces before unescaping, so %2B stays a literal plus.
+        let spaced = encoded.replace('+', " ");
+        if let Ok(decoded) = percent_encoding::percent_decode_str(&spaced).decode_utf8() {
+            *name = normalize_nfc(&decoded);
+        }
+    };
+    decode(title, &track_title);
+    decode(artist, &uri_artist);
+    decode(album, &album_title);
 }
 
 // ============================================================================
@@ -2021,11 +2713,78 @@ impl LocalFileIndex {
         })
     }
 
+    /// Matches a local track using explicit metadata fields (fallback when the
+    /// caller already decoded labels or has no canonical `spotify:local:` URI).
+    pub fn match_track(
+        &self,
+        uri: &str,
+        artist: &str,
+        album: &str,
+        title: &str,
+        duration_ms: u32,
+    ) -> Option<&ScannedLocalTrack> {
+        if let Some(found) = self.match_uri(uri) {
+            return Some(found);
+        }
+        let duration_secs = (u64::from(duration_ms).saturating_add(500) / 1000) as u32;
+        let synthetic = format_local_uri(artist, album, title, duration_secs);
+        self.match_uri(&synthetic)
+    }
+
     /// Returns the `spotifast-local-art:` URL for a matched local track.
     pub fn art_url_for_uri(&self, uri: &str) -> Option<String> {
         self.match_uri(uri)
             .map(|track| crate::local_tags::art_url(&track.path))
     }
+
+    /// Reads embedded or `.lrc` sidecar lyrics for a matched local track.
+    pub fn lyrics_for_uri(&self, uri: &str) -> Option<crate::lyrics::Lyrics> {
+        self.match_uri(uri)
+            .and_then(|track| crate::local_tags::lyrics(&track.path))
+    }
+}
+
+/// Returns the `spotifast-local-art:` URL for `path`.
+pub fn local_art_url(path: &Path) -> String {
+    crate::local_tags::art_url(path)
+}
+
+/// Extracts the filesystem path from a `spotifast-local-art:` URL.
+pub fn local_art_path(url: &str) -> Option<PathBuf> {
+    crate::local_tags::art_path(url)
+}
+
+/// Reads embedded cover art bytes from either a `spotifast-local-art:` URL or a
+/// local audio file path.
+pub fn read_local_art_bytes(url_or_path: &str) -> Option<Vec<u8>> {
+    let path = local_art_path(url_or_path).unwrap_or_else(|| PathBuf::from(url_or_path));
+    crate::local_tags::picture(&path)
+}
+
+/// Reads `.lrc` sidecar or embedded lyrics for the local audio file at `path`.
+pub fn read_local_lyrics(path: &Path) -> Option<crate::lyrics::Lyrics> {
+    crate::local_tags::lyrics(path)
+}
+
+/// Scans multiple local folders (e.g. TV internal music + USB mount points) into
+/// a single bounded `LocalFileIndex`.
+pub fn scan_local_folders<P: AsRef<Path>>(roots: &[P]) -> LocalFileIndex {
+    let mut index = LocalFileIndex::default();
+    let mut visited_dirs = HashSet::new();
+    for root in roots {
+        if index.len() >= MAX_INDEXED_FILES {
+            break;
+        }
+        let root_path = root.as_ref();
+        let Ok(canonical_root) = std::fs::canonicalize(root_path) else {
+            continue;
+        };
+        if !canonical_root.is_dir() || !visited_dirs.insert(canonical_root) {
+            continue;
+        }
+        scan_dir_recursive(root_path, 0, &mut visited_dirs, &mut index);
+    }
+    index
 }
 
 /// Returns `true` if `path` has a supported, decodable audio file extension.
@@ -2085,7 +2844,7 @@ fn scan_dir_recursive(
     visited_dirs: &mut HashSet<PathBuf>,
     index: &mut LocalFileIndex,
 ) {
-    if depth > MAX_SCAN_DEPTH {
+    if depth > MAX_SCAN_DEPTH || index.len() >= MAX_INDEXED_FILES {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2098,6 +2857,9 @@ fn scan_dir_recursive(
     paths.sort();
 
     for path in paths {
+        if index.len() >= MAX_INDEXED_FILES {
+            break;
+        }
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
@@ -2143,7 +2905,8 @@ fn index_audio_file(path: &Path) -> Option<ScannedLocalTrack> {
         return None;
     }
 
-    let duration_secs = ((meta.duration_ms + 500) / 1000) as u32;
+    let duration_secs =
+        (meta.duration_ms.saturating_add(500) / 1000).min(u64::from(u32::MAX)) as u32;
     let canonical_uri = format_local_uri(&artist, &album, &title, duration_secs);
     Some(ScannedLocalTrack {
         path: path.to_path_buf(),
@@ -2190,8 +2953,7 @@ mod tests {
         assert!(pass.is_passthrough());
 
         for rate in [
-            8_000, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 88_200, 96_000, 176_400,
-            192_000, 384_000,
+            8_000, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 88_200, 96_000,
         ] {
             let r = UniversalResampler::new(rate, TV_TARGET_SAMPLE_RATE, 2).unwrap();
             assert!(
@@ -2201,8 +2963,9 @@ mod tests {
             );
         }
 
-        // Prime / non-standard rates with up > 2048 must use bounded-memory continuous LUT sinc.
-        for rate in [44_056, 44_101, 47_999, 384_001] {
+        // High-ratio downsampling (>2x) and prime/non-standard rates use bounded-memory
+        // continuous Kaiser-windowed sinc LUT with scaled taps for strong alias rejection.
+        for rate in [176_400, 192_000, 384_000, 44_056, 44_101, 47_999, 384_001] {
             let r = UniversalResampler::new(rate, TV_TARGET_SAMPLE_RATE, 2).unwrap();
             assert!(
                 r.uses_continuous(),
