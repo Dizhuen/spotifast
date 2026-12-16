@@ -268,6 +268,14 @@ void glFinish(void) {}
 void glFlush(void) {}
 EOF
 
+echo "=== [Test 0/3] Verifying qemu-arm + buildroot-nc4 glibc 2.12.2 sysroot ==="
+cat > "${WORK_DIR}/hello.c" << 'HEOF'
+#include <stdio.h>
+int main(void) { puts("QEMU_ARM_SYSROOT_OK"); return 0; }
+HEOF
+"${CC_BIN}" -O2 -o "${WORK_DIR}/hello" "${WORK_DIR}/hello.c"
+qemu-arm -cpu cortex-a9 -L "${SYSROOT}" "${WORK_DIR}/hello"
+
 echo "=== Compiling ARMv7 mock libSDL2 & libGLESv2 with ${CC_BIN} ==="
 "${CC_BIN}" -shared -fPIC -O2 -o "${WORK_DIR}/libSDL2-mock.so" "${WORK_DIR}/mock_sdl2.c"
 "${CC_BIN}" -shared -fPIC -O2 -o "${WORK_DIR}/libGLESv2-mock.so" "${WORK_DIR}/mock_gles2.c"
@@ -276,9 +284,13 @@ wait_for_http() {
   local port="$1"
   local path="$2"
   local out_file="$3"
+  local pid="$4"
   for _ in $(seq 1 40); do
     if curl -fsS "http://127.0.0.1:${port}${path}" -o "${out_file}" 2>/dev/null; then
       return 0
+    fi
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      return 2
     fi
     sleep 0.25
   done
@@ -292,13 +304,24 @@ HOME="${HOME_1}" \
 SPOTIFAST_LOG_PORT=18787 \
 SPOTIFAST_SDL2_PATH="${WORK_DIR}/libSDL2-mock.so" \
 SPOTIFAST_GLES_PATH="${WORK_DIR}/libGLESv2-mock.so" \
-qemu-arm -L "${SYSROOT}" "${BINARY}" > "${WORK_DIR}/t1.stdout" 2> "${WORK_DIR}/t1.stderr" &
+qemu-arm -cpu cortex-a9 -L "${SYSROOT}" "${BINARY}" > "${WORK_DIR}/t1.stdout" 2> "${WORK_DIR}/t1.stderr" &
 PID1=$!
 
-if ! wait_for_http 18787 /logs.txt "${WORK_DIR}/t1.logs.txt"; then
+if ! wait_for_http 18787 /logs.txt "${WORK_DIR}/t1.logs.txt" "${PID1}"; then
   echo "FAIL [Test 1]: HTTP log server did not respond on :18787" >&2
+  echo "--- t1.stdout ---" >&2
+  cat "${WORK_DIR}/t1.stdout" >&2 || true
+  echo "--- t1.stderr ---" >&2
   cat "${WORK_DIR}/t1.stderr" >&2 || true
+  echo "--- spotifast-last.log ---" >&2
+  cat "${HOME_1}/spotifast-last.log" >&2 || true
   kill "${PID1}" 2>/dev/null || true
+  echo "--- Re-running with qemu-arm -strace (last 80 lines) ---" >&2
+  HOME="${HOME_1}" \
+  SPOTIFAST_LOG_PORT=18799 \
+  SPOTIFAST_SDL2_PATH="${WORK_DIR}/libSDL2-mock.so" \
+  SPOTIFAST_GLES_PATH="${WORK_DIR}/libGLESv2-mock.so" \
+  timeout 5 qemu-arm -cpu cortex-a9 -strace -L "${SYSROOT}" "${BINARY}" 2>&1 | tail -n 80 >&2 || true
   exit 1
 fi
 curl -fsS http://127.0.0.1:18787/status.json -o "${WORK_DIR}/t1.status.json" || true
@@ -338,10 +361,10 @@ MOCK_SDL_FAIL_INIT=1 \
 SPOTIFAST_LOG_PORT=18788 \
 SPOTIFAST_SDL2_PATH="${WORK_DIR}/libSDL2-mock.so" \
 SPOTIFAST_GLES_PATH="${WORK_DIR}/libGLESv2-mock.so" \
-qemu-arm -L "${SYSROOT}" "${BINARY}" > "${WORK_DIR}/t2.stdout" 2> "${WORK_DIR}/t2.stderr" &
+qemu-arm -cpu cortex-a9 -L "${SYSROOT}" "${BINARY}" > "${WORK_DIR}/t2.stdout" 2> "${WORK_DIR}/t2.stderr" &
 PID2=$!
 
-if ! wait_for_http 18788 /logs.txt "${WORK_DIR}/t2.logs.txt"; then
+if ! wait_for_http 18788 /logs.txt "${WORK_DIR}/t2.logs.txt" "${PID2}"; then
   echo "FAIL [Test 2]: HTTP log server did not respond on :18788" >&2
   cat "${WORK_DIR}/t2.stderr" >&2 || true
   kill "${PID2}" 2>/dev/null || true
@@ -363,10 +386,10 @@ MOCK_SDL_CRASH_IN_CONTEXT=1 \
 SPOTIFAST_LOG_PORT=18789 \
 SPOTIFAST_SDL2_PATH="${WORK_DIR}/libSDL2-mock.so" \
 SPOTIFAST_GLES_PATH="${WORK_DIR}/libGLESv2-mock.so" \
-qemu-arm -L "${SYSROOT}" "${BINARY}" > "${WORK_DIR}/t3.stdout" 2> "${WORK_DIR}/t3.stderr" &
+qemu-arm -cpu cortex-a9 -L "${SYSROOT}" "${BINARY}" > "${WORK_DIR}/t3.stdout" 2> "${WORK_DIR}/t3.stderr" &
 PID3=$!
 
-if ! wait_for_http 18789 /logs.txt "${WORK_DIR}/t3.logs.txt"; then
+if ! wait_for_http 18789 /logs.txt "${WORK_DIR}/t3.logs.txt" "${PID3}"; then
   echo "FAIL [Test 3]: HTTP log server did not respond after SIGSEGV on :18789" >&2
   cat "${WORK_DIR}/t3.stderr" >&2 || true
   kill -9 "${PID3}" 2>/dev/null || true
