@@ -320,26 +320,38 @@ fn handle_client(mut stream: TcpStream) {
         .and_then(|l| l.split_whitespace().nth(1))
         .unwrap_or("/");
 
-    let (status_line, content_type, body) = match path {
+    let clean_path = path.split('?').next().unwrap_or("/");
+    let (status_line, content_type, extra_headers, body) = match clean_path {
+        "/download" | "/logs/download" | "/spotifast-webos.log" => (
+            "HTTP/1.1 200 OK",
+            "text/plain; charset=utf-8",
+            format!(
+                "Content-Disposition: attachment; filename=\"spotifast-webos-v{WEBOS_PORT_VERSION}.log\"\r\n"
+            ),
+            render_plain_logs(),
+        ),
         "/logs.txt" => (
             "HTTP/1.1 200 OK",
             "text/plain; charset=utf-8",
+            String::new(),
             render_plain_logs(),
         ),
         "/status.json" => (
             "HTTP/1.1 200 OK",
             "application/json; charset=utf-8",
+            String::new(),
             render_status_json(),
         ),
         _ => (
             "HTTP/1.1 200 OK",
             "text/html; charset=utf-8",
+            String::new(),
             render_html_page(),
         ),
     };
 
     let resp = format!(
-        "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        "{status_line}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -473,13 +485,14 @@ fn render_html_page() -> String {
   h2 {{ color:#aaa; font-size:14px; margin:16px 0 6px; }}
   .meta {{ color:#aaa; margin-bottom:12px; font-size:13px; }}
   .meta a {{ color:#1DB954; margin-left:12px; }}
+  .meta a.btn {{ background:#1DB954; color:#000; font-weight:bold; text-decoration:none; padding:4px 10px; border-radius:4px; }}
   .fatal {{ background:#4a1010; border:1px solid #ff5555; color:#ffdddd; padding:10px; margin-bottom:12px; border-radius:4px; }}
   pre {{ background:#1a1a1a; border:1px solid #333; padding:12px; overflow-x:auto; white-space:pre-wrap; word-break:break-word; font-size:12px; line-height:1.45; }}
 </style>
 </head>
 <body>
 <h1>Spotifast LG webOS 3.5 v{} — Live Diagnostic Logs</h1>
-<div class="meta">Version: <strong>v{}</strong> (upstream v{}) | Status: <strong>{}</strong> | Uptime: {}s | Auto-refresh: 3s <a href="/logs.txt">Raw logs.txt</a> <a href="/status.json">status.json</a></div>
+<div class="meta">Version: <strong>v{}</strong> (upstream v{}) | Status: <strong>{}</strong> | Uptime: {}s | Auto-refresh: 3s <a class="btn" href="/download">Download .log</a> <a href="/logs.txt">Raw logs.txt</a> <a href="/status.json">status.json</a></div>
 {}
 <pre>{}</pre>
 {}

@@ -156,6 +156,64 @@ pub struct SdlTextInputEvent {
     pub text: [u8; 32],
 }
 
+/// Normalized keyboard event decoded from either standard SDL2 ABI or LG webOS 3.5's
+/// patched `/usr/lib/libSDL2-2.0.so.0` (which inserts a 4-byte field before `state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedSdlKey {
+    pub scancode: i32,
+    pub sym: i32,
+    pub r#mod: u16,
+    pub state: u8,
+    pub repeat: u8,
+    pub webos_shifted_abi: bool,
+}
+
+impl DecodedSdlKey {
+    #[must_use]
+    pub fn from_sdl_event(ev: &SdlEvent) -> Self {
+        let raw = unsafe { ev.padding };
+        let std_state = raw[12];
+        let std_repeat = raw[13];
+        let std_scancode = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        let std_sym = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        let std_mod = u16::from_ne_bytes([raw[24], raw[25]]);
+
+        let wos_state = raw[16];
+        let wos_repeat = raw[17];
+        let wos_scancode = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        let wos_sym = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
+        let wos_mod = u16::from_ne_bytes([raw[28], raw[29]]);
+
+        // On LG webOS 3.5 `/usr/lib/libSDL2-2.0.so.0`, bytes 16..20 hold `state` (0/1),
+        // `repeat`, and 2 padding bytes (often 0x8080 or 0x0000), while `keysym.scancode`
+        // starts at byte 20 and `keysym.sym` at byte 24. Standard SDL2 never emits
+        // scancodes <= 1 or with upper bits 0x8080xxxx.
+        let looks_like_webos_abi = (std_scancode <= 1
+            || (std_scancode as u32 & 0xFFFF_0000) == 0x8080_0000)
+            && (4..=1024).contains(&wos_scancode);
+
+        if looks_like_webos_abi {
+            Self {
+                scancode: wos_scancode,
+                sym: wos_sym,
+                r#mod: wos_mod,
+                state: wos_state,
+                repeat: wos_repeat,
+                webos_shifted_abi: true,
+            }
+        } else {
+            Self {
+                scancode: std_scancode,
+                sym: std_sym,
+                r#mod: std_mod,
+                state: std_state,
+                repeat: std_repeat,
+                webos_shifted_abi: false,
+            }
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SdlMouseMotionEvent {
@@ -1132,5 +1190,44 @@ mod tests {
             resolve_requested_window_size(Some((3840, 2160)), Some("auto")),
             (3840, 2160)
         );
+    }
+
+    #[test]
+    fn decodes_webos_shifted_and_standard_keyboard_events() {
+        // Real LG webOS 3.5 KEY_DOWN event for Left (scancode 80) with +4 byte ABI shift:
+        // bytes 16..20 = 0x80800001 (state=1, repeat=0, pad=0x8080), bytes 20..24 = 80
+        let mut raw = [0u8; 64];
+        raw[0..4].copy_from_slice(&SDL_KEYDOWN.to_ne_bytes());
+        raw[12..16].copy_from_slice(&1u32.to_ne_bytes());
+        raw[16..20].copy_from_slice(&0x8080_0001u32.to_ne_bytes());
+        raw[20..24].copy_from_slice(&80i32.to_ne_bytes());
+        raw[24..28].copy_from_slice(&0x4000_0050i32.to_ne_bytes());
+        let ev = SdlEvent { padding: raw };
+        let decoded = DecodedSdlKey::from_sdl_event(&ev);
+        assert!(decoded.webos_shifted_abi);
+        assert_eq!(decoded.scancode, 80);
+        assert_eq!(decoded.sym, 0x4000_0050);
+        assert_eq!(decoded.state, 1);
+        assert_eq!(decoded.repeat, 0);
+
+        // First press variant from TV log: bytes 16..20 = 0x00000001, bytes 20..24 = 482 (Back)
+        let mut raw_first = [0u8; 64];
+        raw_first[0..4].copy_from_slice(&SDL_KEYDOWN.to_ne_bytes());
+        raw_first[16..20].copy_from_slice(&1u32.to_ne_bytes());
+        raw_first[20..24].copy_from_slice(&482i32.to_ne_bytes());
+        let decoded_first = DecodedSdlKey::from_sdl_event(&SdlEvent { padding: raw_first });
+        assert!(decoded_first.webos_shifted_abi);
+        assert_eq!(decoded_first.scancode, 482);
+
+        // Standard Linux SDL2 event (scancode=40 at bytes 16..20, sym=0x0d at bytes 20..24)
+        let mut raw_std = [0u8; 64];
+        raw_std[0..4].copy_from_slice(&SDL_KEYDOWN.to_ne_bytes());
+        raw_std[12] = 1;
+        raw_std[16..20].copy_from_slice(&40i32.to_ne_bytes());
+        raw_std[20..24].copy_from_slice(&0x0di32.to_ne_bytes());
+        let decoded_std = DecodedSdlKey::from_sdl_event(&SdlEvent { padding: raw_std });
+        assert!(!decoded_std.webos_shifted_abi);
+        assert_eq!(decoded_std.scancode, 40);
+        assert_eq!(decoded_std.sym, 0x0d);
     }
 }

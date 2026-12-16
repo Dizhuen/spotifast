@@ -10,7 +10,9 @@ pub const SDL_SCANCODE_RIGHT: i32 = 79;
 pub const SDL_SCANCODE_LEFT: i32 = 80;
 pub const SDL_SCANCODE_DOWN: i32 = 81;
 pub const SDL_SCANCODE_UP: i32 = 82;
+pub const SDL_SCANCODE_PAUSE: i32 = 72;
 pub const SDL_SCANCODE_KP_ENTER: i32 = 88;
+pub const SDL_SCANCODE_STOP: i32 = 120;
 pub const SDL_SCANCODE_AUDIONEXT: i32 = 258;
 pub const SDL_SCANCODE_AUDIOPREV: i32 = 259;
 pub const SDL_SCANCODE_AUDIOSTOP: i32 = 260;
@@ -19,7 +21,18 @@ pub const SDL_SCANCODE_AUDIOMUTE: i32 = 262;
 pub const SDL_SCANCODE_AUDIOREWIND: i32 = 285;
 pub const SDL_SCANCODE_AUDIOFASTFORWARD: i32 = 286;
 
-// webOS TV color button scancodes (SDL-webOS / Linux evdev-mapped).
+// Verified real-TV LG webOS 3.5 SDL2 remote scancodes.
+pub const SDL_SCANCODE_WEBOS_REWIND: i32 = 451;
+pub const SDL_SCANCODE_WEBOS_PLAY: i32 = 452;
+pub const SDL_SCANCODE_WEBOS_FASTFORWARD: i32 = 453;
+pub const SDL_SCANCODE_WEBOS_RED_HW: i32 = 486;
+pub const SDL_SCANCODE_WEBOS_GREEN_HW: i32 = 487;
+pub const SDL_SCANCODE_WEBOS_YELLOW_HW: i32 = 488;
+pub const SDL_SCANCODE_WEBOS_BLUE_HW: i32 = 489;
+pub const SDL_SCANCODE_WEBOS_CH_UP: i32 = 496;
+pub const SDL_SCANCODE_WEBOS_CH_DOWN: i32 = 497;
+
+// Legacy Linux evdev-mapped color button scancodes (retained for compatibility).
 pub const SDL_SCANCODE_WEBOS_RED: i32 = 403;
 pub const SDL_SCANCODE_WEBOS_GREEN: i32 = 404;
 pub const SDL_SCANCODE_WEBOS_YELLOW: i32 = 405;
@@ -61,17 +74,25 @@ impl TvInputAdapter {
             SDL_SCANCODE_LEFT => Some(TvAction::Left),
             SDL_SCANCODE_RIGHT => Some(TvAction::Right),
             SDL_SCANCODE_RETURN | SDL_SCANCODE_KP_ENTER => Some(TvAction::Select),
-            SDL_SCANCODE_AUDIOPLAY => Some(TvAction::PlayPause),
-            SDL_SCANCODE_AUDIOSTOP => Some(TvAction::Stop),
-            SDL_SCANCODE_AUDIONEXT => Some(TvAction::Next),
-            SDL_SCANCODE_AUDIOPREV => Some(TvAction::Previous),
-            SDL_SCANCODE_AUDIOFASTFORWARD => Some(TvAction::SeekForwardMs(10_000)),
-            SDL_SCANCODE_AUDIOREWIND => Some(TvAction::SeekBackwardMs(10_000)),
+            SDL_SCANCODE_AUDIOPLAY | SDL_SCANCODE_WEBOS_PLAY | SDL_SCANCODE_PAUSE => {
+                Some(TvAction::PlayPause)
+            }
+            SDL_SCANCODE_AUDIOSTOP | SDL_SCANCODE_STOP => Some(TvAction::Stop),
+            SDL_SCANCODE_AUDIONEXT | SDL_SCANCODE_WEBOS_CH_UP => Some(TvAction::Next),
+            SDL_SCANCODE_AUDIOPREV | SDL_SCANCODE_WEBOS_CH_DOWN => Some(TvAction::Previous),
+            SDL_SCANCODE_AUDIOFASTFORWARD | SDL_SCANCODE_WEBOS_FASTFORWARD => {
+                Some(TvAction::SeekForwardMs(10_000))
+            }
+            SDL_SCANCODE_AUDIOREWIND | SDL_SCANCODE_WEBOS_REWIND => {
+                Some(TvAction::SeekBackwardMs(10_000))
+            }
             SDL_SCANCODE_AUDIOMUTE => Some(TvAction::MuteToggle),
-            SDL_SCANCODE_WEBOS_RED => Some(TvAction::ContextMenu),
-            SDL_SCANCODE_WEBOS_GREEN => Some(TvAction::ToggleQueue),
-            SDL_SCANCODE_WEBOS_YELLOW => Some(TvAction::CycleLyricsMilkdrop),
-            SDL_SCANCODE_WEBOS_BLUE => Some(if long_press {
+            SDL_SCANCODE_WEBOS_RED | SDL_SCANCODE_WEBOS_RED_HW => Some(TvAction::ContextMenu),
+            SDL_SCANCODE_WEBOS_GREEN | SDL_SCANCODE_WEBOS_GREEN_HW => Some(TvAction::ToggleQueue),
+            SDL_SCANCODE_WEBOS_YELLOW | SDL_SCANCODE_WEBOS_YELLOW_HW => {
+                Some(TvAction::CycleLyricsMilkdrop)
+            }
+            SDL_SCANCODE_WEBOS_BLUE | SDL_SCANCODE_WEBOS_BLUE_HW => Some(if long_press {
                 TvAction::ToggleMiniPlayer
             } else {
                 TvAction::Search

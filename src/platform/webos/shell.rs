@@ -22,9 +22,9 @@ use crate::platform::webos::assets::{
     install_webos_theme_and_fonts,
 };
 use crate::platform::webos::display::{
-    SDL_APP_DIDENTERBACKGROUND, SDL_APP_DIDENTERFOREGROUND, SDL_APP_LOWMEMORY, SDL_APP_TERMINATING,
-    SDL_APP_WILLENTERBACKGROUND, SDL_APP_WILLENTERFOREGROUND, SDL_KEYDOWN, SDL_KEYUP,
-    SDL_MOUSEBUTTONDOWN, SDL_MOUSEBUTTONUP, SDL_MOUSEMOTION, SDL_MOUSEWHEEL, SDL_QUIT,
+    DecodedSdlKey, SDL_APP_DIDENTERBACKGROUND, SDL_APP_DIDENTERFOREGROUND, SDL_APP_LOWMEMORY,
+    SDL_APP_TERMINATING, SDL_APP_WILLENTERBACKGROUND, SDL_APP_WILLENTERFOREGROUND, SDL_KEYDOWN,
+    SDL_KEYUP, SDL_MOUSEBUTTONDOWN, SDL_MOUSEBUTTONUP, SDL_MOUSEMOTION, SDL_MOUSEWHEEL, SDL_QUIT,
     SDL_RENDER_DEVICE_RESET, SDL_RENDER_TARGETS_RESET, SDL_TEXTINPUT, SDL_WINDOWEVENT,
     SDL_WINDOWEVENT_CLOSE, SDL_WINDOWEVENT_EXPOSED, SDL_WINDOWEVENT_FOCUS_GAINED,
     SDL_WINDOWEVENT_FOCUS_LOST, SDL_WINDOWEVENT_HIDDEN, SDL_WINDOWEVENT_MINIMIZED,
@@ -391,6 +391,18 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                 tv_ui.auth_qr = QrMatrix::from_url(&url).ok();
                 tv_ui.auth_companion_url = Some(url);
                 tv_ui.auth_snapshot = companion.snapshot();
+                let ui_state_explicit = std::env::var("SPOTIFAST_WEBOS_UI_STATE")
+                    .ok()
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !ui_state_explicit && !tv_ui.auth_snapshot.can_sign_out() {
+                    tv_ui.page = crate::platform::webos::tv_ui::TvPage::Settings;
+                    tv_ui.settings_category = 3;
+                    tv_ui.focus = crate::platform::webos::tv_ui::TvFocusId::GridCard(3);
+                    log_server::push_log(
+                        "INFO",
+                        "No saved Spotify session: opening initial TV Sign-In (QR/LAN) screen",
+                    );
+                }
                 Some(companion)
             }
             Err(e) => {
@@ -502,15 +514,20 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     SDL_KEYDOWN | SDL_KEYUP => {
-                        let key = unsafe { ev.key };
+                        let key = DecodedSdlKey::from_sdl_event(&ev);
                         let pressed = unsafe { ev.r#type } == SDL_KEYDOWN;
                         let mapped = TvInputAdapter::map_scancode(key.scancode, false);
                         let egui_key = mapped.and_then(TvInputAdapter::to_egui_key);
                         let kind = if pressed { "KEY_DOWN" } else { "KEY_UP" };
+                        let abi = if key.webos_shifted_abi {
+                            "webos+4"
+                        } else {
+                            "std"
+                        };
                         log_server::push_log(
                             "REMOTE",
                             &format!(
-                                "{kind} scancode={} (0x{:x}) sym={} (0x{:x}) mod=0x{:x} state={} repeat={} mapped={mapped:?} egui={egui_key:?}",
+                                "{kind} abi={abi} scancode={} (0x{:x}) sym={} (0x{:x}) mod=0x{:x} state={} repeat={} mapped={mapped:?} egui={egui_key:?}",
                                 key.scancode,
                                 key.scancode as u32,
                                 key.sym,
@@ -692,7 +709,13 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         if let Some(ref auth) = auth_companion {
+            let was_signed_in = tv_ui.auth_snapshot.can_sign_out();
             tv_ui.auth_snapshot = auth.snapshot();
+            if !was_signed_in && tv_ui.auth_snapshot.can_sign_out() {
+                log_server::push_log("INFO", "Spotify sign-in succeeded; switching to Home");
+                tv_ui.page = crate::platform::webos::tv_ui::TvPage::Home;
+                tv_ui.focus = crate::platform::webos::tv_ui::TvFocusId::GridCard(0);
+            }
         }
         let dt = last_tv_tick.elapsed().as_secs_f32();
         last_tv_tick = Instant::now();

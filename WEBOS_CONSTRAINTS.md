@@ -74,6 +74,10 @@ GL_ARM_shader_framebuffer_fetch_depth_stencil GL_OES_mapbuffer GL_KHR_no_error
 - **Failure mode:** On real LG webOS 3.5 TVs running Linux 3.10.19 inside the webOS app `jailer`, `SYS_getrandom` returns `ENOSYS` and `/dev/urandom` may be absent (`ENOENT`, os error 2). `rand-0.9` / `getrandom-0.3` (`ThreadRng`, e.g., `tv_auth::generate_lan_token`) panics on boot with `could not initialize ThreadRng: No such file or directory (os error 2)`, and `getrandom-0.2` (`ring` / `rustls` / `librespot`) hits the same failure path.
 - **Rule:** `packaging/webos/glibc_compat.c` MUST provide an exported `getrandom()` shim (via `-Wl,--dynamic-list=webos_dynsym.list` so `dlsym(RTLD_DEFAULT, "getrandom")` finds it) and `__wrap_syscall` (`-DWEBOS_WRAP_SYSCALL` + `-Wl,--wrap=syscall`) intercepting `SYS_getrandom` (`384` on ARM). When kernel `SYS_getrandom`, `/dev/urandom`, and `/dev/random` are unavailable, it falls back to a thread-safe RFC 8439 ChaCha20 CSPRNG seeded from kernel `AT_RANDOM` (`getauxval`), `/proc/sys/kernel/random/uuid`, `/proc/sys/kernel/random/boot_id`, `/proc/uptime`, `/proc/self/stat`, `/etc/machine-id`, `gettimeofday()` (`GLIBC_2.4`), PID/PPID/TID, and ASLR addresses, ratcheting the key after every call.
 
+### 2.7. LG webOS 3.5 `libSDL2-2.0.so.0` `SDL_KeyboardEvent` +4-Byte ABI Shift & Real Remote Scancodes
+- **Failure mode:** LG's system `/usr/lib/libSDL2-2.0.so.0` on webOS 3.5 inserts a 4-byte field at offset 12 of `SDL_KeyboardEvent` before `state`/`repeat`/`keysym`. Reading `scancode` at standard offset 16 yields `0x80800001`/`0x80800000`/`0x00000001` (`state` + padding), causing all remote buttons to fail mapping (`mapped=None`).
+- **Rule:** Always decode keyboard events via `DecodedSdlKey::from_sdl_event(&ev)` in `src/platform/webos/display.rs`, which auto-detects the webOS +4 ABI while preserving standard SDL2 ABI on desktop/CI hosts. Verified real-TV LG webOS 3.5 scancodes: D-pad `79/80/81/82`, OK `40`, Back `482`, Color buttons `486/487/488/489` (Red/Green/Yellow/Blue), Media `451` (Rew), `452` (Play), `72` (Pause), `120` (Stop), `453` (FF), `496/497` (CH+/CH-).
+
 ---
 
 ## 3. Packaging & Linker Constraints (`.ipk`)
