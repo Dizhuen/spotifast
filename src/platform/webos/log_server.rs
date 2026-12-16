@@ -223,8 +223,7 @@ pub fn start() {
         "INFO",
         &format!(
             "Spotifast webOS diagnostic log server starting on {bind_addr} (LAN: http://{}:{port}/)",
-            detect_lan_ip(),
-            server_port()
+            detect_lan_ip()
         ),
     );
     log_runtime_env();
@@ -276,7 +275,8 @@ pub fn hold_on_fatal_error(duration: Duration) {
         &format!(
             "Holding process alive for {}s so logs remain readable at http://{}:{}/",
             duration.as_secs(),
-            detect_lan_ip()
+            detect_lan_ip(),
+            server_port()
         ),
     );
     std::thread::sleep(duration);
