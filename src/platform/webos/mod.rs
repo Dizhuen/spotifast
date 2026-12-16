@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod input;
+pub mod log_server;
 pub mod paths;
 pub mod power;
 pub mod sealed_files;

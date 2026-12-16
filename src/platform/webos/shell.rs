@@ -2,28 +2,30 @@
 //!
 //! Dynamically loads `libSDL2-2.0.so.0` via `dlopen`/`dlsym` so host `--all-features`
 //! builds and tests do not require SDL2 at link time, while on webOS 3.5 the
-//! bundled `lib/libSDL2-2.0.so.0` is loaded at runtime.
+//! bundled `lib/libSDL2-2.0.so.0` (or system SDL2) is loaded at runtime.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glow::HasContext as _;
 
 use crate::platform::GraphicsCapabilities;
 use crate::platform::webos::input::TvInputAdapter;
+use crate::platform::webos::log_server;
 use crate::platform::webos::power::WebOsPower;
 
-const SDL2_LIB: &CStr = c"libSDL2-2.0.so.0";
-
 const SDL_INIT_VIDEO: u32 = 0x0000_0020;
-const SDL_INIT_AUDIO: u32 = 0x0000_0010;
-const SDL_INIT_EVENTS: u32 = 0x0000_4000;
 
+const SDL_WINDOW_FULLSCREEN: u32 = 0x0000_0001;
 const SDL_WINDOW_OPENGL: u32 = 0x0000_0002;
-const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x0000_1001;
-const SDL_WINDOWPOS_CENTERED: c_int = 0x2FFF_0000;
+const SDL_WINDOW_SHOWN: u32 = 0x0000_0004;
+const SDL_WINDOWPOS_UNDEFINED: c_int = 0x1FFF_0000;
 
+const SDL_GL_RED_SIZE: c_int = 0;
+const SDL_GL_GREEN_SIZE: c_int = 1;
+const SDL_GL_BLUE_SIZE: c_int = 2;
+const SDL_GL_ALPHA_SIZE: c_int = 3;
 const SDL_GL_CONTEXT_MAJOR_VERSION: c_int = 17;
 const SDL_GL_CONTEXT_MINOR_VERSION: c_int = 18;
 const SDL_GL_CONTEXT_PROFILE_MASK: c_int = 21;
@@ -40,7 +42,7 @@ const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 const SDL_MOUSEBUTTONUP: u32 = 0x402;
 const SDL_MOUSEWHEEL: u32 = 0x403;
 
-/// SDL2 event union padded to 56 bytes (matches SDL2 ABI on 32-bit and 64-bit).
+/// SDL2 event union padded to 64 bytes (matches SDL2 ABI on 32-bit and 64-bit).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union SdlEvent {
@@ -49,7 +51,7 @@ pub union SdlEvent {
     pub motion: SdlMouseMotionEvent,
     pub button: SdlMouseButtonEvent,
     pub wheel: SdlMouseWheelEvent,
-    pub padding: [u8; 56],
+    pub padding: [u8; 64],
 }
 
 #[repr(C)]
@@ -110,9 +112,10 @@ pub struct SdlMouseWheelEvent {
 }
 
 /// Hints applied before `SDL_Init` on LG webOS 3.5.
-pub fn webos_sdl_hints() -> [(&'static str, &'static str); 2] {
+pub fn webos_sdl_hints() -> [(&'static str, &'static str); 3] {
     [
         ("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true"),
+        ("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true"),
         ("SDL_WEBOS_ACCESS_POLICY_RIBBON", "false"),
     ]
 }
@@ -178,19 +181,59 @@ impl Drop for Sdl2Api {
     }
 }
 
+fn last_dlerror() -> String {
+    unsafe {
+        let ptr = libc::dlerror();
+        if ptr.is_null() {
+            "unknown dlerror".to_string()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    }
+}
+
 impl Sdl2Api {
     fn load() -> Result<Self, String> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("lib/libSDL2-2.0.so.0").display().to_string());
+        }
+        candidates.push("libSDL2-2.0.so.0".to_string());
+        candidates.push("libSDL2.so".to_string());
+
         unsafe {
-            let lib = libc::dlopen(SDL2_LIB.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            let mut lib = std::ptr::null_mut();
+            let mut errors = Vec::new();
+            for cand in &candidates {
+                let Ok(c_cand) = CString::new(cand.as_str()) else {
+                    continue;
+                };
+                let _ = libc::dlerror();
+                let handle = libc::dlopen(c_cand.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if !handle.is_null() {
+                    log_server::push_log("INFO", &format!("Loaded SDL2 from: {cand}"));
+                    lib = handle;
+                    break;
+                }
+                let err = last_dlerror();
+                log_server::push_log("WARN", &format!("dlopen({cand}) failed: {err}"));
+                errors.push(format!("{cand}: {err}"));
+            }
             if lib.is_null() {
-                return Err("unable to load libSDL2-2.0.so.0".into());
+                return Err(format!(
+                    "unable to load libSDL2-2.0.so.0 ({})",
+                    errors.join("; ")
+                ));
             }
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {{
                     let ptr = libc::dlsym(lib, $name.as_ptr());
                     if ptr.is_null() {
+                        let err = last_dlerror();
                         libc::dlclose(lib);
-                        return Err(format!("missing SDL2 symbol: {:?}", $name));
+                        return Err(format!("missing SDL2 symbol {:?}: {err}", $name));
                     }
                     std::mem::transmute::<*mut c_void, $ty>(ptr)
                 }};
@@ -242,7 +285,7 @@ unsafe impl Sync for SdlWaker {}
 
 impl SdlWaker {
     pub fn wake(&self) {
-        let mut ev = SdlEvent { padding: [0u8; 56] };
+        let mut ev = SdlEvent { padding: [0u8; 64] };
         ev.r#type = self.user_event_type;
         unsafe {
             let _ = (self.push_event)(&mut ev);
@@ -250,8 +293,51 @@ impl SdlWaker {
     }
 }
 
+fn configure_webos_wayland_env() {
+    for (k, v) in [
+        (c"EGL_PLATFORM", c"wayland"),
+        (c"XDG_RUNTIME_DIR", c"/tmp/xdg"),
+        (c"XKB_CONFIG_ROOT", c"/usr/share/X11/xkb"),
+        (c"WAYLAND_DISPLAY", c"wayland-0"),
+    ] {
+        unsafe {
+            libc::setenv(k.as_ptr(), v.as_ptr(), 0);
+        }
+    }
+}
+
 /// Entrypoint for the LG webOS 3.5 fullscreen `egui_glow` shell.
+///
+/// Starts the LAN HTTP diagnostic log server on port `8787` before any SDL2/EGL
+/// call and keeps it alive on fatal startup errors so logs can be read from a browser.
 pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
+    configure_webos_wayland_env();
+    log_server::start();
+    log_server::set_status("initializing_sdl2");
+
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_webos_inner)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            log_server::set_fatal_error(err.to_string());
+            log_server::hold_on_fatal_error(Duration::from_secs(600));
+            Err(err)
+        }
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            log_server::set_fatal_error(format!("Unwound panic in run_webos_inner: {msg}"));
+            log_server::hold_on_fatal_error(Duration::from_secs(600));
+            Err(format!("panic: {msg}").into())
+        }
+    }
+}
+
+fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     let sdl = Sdl2Api::load().map_err(std::io::Error::other)?;
     for (k, v) in webos_sdl_hints() {
         let ck = CString::new(k)?;
@@ -261,16 +347,27 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if unsafe { (sdl.init)(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) } != 0 {
-        return Err(format!("SDL_Init failed: {}", sdl.last_error()).into());
+    log_server::push_log("INFO", "Calling SDL_Init(SDL_INIT_VIDEO)...");
+    if unsafe { (sdl.init)(SDL_INIT_VIDEO) } != 0 {
+        return Err(format!("SDL_Init(SDL_INIT_VIDEO) failed: {}", sdl.last_error()).into());
     }
+    log_server::push_log("INFO", "SDL_Init(SDL_INIT_VIDEO) succeeded");
 
     let mut window: *mut c_void = std::ptr::null_mut();
     let mut gl_ctx: *mut c_void = std::ptr::null_mut();
     let mut negotiated = (2_u8, 0_u8);
+    let mut attempt_errors: Vec<String> = Vec::new();
 
     for (major, minor) in gles_fallback_order() {
+        log_server::push_log(
+            "INFO",
+            &format!("Attempting GLES {major}.{minor} window + context (1280x720)..."),
+        );
         unsafe {
+            (sdl.gl_set_attribute)(SDL_GL_RED_SIZE, 8);
+            (sdl.gl_set_attribute)(SDL_GL_GREEN_SIZE, 8);
+            (sdl.gl_set_attribute)(SDL_GL_BLUE_SIZE, 8);
+            (sdl.gl_set_attribute)(SDL_GL_ALPHA_SIZE, 8);
             (sdl.gl_set_attribute)(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
             (sdl.gl_set_attribute)(SDL_GL_CONTEXT_MAJOR_VERSION, c_int::from(major));
             (sdl.gl_set_attribute)(SDL_GL_CONTEXT_MINOR_VERSION, c_int::from(minor));
@@ -278,14 +375,20 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
         let w = unsafe {
             (sdl.create_window)(
                 c"Spotifast".as_ptr(),
-                SDL_WINDOWPOS_CENTERED,
-                SDL_WINDOWPOS_CENTERED,
-                1920,
-                1080,
-                SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP,
+                SDL_WINDOWPOS_UNDEFINED,
+                SDL_WINDOWPOS_UNDEFINED,
+                1280,
+                720,
+                SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN,
             )
         };
         if w.is_null() {
+            let err = sdl.last_error();
+            log_server::push_log(
+                "WARN",
+                &format!("SDL_CreateWindow (GLES {major}.{minor}) failed: {err}"),
+            );
+            attempt_errors.push(format!("GLES {major}.{minor} window: {err}"));
             continue;
         }
         let ctx = unsafe { (sdl.gl_create_context)(w) };
@@ -293,23 +396,37 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
             window = w;
             gl_ctx = ctx;
             negotiated = (major, minor);
+            log_server::push_log(
+                "INFO",
+                &format!("SDL_GL_CreateContext succeeded for GLES {major}.{minor}"),
+            );
             break;
         }
+        let err = sdl.last_error();
+        log_server::push_log(
+            "WARN",
+            &format!("SDL_GL_CreateContext (GLES {major}.{minor}) failed: {err}"),
+        );
+        attempt_errors.push(format!("GLES {major}.{minor} ctx: {err}"));
         unsafe {
             (sdl.destroy_window)(w);
         }
     }
 
     if window.is_null() || gl_ctx.is_null() {
-        let err = sdl.last_error();
         unsafe { (sdl.quit)() };
-        return Err(format!("failed to create webOS GLES context: {err}").into());
+        return Err(format!(
+            "failed to create webOS GLES context: {}",
+            attempt_errors.join(" | ")
+        )
+        .into());
     }
 
     unsafe {
         (sdl.gl_set_swap_interval)(1);
     }
 
+    log_server::push_log("INFO", "Loading OpenGL ES function pointers via glow...");
     let gl = Arc::new(unsafe {
         glow::Context::from_loader_function(|name| {
             let Ok(cname) = CString::new(name) else {
@@ -324,16 +441,19 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
         vendor: unsafe { gl.get_parameter_string(glow::VENDOR) },
         renderer: unsafe { gl.get_parameter_string(glow::RENDERER) },
     };
-    log::info!(
-        "webOS GLES {}.{} initialized: {} / {}",
-        caps.gl_es_version.0,
-        caps.gl_es_version.1,
-        caps.vendor,
-        caps.renderer
+    let gl_version = unsafe { gl.get_parameter_string(glow::VERSION) };
+    log_server::push_log(
+        "INFO",
+        &format!(
+            "webOS GLES {}.{} initialized: vendor={} renderer={} version={}",
+            caps.gl_es_version.0, caps.gl_es_version.1, caps.vendor, caps.renderer, gl_version
+        ),
     );
 
+    log_server::push_log("INFO", "Initializing egui_glow::Painter...");
     let mut painter = egui_glow::Painter::new(Arc::clone(&gl), "", None, false)
         .map_err(|e| std::io::Error::other(format!("egui_glow::Painter::new failed: {e}")))?;
+    log_server::push_log("INFO", "egui_glow::Painter initialized successfully");
 
     let egui_ctx = egui::Context::default();
     let power = WebOsPower::new();
@@ -343,11 +463,18 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
         user_event_type,
     };
 
+    let lan_url = format!(
+        "http://{}:{}/",
+        log_server::detect_lan_ip(),
+        log_server::LOG_SERVER_PORT
+    );
+    log_server::set_status("running");
+
     let start = Instant::now();
     let mut running = true;
     let mut in_background = false;
     let mut events_buf: Vec<egui::Event> = Vec::new();
-    let mut ev = SdlEvent { padding: [0u8; 56] };
+    let mut ev = SdlEvent { padding: [0u8; 64] };
 
     while running {
         let wait_ms = if in_background { 250 } else { 16 };
@@ -412,8 +539,8 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        let mut width = 1920_i32;
-        let mut height = 1080_i32;
+        let mut width = 1280_i32;
+        let mut height = 720_i32;
         unsafe {
             (sdl.get_window_size)(window, &mut width, &mut height);
         }
@@ -432,9 +559,10 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
             egui::CentralPanel::default().show_inside(ui, |ui| {
                 ui.heading("Spotifast for LG webOS 3.5");
                 ui.label(format!(
-                    "GLES {}.{} ({})",
-                    caps.gl_es_version.0, caps.gl_es_version.1, caps.renderer
+                    "GLES {}.{} ({} / {})",
+                    caps.gl_es_version.0, caps.gl_es_version.1, caps.vendor, caps.renderer
                 ));
+                ui.label(format!("Live diagnostic logs: {lan_url}"));
             });
         });
 
@@ -456,6 +584,7 @@ pub fn run_webos() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    log_server::set_status("shutting_down");
     painter.destroy();
     unsafe {
         (sdl.gl_delete_context)(gl_ctx);
@@ -470,12 +599,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn webos_hints_enable_back_key_and_disable_ribbon() {
+    fn webos_hints_enable_back_and_exit_keys_and_disable_ribbon() {
         let hints = webos_sdl_hints();
         assert_eq!(
             hints,
             [
                 ("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true"),
+                ("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true"),
                 ("SDL_WEBOS_ACCESS_POLICY_RIBBON", "false"),
             ]
         );
