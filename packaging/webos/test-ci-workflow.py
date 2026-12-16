@@ -129,10 +129,9 @@ def check_webos_workflow() -> None:
     j3 = jobs["webos-release"]
     assert_true(j3.get("needs") == ["desktop-regression", "webos-build-and-verify"], "webos-release needs mismatch")
     j3_if = str(j3.get("if", ""))
-    assert_true("refs/tags/webos-" in j3_if and "refs/tags/v" in j3_if, "webos-release condition must match webos-* and v* tags")
     assert_true(
-        "workflow_dispatch" in j3_if and "inputs.release_tag" in j3_if,
-        "webos-release condition must also support workflow_dispatch with non-empty inputs.release_tag",
+        "github.event_name == 'push'" in j3_if and "workflow_dispatch" in j3_if,
+        "webos-release condition must trigger on push and workflow_dispatch (never on pull_request)",
     )
     assert_true(j3.get("permissions") == {"contents": "write"}, "webos-release must have permissions: {contents: write}")
     j3_steps = j3.get("steps", [])

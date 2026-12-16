@@ -248,21 +248,31 @@ jobs:
     name: Publish webOS GitHub Release
     needs: [desktop-regression, webos-build-and-verify]
     if: >-
-      startsWith(github.ref, 'refs/tags/webos-') ||
-      startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (read appinfo.json version)
+        uses: actions/checkout@v4
+
       - name: Resolve and validate release tag
         id: resolve-tag
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          EVENT_REF: ${{ github.ref }}
           EVENT_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          RELEASE_TAG="${INPUT_RELEASE_TAG:-${EVENT_REF_NAME}}"
+          if [ -n "${INPUT_RELEASE_TAG}" ]; then
+            RELEASE_TAG="${INPUT_RELEASE_TAG}"
+          elif [[ "${EVENT_REF}" == refs/tags/* ]]; then
+            RELEASE_TAG="${EVENT_REF_NAME}"
+          else
+            APP_VER="$(python3 -c "import json; print(json.load(open('packaging/webos/appinfo.json'))['version'])")"
+            RELEASE_TAG="webos-v${APP_VER}"
+          fi
           if [ -z "${RELEASE_TAG}" ]; then
             echo "::error::Release tag is empty."
             exit 1
@@ -290,6 +300,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.resolve-tag.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: Spotifast LG webOS 3.5 (${{ steps.resolve-tag.outputs.tag_name }})
           files: |
             dist/rocks.spotifast.app_*.ipk
             dist/rocks.spotifast.app_*.ipk.sha256
