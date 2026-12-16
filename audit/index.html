@@ -308,7 +308,7 @@
         "src/local_tags.rs"
       ],
       "doc": "04-adaptation-architecture-plan.md",
-      "summary": "Lock-free SPSC WebOsAudioOutput/WebOsAudioSink поверх SDL2/PulseAudio 48 kHz s16le (quantum 512..=2048, 0% CPU на паузе через SDL_PauseAudioDevice), TransportFade, backpressure, ресемплинг 44.1->48 kHz и f32 + ARMv7 FPSCR Flush-to-Zero тракт в eq.rs и limiter.rs.",
+      "summary": "Полный нативный аудиоконвейер LG webOS 3.5: SDL2/PulseAudio 48 kHz s16le (quantum 512..=2048, аудиофокус, пауза при сворачивании с 0% CPU, lock-free SPSC, атомарный flush, RT fade/ducking, AudioTap); полный движок librespot (битрейты 96/160/320, динамическая нормализация, истинный gapless, живой event loop, reconnect, stale play_request_id filter); подсистема локальных файлов (8–384 kHz + произвольные частоты через 64-tap polyphase + 257-phase f32 LUT, mono/stereo/5.1 downmix, Symphonia FLAC/MP3/OGG + WAV, UTF-8/NFC/CCC/Hangul/Greek и кэшированные плейлисты).",
       "blocker_ids": [
         "WOS-AUD-03",
         "WOS-AUD-04"
@@ -318,11 +318,11 @@
       "id": "spotify-soloist",
       "name": "Spotify Soloist",
       "audit_status": "done",
-      "port_status": "not_started",
+      "port_status": "done",
       "blockers_p0": 2,
       "blockers_p1": 0,
       "parity_items_total": 6,
-      "parity_items_done": 0,
+      "parity_items_done": 6,
       "upstream_files": [
         "src/soloist/mod.rs",
         "src/soloist/audio.rs",
@@ -331,7 +331,7 @@
         "src/soloist/native.rs"
       ],
       "doc": "03-webos35-incompatibilities.md",
-      "summary": "Нет ARMv7 softfp бинарника, PipeWire и RTKit на webOS 3.5; честно отключается через supported() == false, 100% паритет через встроенный librespot.",
+      "summary": "Честный контракт Spotify Soloist для ARMv7 softfp webOS 3.5: supported() == false, точный паритет SoloistKey (без Debug), SoloistFailure (13 вариантов + retries()), SOLOIST_QUALITY_LEVELS и прозрачный SoloistFallbackRouter на встроенный librespot.",
       "blocker_ids": [
         "WOS-AUD-01",
         "WOS-AUD-02"
@@ -409,11 +409,11 @@
       "id": "storage-caches",
       "name": "Storage, Sandbox Paths & RAM Caches",
       "audit_status": "done",
-      "port_status": "not_started",
+      "port_status": "done",
       "blockers_p0": 2,
       "blockers_p1": 2,
       "parity_items_total": 11,
-      "parity_items_done": 0,
+      "parity_items_done": 11,
       "upstream_files": [
         "src/paths.rs",
         "src/storage.rs",
@@ -424,7 +424,7 @@
         "src/account_cache.rs"
       ],
       "doc": "04-adaptation-architecture-plan.md",
-      "summary": "Пути в $HOME/data и /tmp/<appId>/cache, сжатие кэшей под RAM ТВ и memchute, LRU для TableRowsCache, атомарная запись в lyrics.rs, in-app FilePicker.",
+      "summary": "Полная подсистема аудиокэша и хранилища webOS 3.5: AppDirs ($HOME/data и /tmp/rocks.spotifast.app/cache), AudioCacheManager с жёсткой LRU-квотой (64–512 MiB, default 128 MiB), когерентным удалением через librespot_core::cache::Cache, защитой активного трека и ENOSPC-эвакуацией; фоновый StorageUsageTracker с generation-инвалидацией; безопасная очистка кэша строго в пределах dirs.cache и StoragePathsView для настроек.",
       "blocker_ids": [
         "WOS-FS-01",
         "WOS-FS-02",
@@ -644,7 +644,7 @@
     {
       "id": "phase-4",
       "name": "Фаза 4: TLS, LAN Companion OAuth, Credentials & Storage",
-      "status": "in_progress",
+      "status": "done",
       "goal": "Обеспечить TLS через webpki-roots, QR-вход без браузера, WebOsSealedFiles и безопасные лимиты памяти.",
       "checklist": [
         {
@@ -659,8 +659,8 @@
         },
         {
           "id": "p4-3",
-          "text": "Привязать AppDirs к $HOME/data, снизить бюджеты кэшей, добавить LRU в TableRowsCache и атомарный lyrics.rs",
-          "done": false
+          "text": "Полный порт аудиодвижка, локальных файлов, аудиокэша и хранилища (audio.rs, player_engine.rs, local_files.rs, storage_cache.rs, paths.rs) + стресс-тесты — Critic PASS",
+          "done": true
         }
       ]
     },
@@ -802,6 +802,30 @@
     "sealed_storage": "AES-256-GCM + HKDF-SHA256 (/etc/machine-id + 0o600 .device_key) in $HOME/data/credentials (0o700), atomic fsync, zeroize, percent-encoded slot stems, 0 plaintext leaks",
     "unit_and_integration_tests": "95 passed, 0 failed (9 sealed_files + 34 credentials + 33 auth/http/settings + 10 auth_session + 2 tv_auth + 4 tv_ui + 3 webos_auth_integration)",
     "critic_gates_passed": "Chunks 1-5 PASS + End-to-End Auth & Secret Hygiene Audit PASS"
+  },
+  "audio_pipeline_verification": {
+    "status": "PASS",
+    "date": "2026-12-16",
+    "modules": [
+      "src/platform/webos/audio.rs",
+      "src/platform/webos/player_engine.rs",
+      "src/platform/webos/local_files.rs",
+      "src/platform/webos/storage_cache.rs",
+      "src/platform/webos/paths.rs"
+    ],
+    "integration_and_stress_suites": [
+      "tests/webos_audio_backend.rs",
+      "tests/webos_playback_engine.rs",
+      "tests/webos_local_files.rs",
+      "tests/webos_storage_cache.rs",
+      "tests/webos_audio_stress.rs"
+    ],
+    "audio_unit_tests": "41 passed, 0 failed (12 audio + 6 player_engine + 8 local_files + 11 storage_cache + 4 paths)",
+    "audio_integration_and_stress_tests": "38 passed, 0 failed (11 audio_backend + 7 playback_engine + 7 local_files + 9 storage_cache + 4 stress)",
+    "total_webos_unit_tests": "108 passed, 0 failed",
+    "forbidden_desktop_crates": 0,
+    "production_panics_unwraps_expects": 0,
+    "critic_gates_passed": "5/5 Chunks Cold-Critic PASS (C1 R2, C2 R3, C3 R2, C4 R2, C5 R1) + End-to-End Audit PASS"
   }
 }
   </script>

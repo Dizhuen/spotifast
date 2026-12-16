@@ -860,6 +860,10 @@ mod tests {
         assert_eq!(report3.freed_textures, 2);
         assert_eq!(guard.live_vram_bytes(), 0);
         assert_eq!(guard.live_texture_count(), 0);
+
+        delta.clear();
+        update_delta.clear();
+        free_delta.clear();
     }
 
     #[test]
