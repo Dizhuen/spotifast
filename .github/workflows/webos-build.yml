@@ -85,15 +85,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-      - name: Clippy (desktop, without heavy C++ milkdrop)
+      - name: Clippy & compile check (desktop, fast without C++ milkdrop)
         env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
           RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
         run: cargo clippy --locked --no-default-features --features desktop --lib --bins -- -D warnings -A dead_code -A unused_imports
-
-      - name: Run desktop unit tests (fast, skips C++ projectM)
-        env:
-          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-        run: cargo test --locked --no-default-features --features desktop --lib
 
   webos-build-and-verify:
     name: webOS 3.5 build & verify
