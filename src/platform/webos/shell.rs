@@ -7,7 +7,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::{Duration, Instant};
 
 use glow::HasContext as _;
@@ -185,6 +185,9 @@ impl Drop for Sdl2Api {
 
 static REAL_GL_SHADER_SOURCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static REAL_GL_TEX_IMAGE_2D: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static REAL_GL_BUFFER_DATA: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static REAL_GL_DRAW_ELEMENTS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static DOWNCAST_U32_INDICES: AtomicBool = AtomicBool::new(false);
 
 type GlShaderSourceFn =
     unsafe extern "C" fn(shader: u32, count: i32, string: *const *const c_char, length: *const i32);
@@ -293,6 +296,124 @@ unsafe extern "C" fn webos_gl_tex_image_2d(
             pixels,
         )
     };
+}
+
+type GlBufferDataFn =
+    unsafe extern "C" fn(target: u32, size: isize, data: *const c_void, usage: u32);
+type GlDrawElementsFn =
+    unsafe extern "C" fn(mode: u32, count: i32, ty: u32, indices: *const c_void);
+
+/// Converts `u32` element-array index buffers to `u16` on OpenGL ES 2.0 GPUs
+/// (such as LG webOS 3.5 ARM Mali-400 MP) that lack `GL_OES_element_index_uint`.
+unsafe extern "C" fn webos_gl_buffer_data(
+    target: u32,
+    size: isize,
+    data: *const c_void,
+    usage: u32,
+) {
+    let raw = REAL_GL_BUFFER_DATA.load(Ordering::SeqCst);
+    if raw.is_null() {
+        return;
+    }
+    let real_fn: GlBufferDataFn = unsafe { std::mem::transmute(raw) };
+    const GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
+    if DOWNCAST_U32_INDICES.load(Ordering::Relaxed)
+        && target == GL_ELEMENT_ARRAY_BUFFER
+        && !data.is_null()
+        && size > 0
+        && size % 4 == 0
+    {
+        let count = (size as usize) / 4;
+        let mut u16_buf: Vec<u16> = Vec::with_capacity(count);
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
+        for chunk in bytes.chunks_exact(4) {
+            let idx = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            u16_buf.push(idx.min(u32::from(u16::MAX)) as u16);
+        }
+        unsafe {
+            real_fn(
+                target,
+                (u16_buf.len() * 2) as isize,
+                u16_buf.as_ptr().cast::<c_void>(),
+                usage,
+            )
+        };
+        return;
+    }
+    unsafe { real_fn(target, size, data, usage) };
+}
+
+/// Translates `GL_UNSIGNED_INT` draw calls to `GL_UNSIGNED_SHORT` when
+/// `GL_OES_element_index_uint` is unavailable on Mali-400 MP.
+unsafe extern "C" fn webos_gl_draw_elements(
+    mode: u32,
+    count: i32,
+    ty: u32,
+    indices: *const c_void,
+) {
+    let raw = REAL_GL_DRAW_ELEMENTS.load(Ordering::SeqCst);
+    if raw.is_null() {
+        return;
+    }
+    let real_fn: GlDrawElementsFn = unsafe { std::mem::transmute(raw) };
+    const GL_UNSIGNED_INT: u32 = 0x1405;
+    const GL_UNSIGNED_SHORT: u32 = 0x1403;
+    let fixed_ty = if DOWNCAST_U32_INDICES.load(Ordering::Relaxed) && ty == GL_UNSIGNED_INT {
+        GL_UNSIGNED_SHORT
+    } else {
+        ty
+    };
+    unsafe { real_fn(mode, count, fixed_ty, indices) };
+}
+
+fn save_framebuffer_screenshot(gl: &glow::Context, width: i32, height: i32, path: &str) {
+    let w = width.max(1) as usize;
+    let h = height.max(1) as usize;
+    let mut raw = vec![0u8; w * h * 4];
+    unsafe {
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+        gl.read_pixels(
+            0,
+            0,
+            width.max(1),
+            height.max(1),
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut raw)),
+        );
+    }
+    // OpenGL origin is bottom-left; flip rows vertically for PNG.
+    let mut flipped = vec![0u8; w * h * 4];
+    let row_bytes = w * 4;
+    for y in 0..h {
+        let src_off = (h - 1 - y) * row_bytes;
+        let dst_off = y * row_bytes;
+        flipped[dst_off..dst_off + row_bytes].copy_from_slice(&raw[src_off..src_off + row_bytes]);
+    }
+    let bg = (flipped[0], flipped[1], flipped[2]);
+    let mut non_bg: usize = 0;
+    for px in flipped.chunks_exact(4) {
+        if (px[0], px[1], px[2]) != bg {
+            non_bg += 1;
+        }
+    }
+    if let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match image::RgbaImage::from_raw(w as u32, h as u32, flipped) {
+        Some(img) => match img.save(path) {
+            Ok(()) => log_server::push_log(
+                "INFO",
+                &format!("Screenshot saved to {path} ({w}x{h}, non_bg_pixels={non_bg})"),
+            ),
+            Err(e) => {
+                log_server::push_log("ERROR", &format!("Failed to save screenshot {path}: {e}"))
+            }
+        },
+        None => log_server::push_log("ERROR", "Failed to build RgbaImage for screenshot"),
+    }
 }
 
 struct GlesLib {
@@ -664,6 +785,14 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                 REAL_GL_TEX_IMAGE_2D.store(ptr.cast_mut(), Ordering::SeqCst);
                 return webos_gl_tex_image_2d as *const () as *const c_void;
             }
+            if !ptr.is_null() && is_gles2 && name == "glBufferData" {
+                REAL_GL_BUFFER_DATA.store(ptr.cast_mut(), Ordering::SeqCst);
+                return webos_gl_buffer_data as *const () as *const c_void;
+            }
+            if !ptr.is_null() && is_gles2 && name == "glDrawElements" {
+                REAL_GL_DRAW_ELEMENTS.store(ptr.cast_mut(), Ordering::SeqCst);
+                return webos_gl_draw_elements as *const () as *const c_void;
+            }
             ptr
         })
     });
@@ -684,6 +813,27 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
         ),
     );
     log_server::push_log("INFO", &format!("GL_EXTENSIONS: {gl_exts}"));
+    let force_u16 = std::env::var("SPOTIFAST_FORCE_U16_INDICES")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let has_uint_indices = gl_exts
+        .split_whitespace()
+        .any(|ext| ext == "GL_OES_element_index_uint");
+    let use_u16_indices = is_gles2 && (force_u16 || !has_uint_indices);
+    DOWNCAST_U32_INDICES.store(use_u16_indices, Ordering::SeqCst);
+    log_server::push_log(
+        "INFO",
+        &format!(
+            "Index mode: {} (GL_OES_element_index_uint={}, forced_u16={})",
+            if use_u16_indices {
+                "GL_UNSIGNED_SHORT (u16 fallback)"
+            } else {
+                "GL_UNSIGNED_INT"
+            },
+            has_uint_indices,
+            force_u16
+        ),
+    );
 
     log_server::set_checkpoint(9);
     let mut painter = egui_glow::Painter::new(Arc::clone(&gl), "", None, false)
@@ -705,6 +855,16 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     );
     log_server::set_checkpoint(10);
     log_server::set_status("running");
+
+    let screenshot_path = std::env::var("SPOTIFAST_SCREENSHOT_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let auto_quit_frames: Option<u32> = std::env::var("SPOTIFAST_AUTO_QUIT_FRAMES")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n > 0);
+    let mut frame_idx: u32 = 0;
+    let mut screenshot_taken = false;
 
     let start = Instant::now();
     let mut running = true;
@@ -827,8 +987,34 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
             &clipped_primitives,
             &mut full_output.textures_delta,
         );
+        frame_idx = frame_idx.saturating_add(1);
+        if frame_idx == 1 {
+            let gl_err = unsafe { gl.get_error() };
+            log_server::push_log(
+                "INFO",
+                &format!(
+                    "First frame rendered ({width}x{height}, glGetError=0x{gl_err:x}, u16_indices={use_u16_indices})"
+                ),
+            );
+        }
+        if !screenshot_taken
+            && frame_idx >= 3
+            && let Some(ref path) = screenshot_path
+        {
+            save_framebuffer_screenshot(&gl, width, height, path);
+            screenshot_taken = true;
+        }
         unsafe {
             (sdl.gl_swap_window)(window);
+        }
+        if let Some(limit) = auto_quit_frames
+            && frame_idx >= limit
+        {
+            log_server::push_log(
+                "INFO",
+                &format!("Auto-quit reached after {frame_idx} rendered frames"),
+            );
+            running = false;
         }
     }
 

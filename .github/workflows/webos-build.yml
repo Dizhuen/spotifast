@@ -91,6 +91,96 @@ jobs:
           RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
         run: cargo clippy --locked --no-default-features --features desktop --lib --bins -- -D warnings -A dead_code -A unused_imports
 
+
+  webos-visual-e2e:
+    name: webOS Visual E2E (Mesa GLES 2.0 + Screenshots)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Xvfb, real SDL2, Mesa software GLES 2.0 & Python Pillow
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             xvfb             libsdl2-2.0-0             libgles2             libegl1             libgl1-mesa-dri             libasound2-dev             lld             pkg-config             python3             python3-pil
+
+      - name: Cache Cargo artifacts (webos-visual-e2e)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: webos-visual-e2e
+
+      - name: Build webOS shell binary for host Mesa GLES 2.0 E2E
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: cargo build --locked --no-default-features --features webos --bin spotifast
+
+      - name: Run full visual E2E under Xvfb + Mesa llvmpipe GLES 2.0 (capture PNG & logs)
+        run: |
+          set -euo pipefail
+          mkdir -p dist/e2e /tmp/spotifast-e2e-home
+          SDL2_SO="$(ldconfig -p | awk '/libSDL2-2\.0\.so\.0.*x86-64/{print $NF; exit}')"
+          GLES2_SO="$(ldconfig -p | awk '/libGLESv2\.so\.2.*x86-64/{print $NF; exit}')"
+          echo "Using SDL2=${SDL2_SO} GLES2=${GLES2_SO}"
+
+          HOME=/tmp/spotifast-e2e-home           SDL_VIDEODRIVER=x11           EGL_PLATFORM=x11           LIBGL_ALWAYS_SOFTWARE=1           MESA_GLES_VERSION_OVERRIDE=2.0           SPOTIFAST_FORCE_U16_INDICES=1           SPOTIFAST_SDL2_PATH="${SDL2_SO}"           SPOTIFAST_GLES_PATH="${GLES2_SO}"           SPOTIFAST_LOG_PORT=18790           SPOTIFAST_SCREENSHOT_PATH="$(pwd)/dist/e2e/spotifast-webos-frame.png"           SPOTIFAST_AUTO_QUIT_FRAMES=5           xvfb-run -a -s "-screen 0 1280x720x24"             ./target/debug/spotifast > dist/e2e/stdout.log 2> dist/e2e/stderr.log &
+          APP_PID=$!
+
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:18790/status.json -o dist/e2e/status.json 2>/dev/null; then
+              curl -fsS http://127.0.0.1:18790/logs.txt -o dist/e2e/http-logs.txt 2>/dev/null || true
+              break
+            fi
+            if ! kill -0 "${APP_PID}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+
+          wait "${APP_PID}"
+          cp /tmp/spotifast-e2e-home/spotifast-last.log dist/e2e/runtime.log
+
+          echo "=== FULL WEBOS E2E RUNTIME LOG ==="
+          cat dist/e2e/runtime.log
+
+          python3 - << 'PYEOF'
+          from pathlib import Path
+          from PIL import Image
+
+          log_text = Path("dist/e2e/runtime.log").read_text()
+          assert "egui_glow::Painter initialized successfully" in log_text, "Painter did not initialize"
+          assert "Index mode: GL_UNSIGNED_SHORT (u16 fallback)" in log_text, "u16 index fallback not active"
+          assert "glGetError=0x0" in log_text, f"Non-zero GL error in log:
+{log_text}"
+          assert "Auto-quit reached after 5 rendered frames" in log_text, "Did not render 5 frames"
+
+          png_path = Path("dist/e2e/spotifast-webos-frame.png")
+          assert png_path.exists(), "Screenshot PNG was not created"
+          img = Image.open(png_path).convert("RGB")
+          assert img.size == (1280, 720), f"Unexpected screenshot size: {img.size}"
+          pixels = list(img.getdata())
+          bg = pixels[0]
+          non_bg = sum(1 for p in pixels if p != bg)
+          distinct = len(set(pixels))
+          print(f"SCREENSHOT_VERIFIED: size={img.size} bg={bg} non_bg_pixels={non_bg} distinct_colors={distinct}")
+          assert non_bg > 500, f"Screenshot appears blank/black! non_bg_pixels={non_bg}"
+          assert distinct >= 5, f"Too few distinct colors ({distinct}); UI may not have rendered!"
+          PYEOF
+
+      - name: Upload visual E2E screenshot and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webos-visual-e2e-report
+          path: dist/e2e/
+          if-no-files-found: warn
+
   webos-build-and-verify:
     name: webOS 3.5 build & verify
     runs-on: ubuntu-latest
@@ -258,7 +348,7 @@ jobs:
 
   webos-release:
     name: Publish webOS GitHub Release
-    needs: [desktop-regression, webos-build-and-verify]
+    needs: [desktop-regression, webos-visual-e2e, webos-build-and-verify]
     if: >-
       github.event_name == 'push' ||
       github.event_name == 'workflow_dispatch'

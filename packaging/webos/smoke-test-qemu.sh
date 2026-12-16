@@ -194,7 +194,7 @@ const unsigned char *glGetString(uint32_t name) {
         case 0x1F01: return (const unsigned char *)"Mali-400 MP";
         case 0x1F02: return (const unsigned char *)"OpenGL ES 2.0";
         case 0x8B8C: return (const unsigned char *)"OpenGL ES GLSL ES 1.00";
-        case 0x1F03: return (const unsigned char *)"GL_OES_element_index_uint GL_OES_packed_depth_stencil";
+        case 0x1F03: return (const unsigned char *)"GL_OES_texture_npot GL_OES_vertex_array_object GL_OES_packed_depth_stencil GL_ARM_rgba8";
         default:     return (const unsigned char *)"";
     }
 }
@@ -343,7 +343,10 @@ void glBlendEquationSeparate(uint32_t mr, uint32_t ma) { (void)mr;(void)ma; }
 void glClearColor(float r, float g, float b, float a) { (void)r;(void)g;(void)b;(void)a; }
 void glClear(uint32_t mask) { (void)mask; }
 void glDrawElements(uint32_t m, int32_t c, uint32_t t, const void *i) {
-    (void)m;(void)c;(void)t;(void)i;
+    (void)m;(void)c;(void)i;
+    if (t == 0x1405 /* GL_UNSIGNED_INT */) {
+        record_violation("GLES2_MALI400_VIOLATION: glDrawElements called with GL_UNSIGNED_INT without GL_OES_element_index_uint", 0x0500);
+    }
     stat_draw_calls++;
     write_stats();
 }
