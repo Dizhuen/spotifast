@@ -326,7 +326,7 @@ unsafe extern "C" fn webos_gl_buffer_data(
         let count = (size as usize) / 4;
         let mut u16_buf: Vec<u16> = Vec::with_capacity(count);
         let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
-        for chunk in bytes.chunks_exact(4) {
+        for chunk in bytes.as_chunks::<4>().0 {
             let idx = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             u16_buf.push(idx.min(u32::from(u16::MAX)) as u16);
         }
@@ -392,7 +392,7 @@ fn save_framebuffer_screenshot(gl: &glow::Context, width: i32, height: i32, path
     }
     let bg = (flipped[0], flipped[1], flipped[2]);
     let mut non_bg: usize = 0;
-    for px in flipped.chunks_exact(4) {
+    for px in flipped.as_chunks::<4>().0 {
         if (px[0], px[1], px[2]) != bg {
             non_bg += 1;
         }
