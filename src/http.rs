@@ -166,6 +166,19 @@ pub(crate) fn plain_client() -> reqwest::Client {
         .expect("a client with reqwest's defaults builds")
 }
 
+/// Builds a `reqwest::Client` configured for webOS 3.5 using bundled
+/// `webpki-roots` certificates (bypassing expired system root CAs).
+#[cfg(feature = "webos")]
+pub fn webos_http_client() -> anyhow::Result<reqwest::Client> {
+    https_ready();
+    reqwest::Client::builder()
+        .use_preconfigured_tls(crate::platform::webos::tls::client_config())
+        .user_agent(user_agent())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| anyhow::anyhow!("{}", error.without_url()))
+}
+
 fn user_agent() -> &'static str {
     concat!("Spotifast/", env!("CARGO_PKG_VERSION"))
 }
@@ -173,6 +186,12 @@ fn user_agent() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "webos")]
+    #[test]
+    fn webos_http_client_builds_with_webpki_roots() {
+        assert!(webos_http_client().is_ok());
+    }
 
     #[test]
     fn invalid_proxy_configuration_never_falls_back_to_a_direct_client() {

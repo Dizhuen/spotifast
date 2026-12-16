@@ -2,6 +2,7 @@
 
 pub mod assets;
 pub mod audio;
+pub mod auth_session;
 pub mod display;
 pub mod gles_renderer;
 pub mod input;
@@ -13,4 +14,5 @@ pub mod power;
 pub mod sealed_files;
 pub mod shell;
 pub mod tls;
+pub mod tv_auth;
 pub mod tv_ui;

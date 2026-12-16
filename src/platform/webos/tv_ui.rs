@@ -11,6 +11,10 @@ use crate::platform::webos::assets::{
     WebOsShowcaseInfo, generate_sample_album_art, paint_rounded_cover,
 };
 use crate::platform::webos::input::TvAction;
+use crate::platform::webos::tv_auth::{
+    AUTH_SERVER_PORT, AuthUiSnapshot, QrMatrix, TvAuthCommand, detect_lan_ip_or_loopback,
+    paint_qr_code,
+};
 use crate::theme::{self, Icon, Palette};
 
 /// Spotifast TV focus ring & active accent (`#1DB954`).
@@ -381,6 +385,10 @@ pub struct TvUiState {
     pub eq_open: bool,
     pub current_track_idx: usize,
     pub progress_secs: u32,
+    pub auth_snapshot: AuthUiSnapshot,
+    pub auth_qr: Option<QrMatrix>,
+    pub auth_companion_url: Option<String>,
+    pub auth_action_pending: Option<TvAuthCommand>,
 }
 
 impl Default for TvUiState {
@@ -404,6 +412,10 @@ impl Default for TvUiState {
             eq_open: false,
             current_track_idx: 0, // Rosewood — Bonobo
             progress_secs: 83,    // 01:23 / 03:00
+            auth_snapshot: AuthUiSnapshot::default(),
+            auth_qr: None,
+            auth_companion_url: None,
+            auth_action_pending: None,
         }
     }
 }
@@ -442,6 +454,17 @@ impl TvUiState {
             "settings" => {
                 state.page = TvPage::Settings;
                 state.focus = TvFocusId::TopSettings;
+            }
+            "auth" => {
+                state.page = TvPage::Settings;
+                state.settings_category = 3;
+                state.focus = TvFocusId::GridCard(3);
+                let demo_url = format!(
+                    "http://{}:{AUTH_SERVER_PORT}/?t=demo-preview",
+                    detect_lan_ip_or_loopback()
+                );
+                state.auth_qr = QrMatrix::from_url(&demo_url).ok();
+                state.auth_companion_url = Some(demo_url);
             }
             "transition" => {
                 state.player_open = true;
@@ -638,6 +661,10 @@ impl TvUiState {
                 TvFocusId::TopSettings => self.focus = TvFocusId::TopSearch,
                 TvFocusId::TopPlayerDroplet => self.focus = TvFocusId::TopSettings,
                 TvFocusId::GridCard(idx) => {
+                    if self.page == TvPage::Settings && self.settings_category == 3 && idx == 5 {
+                        self.focus = TvFocusId::GridCard(3);
+                        return;
+                    }
                     let col = idx % GRID_COLS as u8;
                     if col > 0 {
                         self.focus = TvFocusId::GridCard(idx - 1);
@@ -663,6 +690,10 @@ impl TvUiState {
                 TvFocusId::TopSearch => self.focus = TvFocusId::TopSettings,
                 TvFocusId::TopSettings => self.focus = TvFocusId::TopPlayerDroplet,
                 TvFocusId::GridCard(idx) => {
+                    if self.page == TvPage::Settings && self.settings_category == 3 && idx == 3 {
+                        self.focus = TvFocusId::GridCard(5);
+                        return;
+                    }
                     let col = idx % GRID_COLS as u8;
                     if col + 1 < GRID_COLS as u8 {
                         self.focus = TvFocusId::GridCard(idx + 1);
@@ -705,7 +736,15 @@ impl TvUiState {
                 }
                 TvFocusId::GridCard(idx) => {
                     if self.page == TvPage::Settings {
-                        self.settings_category = (idx as usize) % 5;
+                        if idx < 5 {
+                            self.settings_category = idx as usize;
+                        } else if idx == 5 && self.settings_category == 3 {
+                            if self.auth_snapshot.can_sign_out() {
+                                self.auth_action_pending = Some(TvAuthCommand::SignOut);
+                            } else if self.auth_snapshot.is_waiting_oauth() {
+                                self.auth_action_pending = Some(TvAuthCommand::CancelSignIn);
+                            }
+                        }
                     } else {
                         self.current_track_idx = idx as usize % GRID_COUNT;
                         self.progress_secs = 0;
@@ -2574,7 +2613,7 @@ fn render_page_library(
     }
 }
 
-fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState, rect: Rect) {
+fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiState, rect: Rect) {
     ui.painter().text(
         rect.min,
         Align2::LEFT_TOP,
@@ -2636,10 +2675,14 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState,
     let shuffle_state = if state.shuffle { "Вкл" } else { "Выкл" };
     let repeat_state = if state.repeat { "Вкл" } else { "Выкл" };
 
+    if state.settings_category == 3 {
+        render_account_auth_panel(ui, palette, state, detail_rect);
+        return;
+    }
+
     let rows: Vec<(&str, &str)> = match state.settings_category {
         1 => vec![("Формат вывода", "48 кГц, 16-бит стерео")],
         2 => vec![("Разрешение", "1280 × 720"), ("Тема", "Тёмная")],
-        3 => vec![("Spotify", "Не подключён")],
         4 => vec![
             ("Приложение", "Spotifast 0.18.0"),
             ("Платформа", "LG webOS 3.5"),
@@ -2673,6 +2716,239 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState,
             Align2::RIGHT_CENTER,
             *v,
             theme::regular(14.5),
+            palette.secondary,
+        );
+    }
+}
+
+fn render_account_auth_panel(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &mut TvUiState,
+    detail_rect: Rect,
+) {
+    let inner = detail_rect.shrink(20.0);
+    let gap = 20.0;
+    let qr_card_w = (inner.width() * 0.42).clamp(250.0, 320.0);
+    let left_rect = Rect::from_min_max(
+        inner.min,
+        Pos2::new(
+            (inner.right() - qr_card_w - gap).max(inner.left() + 200.0),
+            inner.bottom(),
+        ),
+    );
+    let right_rect = Rect::from_min_max(Pos2::new(left_rect.right() + gap, inner.top()), inner.max);
+
+    // Left card: Live Web API & Playback status, plan badge, and D-pad Sign Out / Cancel button.
+    ui.painter()
+        .rect_filled(left_rect, CornerRadius::same(12), palette.panel);
+    let lp = left_rect.shrink(18.0);
+
+    ui.painter().text(
+        lp.min,
+        Align2::LEFT_TOP,
+        "Аккаунт Spotify",
+        theme::bold(20.0),
+        palette.text,
+    );
+
+    if let Some(plan_label) = state.auth_snapshot.plan_badge_ru() {
+        let is_premium = plan_label == "Premium";
+        let badge_bg = if is_premium {
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 42)
+        } else {
+            Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 42)
+        };
+        let badge_fg = if is_premium {
+            TV_FOCUS_GREEN
+        } else {
+            Color32::from_rgb(0xFB, 0xBF, 0x24)
+        };
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(lp.right() - 88.0, lp.top() - 2.0),
+            Vec2::new(88.0, 26.0),
+        );
+        ui.painter()
+            .rect_filled(badge_rect, CornerRadius::same(13), badge_bg);
+        ui.painter().text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            plan_label,
+            theme::semibold(12.5),
+            badge_fg,
+        );
+    }
+
+    let account_line = match (
+        state.auth_snapshot.display_name.as_deref(),
+        state.auth_snapshot.account_id.as_deref(),
+    ) {
+        (Some(name), Some(id)) if !name.is_empty() && name != id => format!("{name} ({id})"),
+        (_, Some(id)) => id.to_string(),
+        _ => "Не подключён".to_string(),
+    };
+    ui.painter().text(
+        Pos2::new(lp.left(), lp.top() + 34.0),
+        Align2::LEFT_TOP,
+        account_line,
+        theme::regular(14.0),
+        palette.secondary,
+    );
+
+    let status_rows = [
+        (
+            "Сессия библиотеки (Web API)",
+            state.auth_snapshot.web_status_ru(),
+            state.auth_snapshot.is_signed_in(),
+        ),
+        (
+            "Локальное воспроизведение (Spotify Connect)",
+            state.auth_snapshot.playback_status_ru(),
+            matches!(
+                state.auth_snapshot.playback_status.as_str(),
+                "ready_to_connect" | "connected"
+            ),
+        ),
+    ];
+
+    for (idx, (title, status_text, ok)) in status_rows.iter().enumerate() {
+        let row_rect = Rect::from_min_size(
+            Pos2::new(lp.left(), lp.top() + 72.0 + idx as f32 * 76.0),
+            Vec2::new(lp.width(), 64.0),
+        );
+        ui.painter()
+            .rect_filled(row_rect, CornerRadius::same(10), palette.surface);
+        ui.painter().text(
+            Pos2::new(row_rect.left() + 14.0, row_rect.top() + 12.0),
+            Align2::LEFT_TOP,
+            *title,
+            theme::semibold(13.5),
+            palette.text,
+        );
+        let status_color = if *ok {
+            TV_FOCUS_GREEN
+        } else if *status_text == "Нужен Spotify Premium" {
+            Color32::from_rgb(0xFB, 0xBF, 0x24)
+        } else {
+            palette.secondary
+        };
+        ui.painter().text(
+            Pos2::new(row_rect.left() + 14.0, row_rect.top() + 36.0),
+            Align2::LEFT_TOP,
+            *status_text,
+            theme::regular(13.0),
+            status_color,
+        );
+    }
+
+    if let Some(ref err) = state.auth_snapshot.error_message {
+        let err_rect = Rect::from_min_size(
+            Pos2::new(lp.left(), lp.top() + 228.0),
+            Vec2::new(lp.width(), 54.0),
+        );
+        ui.painter().rect_filled(
+            err_rect,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 28),
+        );
+        ui.painter().text(
+            Pos2::new(err_rect.left() + 14.0, err_rect.center().y),
+            Align2::LEFT_CENTER,
+            err,
+            theme::regular(12.5),
+            Color32::from_rgb(0xFC, 0xA5, 0xA5),
+        );
+    }
+
+    let action_label = if state.auth_snapshot.can_sign_out() {
+        Some(("Выйти из аккаунта", TvAuthCommand::SignOut))
+    } else if state.auth_snapshot.is_waiting_oauth() {
+        Some(("Отменить вход", TvAuthCommand::CancelSignIn))
+    } else {
+        None
+    };
+
+    if let Some((label, cmd)) = action_label {
+        let btn_rect = Rect::from_min_size(
+            Pos2::new(lp.left(), lp.bottom() - 44.0),
+            Vec2::new(220.0, 44.0),
+        );
+        let focused = !state.player_open && state.focus == TvFocusId::GridCard(5);
+        ui.painter().rect_filled(
+            btn_rect,
+            CornerRadius::same(10),
+            if focused {
+                palette.surface_active
+            } else {
+                Color32::from_rgb(0x3A, 0x16, 0x19)
+            },
+        );
+        paint_focus_ring(ui.painter(), btn_rect, CornerRadius::same(10), focused);
+        ui.painter().text(
+            btn_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            theme::semibold(14.0),
+            Color32::from_rgb(0xFC, 0xA5, 0xA5),
+        );
+        let resp = ui.interact(
+            btn_rect,
+            ui.scope_id().with("tv_auth_action"),
+            egui::Sense::click(),
+        );
+        if resp.clicked() {
+            state.auth_action_pending = Some(cmd);
+        }
+    }
+
+    // Right card: QR Code + LAN Companion URL + 3 simple Russian steps.
+    ui.painter()
+        .rect_filled(right_rect, CornerRadius::same(12), palette.panel);
+    let rp = right_rect.shrink(16.0);
+
+    let qr_side = (rp.width() - 16.0).clamp(136.0, 176.0);
+    let qr_rect = Rect::from_center_size(
+        Pos2::new(rp.center().x, rp.top() + qr_side * 0.5 + 4.0),
+        Vec2::splat(qr_side),
+    );
+    if let Some(ref qr) = state.auth_qr {
+        paint_qr_code(ui.painter(), qr_rect, qr);
+    } else {
+        ui.painter()
+            .rect_filled(qr_rect, CornerRadius::same(8), palette.surface);
+        ui.painter().text(
+            qr_rect.center(),
+            Align2::CENTER_CENTER,
+            "QR недоступен",
+            theme::regular(13.0),
+            palette.secondary,
+        );
+    }
+
+    let url_y = qr_rect.bottom() + 12.0;
+    let short_url = state
+        .auth_companion_url
+        .as_deref()
+        .unwrap_or("http://<TV-IP>:8788/");
+    ui.painter().text(
+        Pos2::new(rp.center().x, url_y),
+        Align2::CENTER_TOP,
+        short_url,
+        theme::regular(11.0),
+        TV_FOCUS_GREEN,
+    );
+
+    let steps = [
+        "1. Отсканируйте QR-код телефоном",
+        "2. Введите Client ID и войдите в Spotify",
+        "3. Вставьте ссылку возврата — токены сохранятся на ТВ",
+    ];
+    for (idx, step) in steps.iter().enumerate() {
+        ui.painter().text(
+            Pos2::new(rp.left(), url_y + 26.0 + idx as f32 * 22.0),
+            Align2::LEFT_TOP,
+            *step,
+            theme::regular(12.0),
             palette.secondary,
         );
     }
@@ -2997,8 +3273,39 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
                 ..Default::default()
             };
-            let out = ctx.run_ui(raw, |ui| render_tv_ui(ui, &palette, &info, &mut state));
+            let mut out = ctx.run_ui(raw, |ui| render_tv_ui(ui, &palette, &info, &mut state));
             assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn settings_account_auth_panel_renders_qr_and_status() {
+        let ctx = egui::Context::default();
+        let palette = crate::platform::webos::assets::install_webos_theme_and_fonts(&ctx, 2048);
+        let guard = crate::platform::webos::assets::WebOsTextureGuard::default();
+        let info = WebOsShowcaseInfo {
+            gles_version: (2, 0),
+            gl_vendor: "Mesa",
+            gl_renderer: "llvmpipe",
+            lan_url: "http://127.0.0.1:8787/",
+            guard: &guard,
+        };
+        let url = "http://127.0.0.1:8788/?t=testtoken";
+        let mut state = TvUiState {
+            page: TvPage::Settings,
+            settings_category: 3,
+            focus: TvFocusId::GridCard(3),
+            auth_qr: QrMatrix::from_url(url).ok(),
+            auth_companion_url: Some(url.to_string()),
+            ..TvUiState::default()
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| render_tv_ui(ui, &palette, &info, &mut state));
+        assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
     }
 }

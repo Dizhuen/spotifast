@@ -115,6 +115,19 @@ jobs:
         with:
           key: webos-visual-e2e
 
+      - name: Run webOS auth unit & integration tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          cargo test --locked --no-default-features --features webos --lib sealed_files
+          cargo test --locked --no-default-features --features webos --lib credentials
+          cargo test --locked --no-default-features --features webos --lib auth
+          cargo test --locked --no-default-features --features webos --lib auth_session
+          cargo test --locked --no-default-features --features webos --lib tv_auth
+          cargo test --locked --no-default-features --features webos --lib tv_ui
+          cargo test --locked --no-default-features --features webos --test webos_auth_integration
+
       - name: Build webOS shell binary for host Mesa GLES 2.0 E2E
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -129,7 +142,7 @@ jobs:
           GLES2_SO="$(ldconfig -p | awk '/libGLESv2\.so\.2.*x86-64/{print $NF; exit}')"
           echo "Using SDL2=${SDL2_SO} GLES2=${GLES2_SO}"
 
-          SCREENS=(home search library playlist album artist settings player)
+          SCREENS=(home search library playlist album artist settings auth player)
           PORT_BASE=18790
           idx=0
           for screen in "${SCREENS[@]}"; do
@@ -150,6 +163,7 @@ jobs:
             SPOTIFAST_SDL2_PATH="${SDL2_SO}" \
             SPOTIFAST_GLES_PATH="${GLES2_SO}" \
             SPOTIFAST_LOG_PORT="${port}" \
+            SPOTIFAST_AUTH_PORT="$((port + 1000))" \
             SPOTIFAST_SCREENSHOT_PATH="${out_png}" \
             SPOTIFAST_AUTO_QUIT_FRAMES=5 \
             xvfb-run -a -s "-screen 0 1280x720x24" \
@@ -181,7 +195,7 @@ jobs:
           from pathlib import Path
           from PIL import Image
 
-          screens = ["home", "search", "library", "playlist", "album", "artist", "settings", "player"]
+          screens = ["home", "search", "library", "playlist", "album", "artist", "settings", "auth", "player"]
           for screen in screens:
               log_text = Path(f"dist/e2e/runtime-{screen}.log").read_text()
               assert "egui_glow::Painter initialized successfully" in log_text, f"[{screen}] Painter did not initialize"

@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{auth::StoredToken, paths::AppDirs};
 
-const SERVICE: &str = "rocks.spotifast.Spotifast";
+pub(crate) const SERVICE: &str = "rocks.spotifast.Spotifast";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +144,7 @@ pub enum Error {
 }
 
 impl Error {
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn proxy_message(self) -> &'static str {
         match self {
             Self::Unavailable | Self::Locked => {
@@ -166,6 +167,7 @@ impl Error {
     }
 }
 
+#[cfg(feature = "desktop")]
 fn native_error(operation: &str, error: keyring_core::Error) -> Error {
     log::warn!(
         "credential store {operation} failed: {}",
@@ -181,6 +183,7 @@ fn native_error(operation: &str, error: keyring_core::Error) -> Error {
 /// error code. Some provider errors contain the secret or arbitrary platform
 /// data, so their own Debug/Display text is never used, except the Windows
 /// store's fixed "Windows ERROR_NAME" or "Windows error code N" (#815).
+#[cfg(feature = "desktop")]
 fn describe_native_error(error: &keyring_core::Error) -> String {
     use keyring_core::Error as E;
     let (kind, platform) = match error {
@@ -206,6 +209,7 @@ fn describe_native_error(error: &keyring_core::Error) -> String {
     }
 }
 
+#[cfg(feature = "desktop")]
 fn windows_error_code(text: &str) -> bool {
     if let Some(name) = text.strip_prefix("Windows ERROR_") {
         !name.is_empty()
@@ -225,7 +229,7 @@ fn windows_error_code(text: &str) -> bool {
 /// Either way, write it again with Local persistence, which also survives a
 /// restart. `enterprise` returns the persistence the store reports after the
 /// write, when it can tell.
-#[cfg(any(windows, test))]
+#[cfg(all(feature = "desktop", any(windows, test)))]
 fn write_preferring_enterprise(
     enterprise: impl FnOnce() -> Result<Option<String>, keyring_core::Error>,
     local: impl FnOnce() -> Result<(), keyring_core::Error>,
@@ -265,11 +269,13 @@ trait ProtectedStore: Send {
     fn delete(&mut self, key: &str) -> Result<(), Error>;
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Default)]
 struct NativeStore {
     store: Option<Arc<keyring_core::api::CredentialStore>>,
 }
 
+#[cfg(feature = "desktop")]
 impl NativeStore {
     fn entry(&mut self, key: &str) -> Result<keyring_core::Entry, Error> {
         self.entry_with(key, None)
@@ -297,6 +303,7 @@ impl NativeStore {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl ProtectedStore for NativeStore {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         match self.entry(key)?.get_secret() {
@@ -406,20 +413,20 @@ impl<P: ProtectedStore, C: ProtectedStore> ProtectedStore for WithSealedCopy<P, 
 
 /// Encrypts a secret so only the current user can decrypt it. `context` is
 /// bound to the result: a sealed grant opens only under its own key.
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(all(feature = "desktop", any(windows, target_os = "linux")), test))]
 trait Sealer: Send {
     fn seal(&self, secret: &[u8], context: &[u8]) -> Result<Vec<u8>, Error>;
     fn open(&self, sealed: &[u8], context: &[u8]) -> Result<Vec<u8>, Error>;
 }
 
 /// Sealed grants, one file per key, replaced whole on every write.
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(all(feature = "desktop", any(windows, target_os = "linux")), test))]
 struct SealedFiles<S> {
     dir: PathBuf,
     sealer: S,
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(all(feature = "desktop", any(windows, target_os = "linux")), test))]
 impl<S> SealedFiles<S> {
     const MAGIC: &'static [u8] = b"spotifast-sealed-grant-1\n";
 
@@ -433,7 +440,7 @@ impl<S> SealedFiles<S> {
     }
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(all(feature = "desktop", any(windows, target_os = "linux")), test))]
 impl<S: Sealer> ProtectedStore for SealedFiles<S> {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         let bytes = match std::fs::read(self.path(key)) {
@@ -457,10 +464,10 @@ impl<S: Sealer> ProtectedStore for SealedFiles<S> {
 }
 
 /// DPAPI with the user's own key: the copy opens only for this Windows user.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 struct Dpapi;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 impl Dpapi {
     fn transform(input: &[u8], context: &[u8], seal: bool) -> Result<Vec<u8>, Error> {
         use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
@@ -526,7 +533,7 @@ impl Dpapi {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 impl Sealer for Dpapi {
     fn seal(&self, secret: &[u8], context: &[u8]) -> Result<Vec<u8>, Error> {
         Self::transform(secret, context, true)
@@ -539,13 +546,13 @@ impl Sealer for Dpapi {
 /// The Flatpak's key: the Secret portal keeps a secret for this application
 /// alone, so the sandbox needs no access to the desktop's shared keyring.
 /// AES-256-GCM under a key derived from it seals each grant.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 #[derive(Default)]
 struct Portal {
     key: std::sync::OnceLock<ring::aead::LessSafeKey>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 impl Portal {
     const DESKTOP: &'static str = "org.freedesktop.portal.Desktop";
     const PATH: &'static str = "/org/freedesktop/portal/desktop";
@@ -655,16 +662,16 @@ impl Portal {
 /// Whether grants are sealed with a key from the Secret portal, as in the
 /// Flatpak, rather than kept in the system credential store.
 pub fn sealed_by_portal() -> bool {
-    cfg!(target_os = "linux") && Path::new("/.flatpak-info").exists()
+    cfg!(all(target_os = "linux", feature = "desktop")) && Path::new("/.flatpak-info").exists()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 fn portal_unavailable(error: impl std::fmt::Display) -> Error {
     log::warn!("the Secret portal is unavailable: {error}");
     Error::Unavailable
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 impl Sealer for Portal {
     fn seal(&self, secret: &[u8], context: &[u8]) -> Result<Vec<u8>, Error> {
         use ring::{aead, rand::SecureRandom};
@@ -697,6 +704,72 @@ impl Sealer for Portal {
             .len();
         bytes.truncate(length);
         Ok(bytes)
+    }
+}
+
+/// Hardened sealed-file credential store for LG webOS 3.5 inside `$HOME/data/credentials`.
+#[cfg(all(feature = "webos", not(feature = "desktop")))]
+struct WebOsStore {
+    sealed: crate::platform::webos::sealed_files::WebOsSealedFiles,
+}
+
+#[cfg(all(feature = "webos", not(feature = "desktop")))]
+impl WebOsStore {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            sealed: crate::platform::webos::sealed_files::WebOsSealedFiles::new(dir),
+        }
+    }
+
+    fn map_error(
+        operation: &str,
+        error: crate::platform::webos::sealed_files::SealedError,
+    ) -> Error {
+        use crate::platform::webos::sealed_files::SealedError;
+        match error {
+            SealedError::Io(io_err) => {
+                log::warn!(
+                    "webOS sealed credential store {operation} I/O error: {}",
+                    io_err.kind()
+                );
+                Error::Filesystem
+            }
+            SealedError::Rng => {
+                log::warn!("webOS sealed credential store {operation} failed: rng unavailable");
+                Error::Unavailable
+            }
+            SealedError::Crypto => {
+                log::warn!(
+                    "webOS sealed credential store {operation} failed: invalid or corrupted payload"
+                );
+                Error::Invalid
+            }
+            SealedError::InvalidSlot => {
+                log::warn!("webOS sealed credential store {operation} failed: invalid slot name");
+                Error::Invalid
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "webos", not(feature = "desktop")))]
+impl ProtectedStore for WebOsStore {
+    fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.sealed
+            .read_slot(key)
+            .map_err(|err| Self::map_error("read", err))
+    }
+
+    fn write(&mut self, key: &str, secret: &[u8]) -> Result<(), Error> {
+        self.sealed
+            .write_slot(key, secret)
+            .map_err(|err| Self::map_error("write", err))
+    }
+
+    fn delete(&mut self, key: &str) -> Result<(), Error> {
+        self.sealed
+            .secure_delete_slot(key)
+            .map_err(|err| Self::map_error("delete", err))
     }
 }
 
@@ -780,7 +853,10 @@ pub struct Loaded {
 
 impl Store {
     pub fn new(dirs: AppDirs) -> Self {
-        #[cfg(windows)]
+        #[cfg(all(feature = "webos", not(feature = "desktop")))]
+        let backend: Box<dyn ProtectedStore> =
+            Box::new(WebOsStore::new(dirs.state.join("credentials")));
+        #[cfg(all(feature = "desktop", windows))]
         let backend = Box::new(WithSealedCopy {
             primary: NativeStore::default(),
             copy: SealedFiles {
@@ -788,7 +864,7 @@ impl Store {
                 sealer: Dpapi,
             },
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
         let backend: Box<dyn ProtectedStore> = if sealed_by_portal() {
             Box::new(SealedFiles {
                 dir: dirs.state.join("credential-storage"),
@@ -797,12 +873,13 @@ impl Store {
         } else {
             Box::new(NativeStore::default())
         };
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(all(feature = "desktop", not(any(windows, target_os = "linux"))))]
         let backend = Box::new(NativeStore::default());
         Self::with_backend(dirs, backend)
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn in_memory(dirs: AppDirs) -> Self {
         tests::memory_store(dirs)
     }
@@ -1250,20 +1327,25 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[cfg(feature = "desktop")]
     #[derive(Debug)]
     struct Platform(&'static str);
+    #[cfg(feature = "desktop")]
     impl std::fmt::Display for Platform {
         fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str(self.0)
         }
     }
+    #[cfg(feature = "desktop")]
     impl std::error::Error for Platform {}
+    #[cfg(feature = "desktop")]
     fn platform(text: &'static str) -> keyring_core::Error {
         keyring_core::Error::PlatformFailure(Box::new(Platform(text)))
     }
 
     /// Windows error codes reach the log; no other provider text does,
     /// since it may carry the secret (#815).
+    #[cfg(feature = "desktop")]
     #[test]
     fn native_errors_log_windows_codes_and_never_provider_text() {
         assert_eq!(
@@ -1296,6 +1378,7 @@ mod tests {
 
     /// A refused or session-only Enterprise write falls back to Local
     /// persistence, which survives a restart (#815, #748, #803).
+    #[cfg(feature = "desktop")]
     #[test]
     fn windows_write_falls_back_to_local_persistence() {
         let local_called = std::cell::Cell::new(0);
@@ -1349,6 +1432,7 @@ mod tests {
         entered: Option<tokio::sync::oneshot::Sender<()>>,
         release: Option<mpsc::Receiver<()>>,
     }
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(super) fn memory_store(dirs: AppDirs) -> Store {
         Store::with_backend(
             dirs,
@@ -1744,6 +1828,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     #[ignore = "requires an unlocked platform credential store; uses dummy grants only"]
     async fn native_store_round_trip() {
@@ -1855,7 +1940,7 @@ mod tests {
         assert_eq!(files.read(&key), Ok(None));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "desktop"))]
     #[test]
     fn portal_sealed_grants_open_only_under_their_key_and_secret() {
         let f = Fixture::new();
@@ -1886,7 +1971,7 @@ mod tests {
     /// The exchange with the Secret portal, against a fake portal on a
     /// private bus: the secret arrives through the descriptor, and a
     /// dismissed request is a locked store.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "desktop"))]
     #[test]
     fn portal_secret_arrives_through_the_descriptor_on_a_private_bus() {
         use std::collections::HashMap;
@@ -2135,7 +2220,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "desktop"))]
     #[test]
     fn dpapi_seals_for_this_user_and_this_key_only() {
         let sealed = Dpapi.seal(b"dummy-dpapi-grant", b"context-a").unwrap();
@@ -2437,5 +2522,174 @@ mod tests {
                 Err(Error::Invalid)
             ));
         }
+    }
+
+    #[cfg(all(feature = "webos", not(feature = "desktop")))]
+    #[tokio::test]
+    async fn webos_store_persists_personal_and_playback_grants_without_plaintext_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new();
+        let personal_token = StoredToken {
+            client_id: "webos-personal-client-id".into(),
+            access_token: "super-secret-access-token-value".into(),
+            refresh_token: "super-secret-refresh-token-value".into(),
+            expires_at: u64::MAX,
+            scope: "user-read-private user-library-read".into(),
+        };
+        let playback_creds = Credentials {
+            username: Some("webos-secret-username".into()),
+            auth_data: b"super-secret-librespot-auth-data".to_vec(),
+            auth_type: librespot_protocol::authentication::AuthenticationType::AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS,
+        };
+        let personal_grant = Grant::Web(personal_token);
+        let playback_grant = Grant::Playback(playback_creds);
+
+        let store = Store::new(f.dirs.clone());
+        store
+            .lease(Slot::Personal)
+            .save(personal_grant.clone())
+            .await
+            .unwrap();
+        store
+            .lease(Slot::Playback)
+            .save(playback_grant.clone())
+            .await
+            .unwrap();
+
+        let sealed_dir = f.dirs.state.join("credentials");
+        let dir_mode = std::fs::metadata(&sealed_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let forbidden_substrings: [&[u8]; 4] = [
+            b"super-secret-access-token-value",
+            b"super-secret-refresh-token-value",
+            b"webos-secret-username",
+            b"super-secret-librespot-auth-data",
+        ];
+        let mut sealed_count = 0usize;
+        for entry in std::fs::read_dir(&sealed_dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0o600 on {}", path.display());
+            let bytes = std::fs::read(&path).unwrap();
+            for secret in forbidden_substrings {
+                assert!(
+                    !bytes.windows(secret.len()).any(|w| w == secret),
+                    "plaintext secret leaked into {}",
+                    path.display()
+                );
+            }
+            if path.extension().is_some_and(|ext| ext == "sealed") {
+                sealed_count += 1;
+            }
+        }
+        assert_eq!(sealed_count, 2);
+
+        // Restart store from scratch and verify both grants restore cleanly.
+        let restarted = Store::new(f.dirs.clone());
+        let loaded_personal = restarted.lease(Slot::Personal).load().await.unwrap();
+        assert_eq!(loaded_personal.warning, None);
+        assert!(loaded_personal.grant == Some(personal_grant));
+
+        let loaded_playback = restarted.lease(Slot::Playback).load().await.unwrap();
+        assert_eq!(loaded_playback.warning, None);
+        assert!(loaded_playback.grant == Some(playback_grant));
+    }
+
+    #[cfg(all(feature = "webos", not(feature = "desktop")))]
+    #[tokio::test]
+    async fn webos_store_migrates_legacy_token_and_credentials_json_and_deletes_plaintext() {
+        let f = Fixture::new();
+        let personal_grant = Grant::Web(StoredToken {
+            client_id: "legacy-personal-client".into(),
+            access_token: "legacy-access-secret".into(),
+            refresh_token: "legacy-refresh-secret".into(),
+            expires_at: u64::MAX,
+            scope: "streaming".into(),
+        });
+        let playback_grant = Grant::Playback(Credentials {
+            username: Some("legacy-playback-user".into()),
+            auth_data: b"legacy-playback-auth-bytes".to_vec(),
+            auth_type: librespot_protocol::authentication::AuthenticationType::AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS,
+        });
+
+        let legacy_personal_path = f.dirs.personal_web_token_file();
+        let legacy_playback_path = f.dirs.credentials_dir().join("credentials.json");
+        write_legacy(&legacy_personal_path, &personal_grant);
+        write_legacy(&legacy_playback_path, &playback_grant);
+        assert!(legacy_personal_path.exists());
+        assert!(legacy_playback_path.exists());
+
+        let store = Store::new(f.dirs.clone());
+        let loaded_personal = store.lease(Slot::Personal).load().await.unwrap();
+        assert_eq!(loaded_personal.warning, None);
+        assert!(loaded_personal.grant == Some(personal_grant.clone()));
+        assert!(!legacy_personal_path.exists());
+
+        let loaded_playback = store.lease(Slot::Playback).load().await.unwrap();
+        assert_eq!(loaded_playback.warning, None);
+        assert!(loaded_playback.grant == Some(playback_grant.clone()));
+        assert!(!legacy_playback_path.exists());
+
+        // Survives restart via sealed files only.
+        let restarted = Store::new(f.dirs.clone());
+        assert!(
+            restarted.lease(Slot::Personal).load().await.unwrap().grant == Some(personal_grant)
+        );
+        assert!(
+            restarted.lease(Slot::Playback).load().await.unwrap().grant == Some(playback_grant)
+        );
+    }
+
+    #[cfg(all(feature = "webos", not(feature = "desktop")))]
+    #[tokio::test]
+    async fn webos_store_revoke_spotify_deletes_grants_sets_markers_and_rejects_stale_leases() {
+        let f = Fixture::new();
+        let store = Store::new(f.dirs.clone());
+        let stale_personal_lease = store.lease(Slot::Personal);
+        let stale_playback_lease = store.lease(Slot::Playback);
+
+        stale_personal_lease
+            .save(web("dummy-personal-client"))
+            .await
+            .unwrap();
+        stale_playback_lease.save(playback()).await.unwrap();
+
+        // Sign out: revokes all Spotify + Soloist slots and writes revocation markers.
+        store.revoke_spotify().unwrap();
+        for slot in Slot::SPOTIFY {
+            store.lease(slot).delete().await.unwrap();
+            let marker = store.marker(slot).unwrap().unwrap();
+            assert!(marker.revoked);
+        }
+
+        // Stale leases captured before sign-out must be rejected.
+        assert!(!stale_personal_lease.current());
+        assert!(!stale_playback_lease.current());
+        assert_eq!(
+            stale_personal_lease
+                .save(web("dummy-personal-client"))
+                .await,
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            stale_playback_lease.save(playback()).await,
+            Err(Error::Stale)
+        );
+
+        // After restart, nothing is restored and no .sealed files remain.
+        let restarted = Store::new(f.dirs.clone());
+        for slot in Slot::SPOTIFY {
+            assert!(restarted.lease(slot).load().await.unwrap().grant.is_none());
+        }
+        let sealed_dir = f.dirs.state.join("credentials");
+        let remaining_sealed = std::fs::read_dir(&sealed_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "sealed"))
+            .count();
+        assert_eq!(remaining_sealed, 0);
     }
 }

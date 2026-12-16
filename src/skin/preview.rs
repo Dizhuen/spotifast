@@ -474,6 +474,7 @@ mod tests {
 
     /// Draws every skin in `$SPOTIFAST_PREVIEW_SAMPLES` into
     /// `$SPOTIFAST_PREVIEW_OUTPUT`, and says what each cost.
+    #[cfg(feature = "desktop")]
     #[test]
     fn sample_previews() {
         let (Ok(folder), Ok(output)) = (

@@ -2659,6 +2659,7 @@ mod tests {
     /// header's: the row's copy, painted every frame, must not keep taking
     /// the bytes the header's copy is reloading from the disk, or the
     /// header stays blurry for good.
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_second_size_of_painted_artwork_is_still_made() {
         let runtime = artwork_test_runtime();
@@ -2791,6 +2792,7 @@ mod tests {
     }
 
     /// The textures `shapes` are painted with, besides the font atlas.
+    #[cfg(feature = "desktop")]
     fn painted_textures(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::TextureId> {
         shapes
             .iter()
@@ -2804,6 +2806,7 @@ mod tests {
     }
 
     /// The texture egui made of the copy at `uri`, once it has.
+    #[cfg(feature = "desktop")]
     fn texture_named(ctx: &egui::Context, uri: &str) -> Option<egui::TextureId> {
         ctx.tex_manager()
             .read()
@@ -2813,6 +2816,7 @@ mod tests {
     }
 
     /// Paints frames until egui has made each of `uris`, painting `paint`.
+    #[cfg(feature = "desktop")]
     fn paint_until_made(
         runtime: &tokio::runtime::Runtime,
         ctx: &egui::Context,
@@ -2835,6 +2839,7 @@ mod tests {
     /// A cover drawn at a new size shows its copy at the old one while the
     /// new copy is made, though the artwork's bytes are coming back from
     /// the disk for it, rather than the placeholder.
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_cover_changing_size_keeps_its_picture_while_the_new_copy_is_made() {
         let runtime = artwork_test_runtime();
@@ -2876,6 +2881,7 @@ mod tests {
     }
 
     /// A new song's cover still being made leaves the last song's showing.
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_new_songs_cover_keeps_the_last_ones_place_until_it_is_made() {
         let runtime = artwork_test_runtime();

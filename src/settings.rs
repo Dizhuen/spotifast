@@ -658,7 +658,6 @@ impl Settings {
             .then(|| self.theme_pair.palette(base))
     }
 
-    #[cfg(feature = "desktop")]
     pub(crate) fn proxy_password_record(
         &self,
     ) -> Result<Option<crate::credentials::ProxyPassword>, String> {
@@ -675,7 +674,7 @@ impl Settings {
         Ok(manual.password_record())
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn restore_proxy_password(
         &mut self,
         saved: &crate::credentials::ProxyPassword,
@@ -906,7 +905,7 @@ pub enum ProxyConfig {
 }
 
 impl ProxyConfig {
-    #[cfg(feature = "desktop")]
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn password_record(&self) -> Option<crate::credentials::ProxyPassword> {
         match self {
             Self::Http(manual) | Self::Socks(manual) => manual.password_record(),
@@ -914,7 +913,7 @@ impl ProxyConfig {
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn restore_password(&mut self, saved: &crate::credentials::ProxyPassword) -> bool {
         match self {
             Self::Http(manual) | Self::Socks(manual) => manual.restore_password(saved),
@@ -983,7 +982,6 @@ impl std::fmt::Debug for ManualProxy {
 }
 
 impl ManualProxy {
-    #[cfg(feature = "desktop")]
     fn password_record(&self) -> Option<crate::credentials::ProxyPassword> {
         if self.password.is_empty() {
             return None;
@@ -996,7 +994,7 @@ impl ManualProxy {
         })
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     fn restore_password(&mut self, saved: &crate::credentials::ProxyPassword) -> bool {
         if self.endpoint.host_str() != Some(saved.host.as_str())
             || self.endpoint.port() != Some(saved.port)
@@ -1339,6 +1337,7 @@ mod tests {
     /// Earlier versions kept Windows's 1 Hz "hardware default" as MilkDrop's
     /// screen rate and, the first time, as its frame rate. Loading forgets
     /// both, and leaves a frame rate chosen since, and a real rate, alone.
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_saved_hardware_default_screen_rate_is_forgotten() {
         let dir =
@@ -2018,7 +2017,7 @@ impl SessionState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod session_tests {
     use super::{CachedRootlist, SessionState, SoloistOnboarding};
     use crate::player::RootlistEntry;

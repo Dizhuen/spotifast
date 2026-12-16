@@ -42,7 +42,7 @@ pub async fn write<T: Serialize>(path: &std::path::Path, cache: &Cache<T>) -> st
         .map_err(std::io::Error::other)?
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use super::*;
     use crate::api::models::{Image, Playlist};

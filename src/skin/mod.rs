@@ -802,6 +802,7 @@ mod tests {
         assert!(Skin::from_archive("both", &both).unwrap().wmp.is_none());
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_zip_is_listed_as_the_kind_of_skin_it_holds() {
         let root = std::env::temp_dir().join(format!("spotifast-kinds-{}", std::process::id()));
@@ -842,6 +843,7 @@ mod tests {
         assert!(Bitmap::decode(&png(1, MAX_BITMAP_SIDE + 1, [1, 2, 3])).is_none());
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn an_unpacked_windows_media_player_skin_is_listed_and_read() {
         // A folder of its own to list, not the whole temporary directory.

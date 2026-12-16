@@ -42,6 +42,7 @@ use crate::platform::webos::lifecycle::{
 use crate::platform::webos::log_server;
 use crate::platform::webos::pacing::{FramePacer, FrameSample, RuntimeTelemetry};
 use crate::platform::webos::power::WebOsPower;
+use crate::platform::webos::tv_auth::{QrMatrix, TvAuthCommand, TvAuthCompanion};
 use crate::platform::webos::tv_ui::{TvUiState, render_tv_ui};
 
 fn save_framebuffer_screenshot(gl: &glow::Context, width: i32, height: i32, path: &str) {
@@ -371,6 +372,33 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     let mut ev = SdlEvent { padding: [0u8; 64] };
     let mut last_telemetry_publish = Instant::now();
     let mut tv_ui = TvUiState::from_env();
+    let auth_companion = if std::env::var("SPOTIFAST_DISABLE_AUTH_SERVER").as_deref() == Ok("1") {
+        None
+    } else {
+        let dirs = crate::platform::webos::paths::discover();
+        let store = Arc::new(crate::credentials::Store::new(dirs));
+        let http = crate::http::webos_http_client().unwrap_or_else(|e| {
+            log_server::push_log("WARN", &format!("webos_http_client fallback: {e}"));
+            reqwest::Client::new()
+        });
+        let auth_waker = window.waker();
+        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            auth_waker.wake();
+        });
+        match TvAuthCompanion::start(store, http, Some(on_change)) {
+            Ok(companion) => {
+                let url = companion.companion_url().to_string();
+                tv_ui.auth_qr = QrMatrix::from_url(&url).ok();
+                tv_ui.auth_companion_url = Some(url);
+                tv_ui.auth_snapshot = companion.snapshot();
+                Some(companion)
+            }
+            Err(e) => {
+                log_server::push_log("WARN", &format!("Failed to start LAN Auth Companion: {e}"));
+                None
+            }
+        }
+    };
     let mut last_tv_tick = Instant::now();
 
     while lifecycle.state() != LifecycleState::ShuttingDown {
@@ -609,6 +637,9 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
             guard: &texture_guard,
         };
 
+        if let Some(ref auth) = auth_companion {
+            tv_ui.auth_snapshot = auth.snapshot();
+        }
         let dt = last_tv_tick.elapsed().as_secs_f32();
         last_tv_tick = Instant::now();
         tv_ui.tick(dt);
@@ -616,6 +647,14 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
             render_tv_ui(ui, &palette, &showcase_info, &mut tv_ui);
         });
+        if let Some(cmd) = tv_ui.auth_action_pending.take()
+            && let Some(ref auth) = auth_companion
+        {
+            match cmd {
+                TvAuthCommand::SignOut => auth.sign_out(),
+                TvAuthCommand::CancelSignIn => auth.cancel_sign_in(),
+            }
+        }
         if tv_ui.is_animating() {
             egui_ctx.request_repaint();
             pacer.mark_dirty();
@@ -773,5 +812,6 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         window.shutdown();
     }
+    drop(auth_companion);
     Ok(())
 }

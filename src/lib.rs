@@ -16,7 +16,6 @@ pub mod autoscroll;
 pub mod backend;
 pub mod bidi;
 pub mod cast;
-#[cfg(feature = "desktop")]
 pub mod credentials;
 #[cfg(all(feature = "desktop", any(test, feature = "demo")))]
 pub mod demo;
@@ -81,6 +80,25 @@ pub mod skin;
 pub mod skin_previews;
 #[cfg(feature = "desktop")]
 pub mod soloist;
+#[cfg(not(feature = "desktop"))]
+pub mod soloist {
+    use serde::{Deserialize, Serialize};
+
+    /// No Debug: a personal Soloist key is a usable secret.
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Key {
+        pub account: String,
+        pub value: String,
+    }
+    impl Key {
+        pub fn valid(&self) -> bool {
+            !self.account.is_empty()
+                && !self.value.is_empty()
+                && self.value.len() <= 4096
+                && self.value.bytes().all(|b| b.is_ascii_graphic())
+        }
+    }
+}
 #[cfg(feature = "desktop")]
 pub mod sonos;
 #[cfg(feature = "desktop")]

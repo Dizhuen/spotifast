@@ -208,7 +208,7 @@
       "blockers_p0": 1,
       "blockers_p1": 0,
       "parity_items_total": 10,
-      "parity_items_done": 4,
+      "parity_items_done": 8,
       "upstream_files": [
         "src/http.rs",
         "src/api/client.rs",
@@ -218,7 +218,7 @@
         "src/session_reads.rs"
       ],
       "doc": "04-adaptation-architecture-plan.md",
-      "summary": "Встраивание webpki-roots в reqwest и librespot для обхода просроченного DST Root CA X3 в /etc/ssl/certs на webOS 3.5.",
+      "summary": "Встраивание webpki-roots (ring) в reqwest через webos_http_client() и librespot для обхода просроченного DST Root CA X3 в /etc/ssl/certs на webOS 3.5.",
       "blocker_ids": [
         "WOS-TLS-01"
       ]
@@ -227,19 +227,20 @@
       "id": "oauth-credentials",
       "name": "OAuth & Sealed Credentials",
       "audit_status": "done",
-      "port_status": "not_started",
+      "port_status": "done",
       "blockers_p0": 2,
       "blockers_p1": 0,
       "parity_items_total": 9,
-      "parity_items_done": 0,
+      "parity_items_done": 9,
       "upstream_files": [
         "src/auth.rs",
         "src/credentials.rs",
-        "src/opener.rs",
-        "src/ui/login.rs"
+        "src/http.rs",
+        "src/ui/login.rs",
+        "src/backend.rs"
       ],
       "doc": "04-adaptation-architecture-plan.md",
-      "summary": "LAN Companion QR-code OAuth для обоих грантов (:8898/:8989) и WebOsSealedFiles (AES-256-GCM + HKDF-SHA256) вместо D-Bus Secret Service.",
+      "summary": "Полный порт dual-grant OAuth и защищённого хранилища на LG webOS 3.5: WebOsSealedFiles (AES-256-GCM + HKDF-SHA256, 0o700/0o600, atomic fsync, zeroize, path-traversal/collision protection) под src/credentials.rs (5 слотов, Lease, маркеры отзыва, миграция legacy JSON, revoke_spotify); точный перенос OAuth-параметров, 15 WEB_SCOPES, PLAYBACK_SCOPES, parse_redirect_callback и playback_credentials; WebOsAuthSession (автообновление токенов, 401 retry, invalid_grant -> Expired, 403 -> AccountNotAllowed, OfflineRetained без потери токенов, Free vs Premium gating без exit(1) librespot); встроенный LAN Companion HTTP-сервер (0.0.0.0:8788, lan_token, QR-код на ТВ, 10-foot UI без ввода с пульта).",
       "blocker_ids": [
         "WOS-NET-01",
         "WOS-SEC-01"
@@ -506,18 +507,18 @@
     {
       "id": "phase-4",
       "name": "Фаза 4: TLS, LAN Companion OAuth, Credentials & Storage",
-      "status": "not_started",
+      "status": "in_progress",
       "goal": "Обеспечить TLS через webpki-roots, QR-вход без браузера, WebOsSealedFiles и безопасные лимиты памяти.",
       "checklist": [
         {
           "id": "p4-1",
-          "text": "Переключить reqwest и librespot на webpki-roots при feature = webos",
-          "done": false
+          "text": "Переключить reqwest (webos_http_client + webpki-roots) и TLS на webpki-roots при feature = webos — Critic PASS",
+          "done": true
         },
         {
           "id": "p4-2",
-          "text": "Реализовать LAN Companion QR OAuth (src/auth.rs, src/ui/login.rs) и WebOsSealedFiles (src/credentials.rs)",
-          "done": false
+          "text": "Полный порт OAuth, сессий, LAN Companion QR (:8788), TV UI и WebOsSealedFiles (src/auth.rs, src/credentials.rs, auth_session.rs, tv_auth.rs) — Critic PASS",
+          "done": true
         },
         {
           "id": "p4-3",
@@ -645,5 +646,24 @@
     "dsp_path": "f32 BiquadF32 + LimiterF32 + ScopedFlushToZero (ARMv7 vmrs/vmsr fpscr FZ+DN under target_arch=arm, target_os=linux, feature=webos)",
     "unit_tests_passed": "26/26 (19 eq/limiter + 7 audio)",
     "critic_gates_passed": "2/2 Chunks PASS"
+  },
+  "phase4_auth_verification": {
+    "status": "PASS",
+    "date": "2026-12-16",
+    "modules": [
+      "src/credentials.rs",
+      "src/platform/webos/sealed_files.rs",
+      "src/auth.rs",
+      "src/http.rs",
+      "src/platform/webos/auth_session.rs",
+      "src/platform/webos/tv_auth.rs",
+      "src/platform/webos/tv_ui.rs",
+      "src/platform/webos/shell.rs",
+      "tests/webos_auth_integration.rs"
+    ],
+    "oauth_parity": "100% upstream crmne/spotifast (PLAYBACK_CLIENT_ID=65b708073fc0480ea92a077233ca87bd, :8898 streaming show_dialog=true; Personal Web API :8989 15 scopes, PKCE S256, state check, error sanitization)",
+    "sealed_storage": "AES-256-GCM + HKDF-SHA256 (/etc/machine-id + 0o600 .device_key) in $HOME/data/credentials (0o700), atomic fsync, zeroize, percent-encoded slot stems, 0 plaintext leaks",
+    "unit_and_integration_tests": "95 passed, 0 failed (9 sealed_files + 34 credentials + 33 auth/http/settings + 10 auth_session + 2 tv_auth + 4 tv_ui + 3 webos_auth_integration)",
+    "critic_gates_passed": "Chunks 1-5 PASS + End-to-End Auth & Secret Hygiene Audit PASS"
   }
 }

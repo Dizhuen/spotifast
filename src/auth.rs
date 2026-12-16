@@ -120,14 +120,26 @@ pub fn looks_like_client_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+pub fn token_endpoint_url() -> &'static str {
+    TOKEN_URL
+}
+
 /// Asks Spotify whether it knows a Client ID, without a sign-in: a token
 /// request with a code that cannot be valid is refused as an unknown
 /// client for an ID Spotify has never issued, and as a bad code for one it
 /// has. `None` when the answer says neither, or Spotify cannot be reached:
 /// the browser then finds out.
 pub async fn client_known(http: &reqwest::Client, client_id: &str) -> Option<bool> {
+    client_known_at(http, TOKEN_URL, client_id).await
+}
+
+pub async fn client_known_at(
+    http: &reqwest::Client,
+    token_url: &str,
+    client_id: &str,
+) -> Option<bool> {
     let response = http
-        .post(TOKEN_URL)
+        .post(token_url)
         .form(&[
             ("client_id", client_id),
             ("grant_type", "authorization_code"),
@@ -272,10 +284,70 @@ fn parse_request_line(line: &str, expected_state: &str) -> Result<String> {
     if path != REDIRECT_PATH {
         bail!("unexpected redirect path");
     }
+    parse_query(query, expected_state)
+}
+
+/// Parses a LAN-forwarded redirect callback pasted from a phone or PC browser.
+///
+/// Accepts a full redirect URL (`http://127.0.0.1:8989/login?code=...&state=...`),
+/// a relative path+query (`/login?code=...&state=...`), or a raw query string
+/// (`code=...&state=...`), applying the same security checks as [`parse_request_line`].
+pub fn parse_redirect_callback(
+    input: &str,
+    expected_port: u16,
+    expected_state: &str,
+) -> Result<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        bail!("malformed redirect callback");
+    }
+    if trimmed.contains("://") {
+        let url = reqwest::Url::parse(trimmed).map_err(|_| anyhow!("malformed redirect URL"))?;
+        if url.scheme() != "http" {
+            bail!("unexpected redirect scheme");
+        }
+        if !matches!(
+            url.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        ) {
+            bail!("unexpected redirect host");
+        }
+        if url.port() != Some(expected_port) {
+            bail!("unexpected redirect port");
+        }
+        if url.path() != REDIRECT_PATH {
+            bail!("unexpected redirect path");
+        }
+        return parse_query(url.query().unwrap_or(""), expected_state);
+    }
+    if trimmed.starts_with('/') {
+        let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+        let (path, query) = without_fragment
+            .split_once('?')
+            .unwrap_or((without_fragment, ""));
+        if path != REDIRECT_PATH {
+            bail!("unexpected redirect path");
+        }
+        return parse_query(query, expected_state);
+    }
+    if !trimmed.contains('/') && trimmed.contains('=') {
+        let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+        let query = without_fragment
+            .strip_prefix('?')
+            .unwrap_or(without_fragment);
+        return parse_query(query, expected_state);
+    }
+    bail!("unexpected redirect path")
+}
+
+fn parse_query(query: &str, expected_state: &str) -> Result<String> {
     let mut code = None;
     let mut state = None;
     let mut error = None;
     for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let value = urlencoding::decode(value)
             .map(|value| value.into_owned())
@@ -296,14 +368,41 @@ fn parse_request_line(line: &str, expected_state: &str) -> Result<String> {
     code.ok_or_else(|| anyhow!("Spotify did not return an authorization code"))
 }
 
+/// Bind a streaming token to an account verified by either Web API grant.
+pub fn playback_credentials(
+    account_id: &str,
+    access_token: String,
+) -> Option<librespot_core::authentication::Credentials> {
+    if account_id.trim().is_empty() {
+        return None;
+    }
+    Some(librespot_core::authentication::Credentials {
+        username: Some(account_id.to_string()),
+        auth_type:
+            librespot_protocol::authentication::AuthenticationType::AUTHENTICATION_SPOTIFY_TOKEN,
+        auth_data: access_token.into_bytes(),
+    })
+}
+
 pub async fn exchange_code(
     http: &reqwest::Client,
     grant: &Grant,
     code: &str,
     verifier: &str,
 ) -> Result<TokenResponse> {
+    exchange_code_at(http, TOKEN_URL, grant, code, verifier).await
+}
+
+pub async fn exchange_code_at(
+    http: &reqwest::Client,
+    token_url: &str,
+    grant: &Grant,
+    code: &str,
+    verifier: &str,
+) -> Result<TokenResponse> {
     token_request(
         http,
+        token_url,
         &[
             ("client_id", grant.client_id.as_str()),
             ("grant_type", "authorization_code"),
@@ -321,8 +420,18 @@ pub async fn refresh(
     client_id: &str,
     refresh_token: &str,
 ) -> std::result::Result<TokenResponse, TokenEndpointError> {
+    refresh_at(http, TOKEN_URL, client_id, refresh_token).await
+}
+
+pub async fn refresh_at(
+    http: &reqwest::Client,
+    token_url: &str,
+    client_id: &str,
+    refresh_token: &str,
+) -> std::result::Result<TokenResponse, TokenEndpointError> {
     token_request(
         http,
+        token_url,
         &[
             ("client_id", client_id),
             ("grant_type", "refresh_token"),
@@ -344,10 +453,11 @@ pub enum TokenEndpointError {
 
 async fn token_request(
     http: &reqwest::Client,
+    token_url: &str,
     form: &[(&str, &str)],
 ) -> std::result::Result<TokenResponse, TokenEndpointError> {
     let response = http
-        .post(TOKEN_URL)
+        .post(token_url)
         .form(form)
         .send()
         .await
@@ -749,5 +859,273 @@ mod tests {
             client_known_from(reqwest::StatusCode::SERVICE_UNAVAILABLE, "{}"),
             None
         );
+    }
+
+    #[test]
+    fn parse_redirect_callback_accepts_full_relative_and_raw_query() {
+        assert_eq!(
+            parse_redirect_callback(
+                "  http://127.0.0.1:8989/login?code=web%20code&state=s1  ",
+                WEB_REDIRECT_PORT,
+                "s1",
+            )
+            .unwrap(),
+            "web code"
+        );
+        assert_eq!(
+            parse_redirect_callback(
+                "http://127.0.0.1:8898/login?code=play-code&state=s2",
+                PLAYBACK_REDIRECT_PORT,
+                "s2",
+            )
+            .unwrap(),
+            "play-code"
+        );
+        assert_eq!(
+            parse_redirect_callback(
+                "http://localhost:8989/login?code=local-code&state=s3",
+                WEB_REDIRECT_PORT,
+                "s3",
+            )
+            .unwrap(),
+            "local-code"
+        );
+        assert_eq!(
+            parse_redirect_callback(
+                "http://[::1]:8989/login?code=v6-code&state=s3",
+                WEB_REDIRECT_PORT,
+                "s3",
+            )
+            .unwrap(),
+            "v6-code"
+        );
+        assert_eq!(
+            parse_redirect_callback("/login?code=rel-code&state=s4", WEB_REDIRECT_PORT, "s4")
+                .unwrap(),
+            "rel-code"
+        );
+        assert_eq!(
+            parse_redirect_callback("code=raw-code&state=s5", WEB_REDIRECT_PORT, "s5").unwrap(),
+            "raw-code"
+        );
+    }
+
+    #[test]
+    fn parse_redirect_callback_enforces_port_path_state_and_sanitizes_errors() {
+        assert!(
+            parse_redirect_callback(
+                "http://127.0.0.1:8898/login?code=abc&state=s1",
+                WEB_REDIRECT_PORT,
+                "s1",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_redirect_callback(
+                "https://127.0.0.1:8989/login?code=abc&state=s1",
+                WEB_REDIRECT_PORT,
+                "s1",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_redirect_callback(
+                "http://evil.com:8989/login?code=abc&state=s1",
+                WEB_REDIRECT_PORT,
+                "s1",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_redirect_callback(
+                "http://127.0.0.1/login?code=abc&state=s1",
+                WEB_REDIRECT_PORT,
+                "s1",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_redirect_callback(
+                "http://127.0.0.1:80/login?code=abc&state=s1",
+                WEB_REDIRECT_PORT,
+                "s1",
+            )
+            .is_err()
+        );
+        let wrong_path = parse_redirect_callback(
+            "http://127.0.0.1:8989/other?code=secret-code&state=s1",
+            WEB_REDIRECT_PORT,
+            "s1",
+        )
+        .unwrap_err();
+        assert!(!format!("{wrong_path:?} {wrong_path}").contains("secret-code"));
+
+        let refused = parse_redirect_callback(
+            "http://127.0.0.1:8989/login?error=access_denied&error_description=secret-reason&state=s1",
+            WEB_REDIRECT_PORT,
+            "s1",
+        )
+        .unwrap_err();
+        let refused_msg = format!("{refused:?} {refused}");
+        assert!(refused_msg.contains("Spotify refused the sign-in. Try again."));
+        assert!(!refused_msg.contains("access_denied"));
+        assert!(!refused_msg.contains("secret-reason"));
+
+        let mismatch = parse_redirect_callback(
+            "http://127.0.0.1:8989/login?code=abc&state=bad-state-secret",
+            WEB_REDIRECT_PORT,
+            "expected-state-secret",
+        )
+        .unwrap_err();
+        let mismatch_msg = format!("{mismatch:?} {mismatch}");
+        assert!(mismatch_msg.contains("state mismatch"));
+        assert!(!mismatch_msg.contains("bad-state-secret"));
+        assert!(!mismatch_msg.contains("expected-state-secret"));
+    }
+
+    #[test]
+    fn playback_credentials_requires_non_empty_account_id() {
+        assert!(playback_credentials("", "tok".into()).is_none());
+        assert!(playback_credentials("   ", "tok".into()).is_none());
+        let creds = playback_credentials("user123", "access-tok".into()).unwrap();
+        assert_eq!(creds.username.as_deref(), Some("user123"));
+        assert_eq!(
+            creds.auth_type,
+            librespot_protocol::authentication::AuthenticationType::AUTHENTICATION_SPOTIFY_TOKEN
+        );
+        assert_eq!(creds.auth_data, b"access-tok");
+    }
+
+    async fn spawn_mock_token_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<Vec<std::collections::HashMap<String, String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_length = 0usize;
+                let mut header_end = None;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(buf.len());
+                let form_body = String::from_utf8_lossy(&buf[end..end + content_length]);
+                let mut map = std::collections::HashMap::new();
+                for pair in form_body.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        let k = urlencoding::decode(k).unwrap_or_default().into_owned();
+                        let v = urlencoding::decode(v).unwrap_or_default().into_owned();
+                        map.insert(k, v);
+                    }
+                }
+                captured.push(map);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+            captured
+        });
+        (format!("http://{addr}/api/token"), handle)
+    }
+
+    #[tokio::test]
+    async fn exchange_code_and_refresh_against_mock_token_server() {
+        let (url, server) = spawn_mock_token_server(vec![
+            (
+                "200 OK",
+                r#"{"access_token":"at1","refresh_token":"rt1","expires_in":3600,"scope":"streaming"}"#,
+            ),
+            ("200 OK", r#"{"access_token":"at2","expires_in":3600}"#),
+            (
+                "400 Bad Request",
+                r#"{"error":"invalid_grant","error_description":"secret-revoke-detail"}"#,
+            ),
+            (
+                "400 Bad Request",
+                r#"{"error":"invalid_client","error_description":"secret-client-detail"}"#,
+            ),
+            ("503 Service Unavailable", "upstream-secret"),
+        ])
+        .await;
+
+        let http = crate::http::Http::default().client().unwrap();
+        let grant = Grant::playback();
+        let tok = exchange_code_at(&http, &url, &grant, "auth-code-1", "pkce-verifier-1")
+            .await
+            .unwrap();
+        assert_eq!(tok.access_token, "at1");
+        assert_eq!(tok.refresh_token.as_deref(), Some("rt1"));
+
+        let refreshed = refresh_at(&http, &url, PLAYBACK_CLIENT_ID, "rt1")
+            .await
+            .unwrap();
+        assert_eq!(refreshed.access_token, "at2");
+
+        let err_grant = refresh_at(&http, &url, PLAYBACK_CLIENT_ID, "rt1")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_grant,
+            TokenEndpointError::Rejected { status: 400, .. }
+        ));
+        assert!(!format!("{err_grant:?} {err_grant}").contains("secret-revoke-detail"));
+
+        let err_client = refresh_at(&http, &url, "bad-client", "rt1")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_client,
+            TokenEndpointError::Rejected { status: 400, .. }
+        ));
+        assert!(!format!("{err_client:?} {err_client}").contains("secret-client-detail"));
+
+        let err_503 = refresh_at(&http, &url, PLAYBACK_CLIENT_ID, "rt1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err_503, TokenEndpointError::Unreachable(_)));
+        assert!(!format!("{err_503:?} {err_503}").contains("upstream-secret"));
+
+        let forms = server.await.unwrap();
+        assert_eq!(forms[0]["client_id"], PLAYBACK_CLIENT_ID);
+        assert_eq!(forms[0]["grant_type"], "authorization_code");
+        assert_eq!(forms[0]["code"], "auth-code-1");
+        assert_eq!(forms[0]["redirect_uri"], grant.redirect_uri());
+        assert_eq!(forms[0]["code_verifier"], "pkce-verifier-1");
+
+        assert_eq!(forms[1]["client_id"], PLAYBACK_CLIENT_ID);
+        assert_eq!(forms[1]["grant_type"], "refresh_token");
+        assert_eq!(forms[1]["refresh_token"], "rt1");
     }
 }

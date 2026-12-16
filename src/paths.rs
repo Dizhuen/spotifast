@@ -400,6 +400,7 @@ mod tests {
     }
 
     /// #1144: a portable copy remembers its window in its own folder.
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_portable_copy_keeps_its_window_file_in_its_folder() {
         let dirs = AppDirs::from(fastframe_dirs::Dirs::inside(Path::new(
