@@ -7,6 +7,7 @@ pub mod display;
 pub mod gles_renderer;
 pub mod input;
 pub mod lifecycle;
+pub mod live_bridge;
 pub mod local_files;
 pub mod log_server;
 pub mod pacing;

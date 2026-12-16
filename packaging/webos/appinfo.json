@@ -1,6 +1,6 @@
 {
   "id": "rocks.spotifast.app",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "vendor": "Spotifast",
   "type": "native",
   "main": "spotifast",

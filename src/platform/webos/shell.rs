@@ -39,6 +39,7 @@ use crate::platform::webos::lifecycle::{
     LifecycleAction, LifecycleController, LifecycleEvent, LifecycleState, VramShutdownTracker,
     install_termination_signal_handlers, is_context_lost_error, is_termination_requested,
 };
+use crate::platform::webos::live_bridge::{AuthTokenFetcher, LiveCommand, WebOsLiveBridge};
 use crate::platform::webos::log_server;
 use crate::platform::webos::pacing::{FramePacer, FrameSample, RuntimeTelemetry};
 use crate::platform::webos::power::WebOsPower;
@@ -372,21 +373,26 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     let mut ev = SdlEvent { padding: [0u8; 64] };
     let mut last_telemetry_publish = Instant::now();
     let mut tv_ui = TvUiState::from_env();
-    let auth_companion = if std::env::var("SPOTIFAST_DISABLE_AUTH_SERVER").as_deref() == Ok("1") {
-        None
+    let (auth_companion, live_bridge) = if std::env::var("SPOTIFAST_DISABLE_AUTH_SERVER").as_deref()
+        == Ok("1")
+    {
+        (None, None)
     } else {
         let dirs = crate::platform::webos::paths::discover();
+        let cache_dir = dirs.cache.clone();
         let store = Arc::new(crate::credentials::Store::new(dirs));
         let http = crate::http::webos_http_client().unwrap_or_else(|e| {
             log_server::push_log("WARN", &format!("webos_http_client fallback: {e}"));
             reqwest::Client::new()
         });
+        let http_live = http.clone();
         let auth_waker = window.waker();
         let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             auth_waker.wake();
         });
-        match TvAuthCompanion::start(store, http, Some(on_change)) {
+        match TvAuthCompanion::start(store, http, Some(Arc::clone(&on_change))) {
             Ok(companion) => {
+                let companion = Arc::new(companion);
                 let url = companion.companion_url().to_string();
                 tv_ui.auth_qr = QrMatrix::from_url(&url).ok();
                 tv_ui.auth_companion_url = Some(url);
@@ -403,11 +409,24 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                         "No saved Spotify session: opening initial TV Sign-In (QR/LAN) screen",
                     );
                 }
-                Some(companion)
+                let token_auth = Arc::clone(&companion);
+                let creds_auth = Arc::clone(&companion);
+                let fetcher = AuthTokenFetcher {
+                    fresh_web_token: Arc::new(move || token_auth.fresh_web_token()),
+                    playback_credentials: Arc::new(move || creds_auth.playback_credentials()),
+                };
+                let bridge = WebOsLiveBridge::start(http_live, cache_dir, fetcher, Some(on_change));
+                if tv_ui.auth_snapshot.can_sign_out() {
+                    bridge.send(LiveCommand::RefreshAll {
+                        account_id: tv_ui.auth_snapshot.account_id.clone(),
+                        display_name: tv_ui.auth_snapshot.display_name.clone(),
+                    });
+                }
+                (Some(companion), Some(bridge))
             }
             Err(e) => {
                 log_server::push_log("WARN", &format!("Failed to start LAN Auth Companion: {e}"));
-                None
+                (None, None)
             }
         }
     };
@@ -611,8 +630,12 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
                         });
                         got_input_or_wake = true;
                     }
-                    ev_type if wake_event_type != 0 && ev_type == wake_event_type => {
+                    ev_type
+                        if (wake_event_type != 0 && ev_type == wake_event_type)
+                            || ev_type == 0x8001 =>
+                    {
                         got_input_or_wake = true;
+                        pacer.mark_dirty();
                     }
                     other => {
                         let raw = unsafe { ev.padding };
@@ -711,10 +734,29 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ref auth) = auth_companion {
             let was_signed_in = tv_ui.auth_snapshot.can_sign_out();
             tv_ui.auth_snapshot = auth.snapshot();
-            if !was_signed_in && tv_ui.auth_snapshot.can_sign_out() {
+            let now_signed_in = tv_ui.auth_snapshot.can_sign_out();
+            if !was_signed_in && now_signed_in {
                 log_server::push_log("INFO", "Spotify sign-in succeeded; switching to Home");
                 tv_ui.page = crate::platform::webos::tv_ui::TvPage::Home;
                 tv_ui.focus = crate::platform::webos::tv_ui::TvFocusId::GridCard(0);
+                if let Some(ref bridge) = live_bridge {
+                    bridge.send(LiveCommand::RefreshAll {
+                        account_id: tv_ui.auth_snapshot.account_id.clone(),
+                        display_name: tv_ui.auth_snapshot.display_name.clone(),
+                    });
+                }
+            } else if was_signed_in
+                && !now_signed_in
+                && let Some(ref bridge) = live_bridge
+            {
+                bridge.send(LiveCommand::ClearSession);
+            }
+        }
+        if let Some(ref bridge) = live_bridge {
+            tv_ui.live = bridge.snapshot();
+            if let Some(ref np) = tv_ui.live.now_playing {
+                tv_ui.is_playing = np.is_playing;
+                tv_ui.progress_secs = np.position_ms / 1000;
             }
         }
         let dt = last_tv_tick.elapsed().as_secs_f32();
@@ -724,11 +766,23 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
             render_tv_ui(ui, &palette, &showcase_info, &mut tv_ui);
         });
+        if let Some(ref bridge) = live_bridge {
+            for cmd in tv_ui.pending_live_commands.drain(..) {
+                bridge.send(cmd);
+            }
+        } else {
+            tv_ui.pending_live_commands.clear();
+        }
         if let Some(cmd) = tv_ui.auth_action_pending.take()
             && let Some(ref auth) = auth_companion
         {
             match cmd {
-                TvAuthCommand::SignOut => auth.sign_out(),
+                TvAuthCommand::SignOut => {
+                    auth.sign_out();
+                    if let Some(ref bridge) = live_bridge {
+                        bridge.send(LiveCommand::ClearSession);
+                    }
+                }
                 TvAuthCommand::CancelSignIn => auth.cancel_sign_in(),
             }
         }
@@ -889,6 +943,7 @@ fn run_webos_inner() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         window.shutdown();
     }
+    drop(live_bridge);
     drop(auth_companion);
     Ok(())
 }

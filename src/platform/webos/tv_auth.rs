@@ -16,6 +16,7 @@ use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Vec2};
+use librespot_core::authentication::Credentials;
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
@@ -311,6 +312,12 @@ enum WorkerCommand {
     SignOut {
         reply: mpsc::Sender<AuthUiSnapshot>,
     },
+    GetWebToken {
+        reply: mpsc::Sender<std::result::Result<String, String>>,
+    },
+    GetPlaybackCreds {
+        reply: mpsc::Sender<Option<Credentials>>,
+    },
     Shutdown,
 }
 
@@ -438,6 +445,26 @@ impl TvAuthCompanion {
         let (tx, _rx) = mpsc::channel();
         let _ = self.cmd_tx.send(WorkerCommand::Cancel { reply: tx });
     }
+
+    /// Returns a fresh Spotify Web API access token from the auth worker, refreshing
+    /// transparently if needed.
+    pub fn fresh_web_token(&self) -> std::result::Result<String, String> {
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx
+            .send(WorkerCommand::GetWebToken { reply: tx })
+            .map_err(|_| "Auth worker is not running".to_string())?;
+        rx.recv_timeout(Duration::from_secs(15))
+            .map_err(|_| "Timed out waiting for Web API token".to_string())?
+    }
+
+    /// Returns cached `librespot` playback credentials if Playback OAuth has been completed.
+    pub fn playback_credentials(&self) -> Option<Credentials> {
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx
+            .send(WorkerCommand::GetPlaybackCreds { reply: tx })
+            .ok()?;
+        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    }
 }
 
 impl Drop for TvAuthCompanion {
@@ -555,6 +582,17 @@ fn run_auth_worker(
                 rt.block_on(session.sign_out());
                 publish_snapshot(&session, &snapshot, &on_change);
                 let _ = reply.send(AuthUiSnapshot::from_session(&session));
+            }
+            WorkerCommand::GetWebToken { reply } => {
+                let res = rt
+                    .block_on(session.ensure_fresh_web_token())
+                    .map_err(|e| format!("{e:?}"));
+                publish_snapshot(&session, &snapshot, &on_change);
+                let _ = reply.send(res);
+            }
+            WorkerCommand::GetPlaybackCreds { reply } => {
+                let creds = session.playback_credentials().cloned();
+                let _ = reply.send(creds);
             }
             WorkerCommand::Shutdown => break,
         }

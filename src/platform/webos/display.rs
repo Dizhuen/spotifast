@@ -185,11 +185,11 @@ impl DecodedSdlKey {
         let wos_mod = u16::from_ne_bytes([raw[28], raw[29]]);
 
         // On LG webOS 3.5 `/usr/lib/libSDL2-2.0.so.0`, bytes 16..20 hold `state` (0/1),
-        // `repeat`, and 2 padding bytes (often 0x8080 or 0x0000), while `keysym.scancode`
-        // starts at byte 20 and `keysym.sym` at byte 24. Standard SDL2 never emits
-        // scancodes <= 1 or with upper bits 0x8080xxxx.
-        let looks_like_webos_abi = (std_scancode <= 1
-            || (std_scancode as u32 & 0xFFFF_0000) == 0x8080_0000)
+        // `repeat` (0/1), and 2 uninitialized padding bytes (observed on real TV as 0x8080,
+        // 0x0000, or 0x00ff -> 0x00ff0001), while `keysym.scancode` starts at byte 20 and
+        // `keysym.sym` at byte 24. Standard SDL2 USB-HID scancodes live in 4..=512 (never
+        // <= 1, negative, > 512, or 0x0101 repeat+pressed with a valid shifted scancode).
+        let looks_like_webos_abi = (!(4..=512).contains(&std_scancode) || std_scancode == 0x0101)
             && (4..=1024).contains(&wos_scancode);
 
         if looks_like_webos_abi {
@@ -1218,6 +1218,16 @@ mod tests {
         let decoded_first = DecodedSdlKey::from_sdl_event(&SdlEvent { padding: raw_first });
         assert!(decoded_first.webos_shifted_abi);
         assert_eq!(decoded_first.scancode, 482);
+
+        // Real TV log variant with 0x00ff padding bytes: bytes 16..20 = 0x00ff0001, bytes 20..24 = 80
+        let mut raw_ff = [0u8; 64];
+        raw_ff[0..4].copy_from_slice(&SDL_KEYDOWN.to_ne_bytes());
+        raw_ff[16..20].copy_from_slice(&0x00ff_0001u32.to_ne_bytes());
+        raw_ff[20..24].copy_from_slice(&80i32.to_ne_bytes());
+        raw_ff[24..28].copy_from_slice(&0x4000_0050i32.to_ne_bytes());
+        let decoded_ff = DecodedSdlKey::from_sdl_event(&SdlEvent { padding: raw_ff });
+        assert!(decoded_ff.webos_shifted_abi);
+        assert_eq!(decoded_ff.scancode, 80);
 
         // Standard Linux SDL2 event (scancode=40 at bytes 16..20, sym=0x0d at bytes 20..24)
         let mut raw_std = [0u8; 64];
