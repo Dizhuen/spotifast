@@ -156,8 +156,7 @@ jobs:
           log_text = Path("dist/e2e/runtime.log").read_text()
           assert "egui_glow::Painter initialized successfully" in log_text, "Painter did not initialize"
           assert "Index mode: GL_UNSIGNED_SHORT (u16 fallback)" in log_text, "u16 index fallback not active"
-          assert "glGetError=0x0" in log_text, f"Non-zero GL error in log:
-{log_text}"
+          assert "glGetError=0x0" in log_text, "Non-zero GL error in log"
           assert "Auto-quit reached after 5 rendered frames" in log_text, "Did not render 5 frames"
 
           png_path = Path("dist/e2e/spotifast-webos-frame.png")
