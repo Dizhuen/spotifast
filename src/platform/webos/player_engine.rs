@@ -262,7 +262,7 @@ impl Default for EngineConfig {
             local_files: None,
             extra_local_file_dirs: Vec::new(),
             storage_cache: None,
-            initial_volume: u16::MAX / 2,
+            initial_volume: u16::MAX,
             volume_dir: None,
             seek_debounce: DEFAULT_SEEK_DEBOUNCE,
             eq: eq::shared(),
@@ -362,6 +362,7 @@ impl EngineConfig {
             initial_volume: self.initial_volume,
             disable_volume: false,
             volume_steps: DEFAULT_VOLUME_STEPS,
+            emit_set_queue_events: true,
             ..ConnectConfig::default()
         }
     }
@@ -481,6 +482,11 @@ pub struct LocalState {
     pub track_sequence: u64,
     pub seek_sequence: u64,
     pub replay_pending: bool,
+    pub queue_context_uri: String,
+    pub queue_current_uri: Option<String>,
+    pub queue_next_uris: Vec<String>,
+    pub queue_prev_uris: Vec<String>,
+    pub queue_sequence: u64,
 }
 
 impl Default for LocalState {
@@ -498,7 +504,7 @@ impl Default for LocalState {
             duration_ms: 0,
             position_ms: 0,
             position_updated_at: None,
-            volume: u16::MAX / 2,
+            volume: u16::MAX,
             shuffle: false,
             repeat_track: false,
             repeat_context: false,
@@ -523,6 +529,11 @@ impl Default for LocalState {
             track_sequence: 0,
             seek_sequence: 0,
             replay_pending: false,
+            queue_context_uri: String::new(),
+            queue_current_uri: None,
+            queue_next_uris: Vec::new(),
+            queue_prev_uris: Vec::new(),
+            queue_sequence: 0,
         }
     }
 }
@@ -762,7 +773,24 @@ impl LocalState {
             PlayerEvent::FilterExplicitContentChanged { filter } => {
                 set_if_changed(&mut self.filter_explicit_content, *filter)
             }
-            PlayerEvent::SetQueue { .. } => false,
+            PlayerEvent::SetQueue {
+                context_uri,
+                current_track,
+                next_tracks,
+                prev_tracks,
+            } => {
+                let cur = current_track.as_ref().map(|t| t.uri.clone());
+                let next: Vec<String> = next_tracks.iter().map(|t| t.uri.clone()).collect();
+                let prev: Vec<String> = prev_tracks.iter().map(|t| t.uri.clone()).collect();
+                let mut changed = set_if_changed(&mut self.queue_context_uri, context_uri.clone());
+                changed |= set_if_changed(&mut self.queue_current_uri, cur);
+                changed |= set_if_changed(&mut self.queue_next_uris, next);
+                changed |= set_if_changed(&mut self.queue_prev_uris, prev);
+                if changed {
+                    self.queue_sequence = self.queue_sequence.wrapping_add(1);
+                }
+                changed
+            }
         }
     }
 
@@ -1244,6 +1272,18 @@ pub enum PlaybackCommand {
         uris: Vec<String>,
         current_index: usize,
     },
+    AddToQueue(String),
+    RemoveNextTrack {
+        index: usize,
+        uri: String,
+    },
+    ClearQueue,
+    /// Upstream Spotifast `play_queue_item`: drop skipped upcoming rows via
+    /// `spirc.remove_next_track(0, uri)` and advance once via `spirc.next()`,
+    /// preserving the active context, shuffle state, and remaining queue.
+    PlayQueueItem {
+        skip_uris: Vec<String>,
+    },
     PreloadNext(String),
     UpdateBitrate(u16),
     SetNormalisation(bool),
@@ -1325,7 +1365,7 @@ impl Default for SinkBridge {
             ring: Mutex::new(None),
             focus: Mutex::new(None),
             volume_getter: Mutex::new(None),
-            volume: AtomicU16::new(u16::MAX / 2),
+            volume: AtomicU16::new(u16::MAX),
             normalisation_factor: Mutex::new(Arc::new(AtomicU64::new(1.0_f64.to_bits()))),
             waiting_for_track: AtomicBool::new(false),
             crossfade_handoff_pending: AtomicBool::new(false),
@@ -1420,9 +1460,25 @@ impl SinkBridge {
     }
 
     /// Opens the write-gate if the requested replacement stopped instead.
+    /// During an active crossfade handoff, `librespot` emits `PlayerEvent::Stopped`
+    /// for the outgoing track right before `TrackChanged` for the incoming track —
+    /// preserve `crossfade_handoff_pending` so `TrackChanged` still arms mixing!
     pub fn stopped(&self) {
-        self.crossfade_handoff_pending
-            .store(false, Ordering::SeqCst);
+        if self.crossfade_handoff_pending.load(Ordering::SeqCst)
+            || super::audio::is_crossfade_capturing_or_ready()
+        {
+            return;
+        }
+        self.waiting_for_track.store(false, Ordering::SeqCst);
+    }
+
+    /// Ensures the write-gate is opened if `Playing` arrives after a crossfade handoff.
+    pub fn on_playing(&self) {
+        if self.crossfade_handoff_pending.swap(false, Ordering::SeqCst)
+            || super::audio::is_crossfade_capturing_or_ready()
+        {
+            super::audio::arm_crossfade_handoff();
+        }
         self.waiting_for_track.store(false, Ordering::SeqCst);
     }
 
@@ -2203,6 +2259,12 @@ fn process_player_event(
             changed |= set_if_changed(&mut state.preloaded_uri, next_preloaded);
             if transition == TransitionKind::GaplessNatural && !already_promoted {
                 ctx.sink_bridge.request_track_boundary();
+            }
+            None
+        }
+        PlayerEvent::Playing { .. } => {
+            if ctx.sink_bridge.waiting_for_track() {
+                ctx.sink_bridge.on_playing();
             }
             None
         }
@@ -3613,6 +3675,78 @@ impl WebOsPlaybackEngine {
                 }
                 Ok(CommandOutcome::none())
             }
+            PlaybackCommand::AddToQueue(uri) => {
+                if let Some(runtime) = &self.runtime
+                    && let Some(spirc) = &runtime.spirc
+                {
+                    let parsed = SpotifyUri::from_uri(&uri)
+                        .with_context(|| format!("invalid queue Spotify URI: {uri}"))?;
+                    record_spirc_result(
+                        &self.state,
+                        &self.notify,
+                        "add_to_queue",
+                        spirc.add_to_queue(parsed),
+                    )?;
+                }
+                Ok(CommandOutcome::none())
+            }
+            PlaybackCommand::RemoveNextTrack { index, uri } => {
+                if let Some(runtime) = &self.runtime
+                    && let Some(spirc) = &runtime.spirc
+                {
+                    let parsed = SpotifyUri::from_uri(&uri)
+                        .with_context(|| format!("invalid remove_next_track URI: {uri}"))?;
+                    record_spirc_result(
+                        &self.state,
+                        &self.notify,
+                        "remove_next_track",
+                        spirc.remove_next_track(index, parsed),
+                    )?;
+                }
+                Ok(CommandOutcome::none())
+            }
+            PlaybackCommand::ClearQueue => {
+                if let Some(runtime) = &self.runtime
+                    && let Some(spirc) = &runtime.spirc
+                {
+                    record_spirc_result(
+                        &self.state,
+                        &self.notify,
+                        "clear_queue",
+                        spirc.clear_queue(),
+                    )?;
+                }
+                Ok(CommandOutcome::none())
+            }
+            PlaybackCommand::PlayQueueItem { skip_uris } => {
+                self.sink_bridge.interrupt();
+                if let Some(runtime) = &self.runtime
+                    && let Some(spirc) = &runtime.spirc
+                {
+                    for uri in &skip_uris {
+                        if let Ok(parsed) = SpotifyUri::from_uri(uri) {
+                            let _ = record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "remove_next_track",
+                                spirc.remove_next_track(0, parsed),
+                            );
+                        }
+                    }
+                    if let Err(err) =
+                        record_spirc_result(&self.state, &self.notify, "next", spirc.next())
+                    {
+                        self.sink_bridge.stopped();
+                        return Err(err);
+                    }
+                }
+                Ok(CommandOutcome {
+                    transition: Some(TransitionKind::ManualInterrupt),
+                    gapless_action: None,
+                    requires_player_reload: false,
+                    reconnect_required: false,
+                })
+            }
             PlaybackCommand::PreloadNext(uri) => {
                 let parsed = SpotifyUri::from_uri(&uri)
                     .with_context(|| format!("invalid preload Spotify URI: {uri}"))?;
@@ -4157,6 +4291,117 @@ mod tests {
     }
 
     #[test]
+    fn crossfade_survives_librespot_stop_event_and_duplicate_start_calls() {
+        use crate::platform::webos::audio::{
+            WebOsAudioOutput, WebOsAudioSink, begin_crossfade_capture, cancel_crossfade,
+            is_crossfade_active, is_crossfade_tail_ready, set_crossfade_ms,
+        };
+        use librespot_playback::audio_backend::Sink;
+        use librespot_playback::convert::Converter;
+        use librespot_playback::decoder::AudioPacket;
+
+        cancel_crossfade();
+        set_crossfade_ms(600);
+
+        let eq = crate::eq::SharedEq::new(std::sync::Mutex::new(crate::eq::EqSettings::default()));
+        let bridge = SinkBridge::new();
+        bridge.set_volume(u16::MAX);
+        let inner = WebOsAudioSink::with_output(WebOsAudioOutput::headless(), eq);
+        let ring = inner.output().ring().clone();
+        bridge.bind_ring(ring.clone());
+        let mut sink = EngineAudioSink::new(inner, bridge.clone());
+        let mut conv = Converter::new(None);
+        sink.start().unwrap();
+
+        let rate = 44_100u32;
+        let make_tone = |freq: f64, start: usize, frames: usize| -> AudioPacket {
+            let mut s = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let v = (2.0 * std::f64::consts::PI * freq * ((start + i) as f64) / rate as f64)
+                    .sin()
+                    * 0.55;
+                s.push(v);
+                s.push(v);
+            }
+            AudioPacket::Samples(s)
+        };
+
+        // 1. Capture 1000ms cushion + 600ms tail of Track A (440 Hz).
+        begin_crossfade_capture();
+        let mut a_frame = 0usize;
+        while !is_crossfade_tail_ready() {
+            sink.write(make_tone(440.0, a_frame, 2048), &mut conv)
+                .unwrap();
+            a_frame += 2048;
+        }
+        // Drain cushion (must be >= 900 ms in ring).
+        let n_cushion = ring.len();
+        assert!(
+            n_cushion >= 44_100 * 2 * 9 / 10,
+            "cushion too short: {n_cushion}"
+        );
+        let mut cushion = vec![0i16; n_cushion & !1];
+        ring.drain_into(&mut cushion);
+
+        // 2. Simulate real librespot `spirc.next()` sequence:
+        //    begin_crossfade_handoff() -> sink.stop() -> PlayerEvent::Stopped (bridge.stopped())
+        //    -> sink.start() -> duplicate sink.start() -> PlayerEvent::TrackChanged (bridge.track_changed())!
+        bridge.begin_crossfade_handoff();
+        sink.stop().unwrap();
+        bridge.stopped();
+        sink.start().unwrap();
+        sink.start().unwrap();
+        bridge.track_changed();
+
+        // 3. Feed 1.0s of Track B (880 Hz) and verify Track A (440 Hz) is STILL mixed in!
+        let mut mixed = Vec::<f32>::new();
+        let mut b_frame = 0usize;
+        let mut saw_active = false;
+        let mut tmp = vec![0i16; 8192];
+        for _ in 0..44 {
+            sink.write(make_tone(880.0, b_frame, 1024), &mut conv)
+                .unwrap();
+            b_frame += 1024;
+            if is_crossfade_active() {
+                saw_active = true;
+            }
+            loop {
+                let even = ring.len().min(tmp.len()) & !1;
+                if even == 0 {
+                    break;
+                }
+                ring.drain_into(&mut tmp[..even]);
+                for ch in tmp[..even].chunks_exact(2) {
+                    mixed.push(f32::from(ch[0]) / 32768.0);
+                }
+            }
+        }
+        assert!(
+            saw_active,
+            "crossfade was wiped by stop/Stopped/duplicate start!"
+        );
+
+        // Measure 440 Hz & 880 Hz amplitudes at the midpoint of the 600ms crossfade (~300ms = 14_400 frames @ 48kHz).
+        let dft = |slice: &[f32], freq: f64, sr: f64| -> f64 {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, &x) in slice.iter().enumerate() {
+                let ph = 2.0 * std::f64::consts::PI * freq * (i as f64) / sr;
+                re += f64::from(x) * ph.cos();
+                im -= f64::from(x) * ph.sin();
+            }
+            2.0 * (re * re + im * im).sqrt() / slice.len() as f64
+        };
+        let mid = &mixed[12_000..16_000];
+        let a440 = dft(mid, 440.0, 48_000.0);
+        let a880 = dft(mid, 880.0, 48_000.0);
+        assert!(
+            a440 > 0.25 && a880 > 0.25,
+            "expected both Track A and Track B audible at crossfade midpoint, got a440={a440:.3}, a880={a880:.3}"
+        );
+        cancel_crossfade();
+    }
+
+    #[test]
     fn synthetic_dual_stream_crossfade_end_to_end_is_gapless_click_free_and_equal_power() {
         use super::super::audio::{
             DEFAULT_CROSSFADE_MS, WebOsAudioOutput, WebOsAudioSink, begin_crossfade_capture,
@@ -4563,5 +4808,48 @@ mod tests {
 
         cancel_crossfade();
         set_crossfade_ms(DEFAULT_CROSSFADE_MS);
+    }
+
+    #[test]
+    fn default_volume_is_100_percent_and_set_queue_syncs_local_state() {
+        let cfg = EngineConfig::default();
+        assert_eq!(cfg.initial_volume, u16::MAX);
+        let ccfg = cfg.build_connect_config();
+        assert_eq!(ccfg.initial_volume, u16::MAX);
+        assert!(ccfg.emit_set_queue_events);
+
+        let mut state = LocalState::from_config(&cfg);
+        assert_eq!(state.volume, u16::MAX);
+        assert_eq!(state.volume_percent(), 100);
+
+        let ev = PlayerEvent::SetQueue {
+            context_uri: "spotify:playlist:abc".into(),
+            current_track: Some(librespot_playback::player::QueueTrack {
+                uri: "spotify:track:2".into(),
+                provider: "context".into(),
+            }),
+            next_tracks: vec![
+                librespot_playback::player::QueueTrack {
+                    uri: "spotify:track:3".into(),
+                    provider: "context".into(),
+                },
+                librespot_playback::player::QueueTrack {
+                    uri: "spotify:track:4".into(),
+                    provider: "context".into(),
+                },
+            ],
+            prev_tracks: vec![librespot_playback::player::QueueTrack {
+                uri: "spotify:track:1".into(),
+                provider: "context".into(),
+            }],
+        };
+        assert!(state.apply_player_event(&ev, Instant::now()));
+        assert_eq!(state.queue_sequence, 1);
+        assert_eq!(state.queue_current_uri.as_deref(), Some("spotify:track:2"));
+        assert_eq!(state.queue_prev_uris, vec!["spotify:track:1"]);
+        assert_eq!(
+            state.queue_next_uris,
+            vec!["spotify:track:3", "spotify:track:4"]
+        );
     }
 }

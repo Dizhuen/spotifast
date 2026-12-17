@@ -446,6 +446,9 @@ pub struct TvUiState {
     pub playback_pos_anchor_time: f64,
     pub playback_pos_anchor_uri: Option<String>,
     pub playback_pos_displayed_ms: u32,
+    pub seek_scrub_target_ms: Option<u32>,
+    pub seek_scrub_debounce_secs: f32,
+    pub seek_commit_hold_secs: f32,
     pub playback_prefs_synced: bool,
     pub is_playing: bool,
     pub shuffle: bool,
@@ -536,6 +539,9 @@ impl Default for TvUiState {
             playback_pos_anchor_time: 0.0,
             playback_pos_anchor_uri: None,
             playback_pos_displayed_ms: 0,
+            seek_scrub_target_ms: None,
+            seek_scrub_debounce_secs: 0.0,
+            seek_commit_hold_secs: 0.0,
             playback_prefs_synced: false,
             is_playing: true,
             shuffle: false,
@@ -787,6 +793,53 @@ impl TvUiState {
         }
     }
 
+    fn scrub_seek_by(&mut self, delta_ms: i64) {
+        const SEEK_SCRUB_DEBOUNCE_SECS: f32 = 0.26;
+        let dur_ms = self
+            .live
+            .now_playing
+            .as_ref()
+            .map(|n| n.duration_ms.max(1_000))
+            .unwrap_or_else(|| self.current_track().duration_secs.max(1) * 1_000);
+        let cur_ms = self.seek_scrub_target_ms.unwrap_or_else(|| {
+            if self.is_live_active() {
+                self.playback_pos_displayed_ms.max(
+                    self.live
+                        .now_playing
+                        .as_ref()
+                        .map(|n| n.position_ms)
+                        .unwrap_or(0),
+                )
+            } else {
+                self.progress_secs.saturating_mul(1_000)
+            }
+        });
+        let target_ms = (cur_ms as i64 + delta_ms).clamp(0, dur_ms as i64) as u32;
+        if self.playback_pos_anchor_uri.is_none() {
+            self.playback_pos_anchor_uri =
+                self.live.now_playing.as_ref().and_then(|n| n.uri.clone());
+        }
+        self.seek_scrub_target_ms = Some(target_ms);
+        self.seek_scrub_debounce_secs = SEEK_SCRUB_DEBOUNCE_SECS;
+        self.seek_commit_hold_secs = 0.0;
+        self.progress_secs = target_ms / 1_000;
+        self.playback_pos_displayed_ms = target_ms;
+    }
+
+    fn commit_pending_seek(&mut self) {
+        const SEEK_COMMIT_HOLD_SECS: f32 = 0.55;
+        if let Some(target_ms) = self.seek_scrub_target_ms {
+            self.seek_scrub_debounce_secs = 0.0;
+            self.seek_commit_hold_secs = SEEK_COMMIT_HOLD_SECS;
+            self.progress_secs = target_ms / 1_000;
+            self.playback_pos_displayed_ms = target_ms;
+            if self.is_live_active() {
+                self.pending_live_commands
+                    .push(LiveCommand::SeekToMs(target_ms));
+            }
+        }
+    }
+
     /// 60fps smooth millisecond playback position for the player timeline and Up-Next countdown.
     fn interpolated_player_pos_ms(&mut self, now_time: f64) -> (u32, u32) {
         if let Some(ref np) = self.live.now_playing {
@@ -794,10 +847,27 @@ impl TvUiState {
             let uri_changed = self.playback_pos_anchor_uri != np.uri;
             let base_ms = np.position_ms.min(dur_ms);
             if uri_changed {
+                self.seek_scrub_target_ms = None;
+                self.seek_scrub_debounce_secs = 0.0;
+                self.seek_commit_hold_secs = 0.0;
                 self.playback_pos_anchor_uri = np.uri.clone();
                 self.playback_pos_anchor_ms = base_ms;
                 self.playback_pos_anchor_time = now_time;
                 self.playback_pos_displayed_ms = base_ms;
+            } else if let Some(scrub_ms) = self.seek_scrub_target_ms {
+                let target_ms = scrub_ms.min(dur_ms);
+                if self.seek_scrub_debounce_secs <= 0.0 && base_ms.abs_diff(target_ms) <= 1_500 {
+                    // Engine caught up to the committed seek target — resume live interpolation.
+                    self.seek_scrub_target_ms = None;
+                    self.seek_scrub_debounce_secs = 0.0;
+                    self.seek_commit_hold_secs = 0.0;
+                    self.playback_pos_anchor_ms = base_ms;
+                    self.playback_pos_anchor_time = now_time;
+                    self.playback_pos_displayed_ms = base_ms;
+                    return (base_ms, dur_ms);
+                }
+                self.playback_pos_displayed_ms = target_ms;
+                return (target_ms, dur_ms);
             } else if base_ms != self.playback_pos_anchor_ms {
                 // Ignore micro backward jitter (< 800 ms) from async 200 ms bridge polling so the
                 // seekbar knob never twitches backwards; still honor real seeks and pauses.
@@ -946,6 +1016,20 @@ impl TvUiState {
         } else {
             self.queue_scroll_visual +=
                 (target_queue_scroll - self.queue_scroll_visual) * scroll_alpha;
+        }
+
+        // Debounced timeline scrub commit & post-commit hold so rapid D-pad seeks
+        // emit one single clean seek instead of replaying every 10-second hop.
+        if self.seek_scrub_debounce_secs > 0.0 {
+            self.seek_scrub_debounce_secs = (self.seek_scrub_debounce_secs - dt).max(0.0);
+            if self.seek_scrub_debounce_secs <= 0.0 {
+                self.commit_pending_seek();
+            }
+        } else if self.seek_commit_hold_secs > 0.0 {
+            self.seek_commit_hold_secs = (self.seek_commit_hold_secs - dt).max(0.0);
+            if self.seek_commit_hold_secs <= 0.0 {
+                self.seek_scrub_target_ms = None;
+            }
         }
 
         // Visualizer OSD timer decay.
@@ -1170,6 +1254,9 @@ impl TvUiState {
 
     pub fn trigger_lyrics_fetch(&mut self) {
         if !self.is_live_active() {
+            return;
+        }
+        if super::audio::is_crossfade_active() {
             return;
         }
         if let Some(ref np) = self.live.now_playing {
@@ -1397,27 +1484,11 @@ impl TvUiState {
                 return;
             }
             TvAction::SeekForwardMs(ms) => {
-                let delta = (ms.max(0) / 1000) as u32;
-                let dur = self
-                    .live
-                    .now_playing
-                    .as_ref()
-                    .map(|n| n.duration_ms / 1000)
-                    .unwrap_or_else(|| self.current_track().duration_secs);
-                self.progress_secs = (self.progress_secs + delta).min(dur.max(1));
-                if self.is_live_active() {
-                    self.pending_live_commands
-                        .push(LiveCommand::SeekRelativeMs(ms));
-                }
+                self.scrub_seek_by(ms.max(0));
                 return;
             }
             TvAction::SeekBackwardMs(ms) => {
-                let delta = (ms.max(0) / 1000) as u32;
-                self.progress_secs = self.progress_secs.saturating_sub(delta);
-                if self.is_live_active() {
-                    self.pending_live_commands
-                        .push(LiveCommand::SeekRelativeMs(-ms.abs()));
-                }
+                self.scrub_seek_by(-ms.abs());
                 return;
             }
             TvAction::ToggleMiniPlayer => {
@@ -2623,6 +2694,9 @@ impl TvUiState {
             }
             TvAction::Down => {
                 if self.focus == TvFocusId::PlayerSeekBar {
+                    if self.seek_scrub_debounce_secs > 0.0 {
+                        self.commit_pending_seek();
+                    }
                     self.focus = TvFocusId::PlayerPlayPause;
                 } else if let Some(col) = self.focus.player_row1_index() {
                     self.focus = TvFocusId::PLAYER_ROW2[col];
@@ -2630,11 +2704,7 @@ impl TvUiState {
             }
             TvAction::Left => {
                 if self.focus == TvFocusId::PlayerSeekBar {
-                    self.progress_secs = self.progress_secs.saturating_sub(10);
-                    if self.is_live_active() {
-                        self.pending_live_commands
-                            .push(LiveCommand::SeekRelativeMs(-10_000));
-                    }
+                    self.scrub_seek_by(-10_000);
                 } else if let Some(col) = self.focus.player_row1_index() {
                     if col > 0 {
                         self.focus = TvFocusId::PLAYER_ROW1[col - 1];
@@ -2647,17 +2717,7 @@ impl TvUiState {
             }
             TvAction::Right => {
                 if self.focus == TvFocusId::PlayerSeekBar {
-                    let dur = self
-                        .live
-                        .now_playing
-                        .as_ref()
-                        .map(|n| n.duration_ms / 1000)
-                        .unwrap_or_else(|| self.current_track().duration_secs);
-                    self.progress_secs = (self.progress_secs + 10).min(dur.max(1));
-                    if self.is_live_active() {
-                        self.pending_live_commands
-                            .push(LiveCommand::SeekRelativeMs(10_000));
-                    }
+                    self.scrub_seek_by(10_000);
                 } else if let Some(col) = self.focus.player_row1_index() {
                     if col + 1 < TvFocusId::PLAYER_ROW1.len() {
                         self.focus = TvFocusId::PLAYER_ROW1[col + 1];
@@ -2669,7 +2729,18 @@ impl TvUiState {
                 }
             }
             TvAction::Select => match self.focus {
-                TvFocusId::PlayerSeekBar | TvFocusId::PlayerPlayPause => {
+                TvFocusId::PlayerSeekBar => {
+                    if self.seek_scrub_debounce_secs > 0.0 {
+                        self.commit_pending_seek();
+                    } else {
+                        self.is_playing = !self.is_playing;
+                        if self.is_live_active() {
+                            self.pending_live_commands
+                                .push(LiveCommand::TogglePlayPause);
+                        }
+                    }
+                }
+                TvFocusId::PlayerPlayPause => {
                     self.is_playing = !self.is_playing;
                     if self.is_live_active() {
                         self.pending_live_commands
@@ -6889,63 +6960,62 @@ fn render_fullscreen_spotifast_lyrics(
             Pos2::new(rect.right(), rect.top() + 36.0),
         )));
         header.multiply_opacity(chrome_alpha);
-        header.horizontal(|ui| {
+        header.horizontal_centered(|ui| {
             theme::text(ui, "Текст", theme::bold(18.0), Color32::WHITE);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let loaded = !state.live.lyrics.loading
-                    && !state.live.lyrics.instrumental
-                    && !state.live.lyrics.lines.is_empty();
-                if loaded {
-                    let follow_focused =
-                        state.focus == TvFocusId::PlayerPanel && state.lyrics_focus_follow;
-                    let pill_w = 128.0;
-                    let pill_h = 30.0;
-                    let (pill_rect, pill_resp) =
-                        ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::click());
-                    let fill = if follow_focused {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 52)
-                    } else if state.lyrics_following {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 26)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-                    };
-                    ui.painter()
-                        .rect_filled(pill_rect, CornerRadius::same(15), fill);
-                    paint_focus_ring(
-                        ui.painter(),
-                        pill_rect,
-                        CornerRadius::same(15),
-                        follow_focused,
-                    );
-                    let fg = if follow_focused || !state.lyrics_following {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_gray(205)
-                    };
-                    ui.painter().text(
-                        pill_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "Отследить",
-                        theme::semibold(13.0),
-                        fg,
-                    );
-                    if pill_resp.clicked() {
-                        state.lyrics_following = true;
-                        state.lyrics_focus_follow = false;
-                        state.lyrics_line_shown = None;
-                        state.lyrics_manual_line_shown = None;
-                    }
+            let loaded = !state.live.lyrics.loading
+                && !state.live.lyrics.instrumental
+                && !state.live.lyrics.lines.is_empty();
+            if loaded {
+                ui.add_space(16.0);
+                let follow_focused =
+                    state.focus == TvFocusId::PlayerPanel && state.lyrics_focus_follow;
+                let pill_w = 128.0;
+                let pill_h = 30.0;
+                let (pill_rect, pill_resp) =
+                    ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::click());
+                let fill = if follow_focused {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 52)
+                } else if state.lyrics_following {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                };
+                ui.painter()
+                    .rect_filled(pill_rect, CornerRadius::same(15), fill);
+                paint_focus_ring(
+                    ui.painter(),
+                    pill_rect,
+                    CornerRadius::same(15),
+                    follow_focused,
+                );
+                let fg = if follow_focused || !state.lyrics_following {
+                    Color32::WHITE
+                } else {
+                    Color32::from_gray(205)
+                };
+                ui.painter().text(
+                    pill_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Отследить",
+                    theme::semibold(13.0),
+                    fg,
+                );
+                if pill_resp.clicked() {
+                    state.lyrics_following = true;
+                    state.lyrics_focus_follow = false;
+                    state.lyrics_line_shown = None;
+                    state.lyrics_manual_line_shown = None;
                 }
-                if let Some(ref src) = state.live.lyrics.source {
-                    ui.add_space(12.0);
-                    theme::text(
-                        ui,
-                        src.as_str(),
-                        theme::regular(13.0),
-                        Color32::from_gray(200),
-                    );
-                }
-            });
+            }
+            if let Some(ref src) = state.live.lyrics.source {
+                ui.add_space(12.0);
+                theme::text(
+                    ui,
+                    src.as_str(),
+                    theme::regular(13.0),
+                    Color32::from_gray(200),
+                );
+            }
         });
     }
 
@@ -7548,7 +7618,7 @@ fn paint_up_next_droplet(
     // sweeps continuously 0.0 -> 0.55 up to the crossfade trigger, then 0.55 -> 1.0 during
     // crossfade hold, and stays at 1.0 while fading out so the ring never teleports or snaps off.
     let cf_trigger_ms = if state.live.crossfade_ms > 0 {
-        state.live.crossfade_ms + 650
+        state.live.crossfade_ms + super::audio::CROSSFADE_CUSHION_MS + 250
     } else {
         0
     };
@@ -8926,5 +8996,53 @@ mod tests {
         s.handle_action(TvAction::Select);
         assert!(!s.sleep_screen_blanked);
         assert!((crate::platform::webos::audio::sleep_fade_gain() - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rapid_seek_debounces_into_single_live_seek_command() {
+        let mut s = TvUiState::default();
+        s.live.signed_in = true;
+        s.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+            uri: Some("spotify:track:seektest".into()),
+            title: "Seek Test".into(),
+            artist: "Tester".into(),
+            album: "Test".into(),
+            duration_ms: 240_000,
+            position_ms: 10_000,
+            is_playing: true,
+            local_audio_active: true,
+            status_hint: None,
+            image_url: None,
+        });
+        s.open_player();
+        s.focus = TvFocusId::PlayerSeekBar;
+        s.pending_live_commands.clear();
+
+        // Simulate 10 rapid Right taps (+100s total) without waiting for debounce.
+        for _ in 0..10 {
+            s.handle_action(TvAction::Right);
+        }
+        // UI immediately previews 110s, while ZERO LiveCommand::Seek* have been emitted yet.
+        assert_eq!(s.seek_scrub_target_ms, Some(110_000));
+        assert!(
+            !s.pending_live_commands
+                .iter()
+                .any(|c| matches!(c, LiveCommand::SeekToMs(_) | LiveCommand::SeekRelativeMs(_)))
+        );
+        let (disp_ms, _) = s.interpolated_player_pos_ms(1.0);
+        assert_eq!(disp_ms, 110_000);
+
+        // After the 260ms debounce elapses, exactly ONE SeekToMs(110_000) is emitted.
+        s.tick(0.20);
+        s.tick(0.10);
+        let seeks: Vec<u32> = s
+            .pending_live_commands
+            .iter()
+            .filter_map(|c| match c {
+                LiveCommand::SeekToMs(ms) => Some(*ms),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeks, vec![110_000]);
     }
 }

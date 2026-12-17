@@ -1358,6 +1358,10 @@ fn run_live_worker(
     let mut crossfade_capture_state: Option<(String, Instant)> = None;
     let mut crossfade_handoff_pending: Option<(String, Instant)> = None;
     let mut crossfade_completed_uri: Option<String> = None;
+    let mut pending_cmds: std::collections::VecDeque<LiveCommand> =
+        std::collections::VecDeque::new();
+    let mut last_synced_queue_seq: u64 = 0;
+    let mut pending_like_check_uri: Option<String> = None;
 
     let spawn_check_liked = |uri: String,
                              checked: &mut HashSet<String>,
@@ -1403,11 +1407,16 @@ fn run_live_worker(
 
     while !shutdown.load(Ordering::SeqCst) {
         let poll_ms = if crossfade_capture_state.is_some() || crossfade_handoff_pending.is_some() {
-            15
+            50
         } else {
             200
         };
-        let cmd = match cmd_rx.recv_timeout(Duration::from_millis(poll_ms)) {
+        let next_cmd = if let Some(queued) = pending_cmds.pop_front() {
+            Ok(queued)
+        } else {
+            cmd_rx.recv_timeout(Duration::from_millis(poll_ms))
+        };
+        let cmd = match next_cmd {
             Ok(cmd) => cmd,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(ref engine) = local_engine
@@ -1447,9 +1456,57 @@ fn run_live_worker(
 
                     let in_crossfade_transition =
                         crossfade_capture_state.is_some() || crossfade_handoff_pending.is_some();
+                    let crossfade_busy =
+                        in_crossfade_transition || super::audio::is_crossfade_active();
+                    let queue_updated = st.queue_sequence != last_synced_queue_seq
+                        && (st.queue_current_uri.is_some() || !st.queue_next_uris.is_empty());
+                    if queue_updated {
+                        last_synced_queue_seq = st.queue_sequence;
+                    }
                     let new_uri_for_like = resolved_new_track.as_ref().map(|t| t.uri.clone());
-                    if resolved_new_track.is_some() || !in_crossfade_transition {
+                    if resolved_new_track.is_some() || queue_updated || !in_crossfade_transition {
                         update_snapshot(&snapshot, &on_change, |s| {
+                            if queue_updated {
+                                let resolve_uri = |uri: &str| -> LiveTrackItem {
+                                    s.queue_original_tracks
+                                        .iter()
+                                        .find(|t| t.uri == uri)
+                                        .or_else(|| s.queue_tracks.iter().find(|t| t.uri == uri))
+                                        .or_else(|| s.active_tracks.iter().find(|t| t.uri == uri))
+                                        .or_else(|| s.saved_tracks.iter().find(|t| t.uri == uri))
+                                        .cloned()
+                                        .unwrap_or_else(|| LiveTrackItem {
+                                            uri: uri.to_string(),
+                                            title: uri.to_string(),
+                                            artist: String::new(),
+                                            album: String::new(),
+                                            duration_ms: 0,
+                                            image_url: None,
+                                        })
+                                };
+                                let mut rebuilt = Vec::with_capacity(
+                                    st.queue_prev_uris.len()
+                                        + usize::from(st.queue_current_uri.is_some())
+                                        + st.queue_next_uris.len(),
+                                );
+                                for u in &st.queue_prev_uris {
+                                    rebuilt.push(resolve_uri(u));
+                                }
+                                let cur_idx = rebuilt.len();
+                                if let Some(ref cur_u) = st.queue_current_uri {
+                                    rebuilt.push(resolve_uri(cur_u));
+                                }
+                                for u in &st.queue_next_uris {
+                                    rebuilt.push(resolve_uri(u));
+                                }
+                                if !rebuilt.is_empty() {
+                                    s.queue_tracks = Arc::new(rebuilt);
+                                    s.queue_index = cur_idx.min(s.queue_tracks.len() - 1);
+                                }
+                            }
+                            if s.shuffle != st.shuffle {
+                                s.shuffle = st.shuffle;
+                            }
                             if let Some(tr) = resolved_new_track {
                                 if let Some(q_idx) =
                                     s.queue_tracks.iter().position(|q| q.uri == tr.uri)
@@ -1468,7 +1525,9 @@ fn run_live_worker(
                                     status_hint: None,
                                     image_url: tr.image_url,
                                 });
-                            } else if let Some(ref mut np) = s.now_playing {
+                            } else if !in_crossfade_transition
+                                && let Some(ref mut np) = s.now_playing
+                            {
                                 np.position_ms = pos;
                                 np.is_playing = st.playing;
                                 if st.duration_ms > 0 {
@@ -1479,6 +1538,20 @@ fn run_live_worker(
                         });
                     }
                     if let Some(uri) = new_uri_for_like {
+                        if crossfade_busy {
+                            pending_like_check_uri = Some(uri);
+                        } else {
+                            spawn_check_liked(
+                                uri,
+                                &mut checked_liked_uris,
+                                &auth.fresh_web_token,
+                                &http,
+                                &snapshot,
+                                &on_change,
+                                &rt,
+                            );
+                        }
+                    } else if !crossfade_busy && let Some(uri) = pending_like_check_uri.take() {
                         spawn_check_liked(
                             uri,
                             &mut checked_liked_uris,
@@ -1516,25 +1589,34 @@ fn run_live_worker(
                                     .as_ref()
                                     .map(|(_, t)| *t)
                                     .unwrap_or_else(Instant::now);
-                                if super::audio::is_crossfade_tail_ready()
-                                    || started_at.elapsed() >= Duration::from_millis(650)
-                                {
+                                let tail_ready = super::audio::is_crossfade_tail_ready();
+                                let timed_out =
+                                    started_at.elapsed() >= Duration::from_millis(2_200);
+                                if tail_ready || timed_out {
                                     crossfade_capture_state = None;
                                     crossfade_completed_uri = Some(uri.clone());
-                                    crossfade_handoff_pending = Some((uri.clone(), Instant::now()));
-                                    let rep = playback_settings.repeat_enum();
-                                    if let Some(ref mut eng_mut) = local_engine {
-                                        if rep == RepeatMode::Track {
-                                            let _ = eng_mut.execute_command(
-                                                PlaybackCommand::CrossfadeRepeatRestart,
-                                            );
-                                        } else {
-                                            let _ = eng_mut
-                                                .execute_command(PlaybackCommand::CrossfadeNext);
+                                    if tail_ready || super::audio::has_captured_crossfade_tail() {
+                                        crossfade_handoff_pending =
+                                            Some((uri.clone(), Instant::now()));
+                                        let rep = playback_settings.repeat_enum();
+                                        if let Some(ref mut eng_mut) = local_engine {
+                                            if rep == RepeatMode::Track {
+                                                let _ = eng_mut.execute_command(
+                                                    PlaybackCommand::CrossfadeRepeatRestart,
+                                                );
+                                            } else {
+                                                let _ = eng_mut.execute_command(
+                                                    PlaybackCommand::CrossfadeNext,
+                                                );
+                                            }
                                         }
+                                    } else {
+                                        // No tail decoded (e.g., severe network stall): cancel
+                                        // cleanly so the outgoing track is never cut short.
+                                        super::audio::cancel_crossfade();
                                     }
                                 }
-                            } else if rem_ms <= cf_ms + 650
+                            } else if rem_ms <= cf_ms + super::audio::CROSSFADE_CUSHION_MS + 250
                                 && crossfade_completed_uri.as_deref() != Some(uri.as_str())
                             {
                                 let has_next = {
@@ -1558,6 +1640,9 @@ fn run_live_worker(
                 // Lazy, single-in-flight, paced pagination for Liked Songs (50 tracks per page)
                 // triggered when the user scrolls near the end of the loaded list.
                 if liked_more_requested
+                    && !super::audio::is_crossfade_active()
+                    && crossfade_capture_state.is_none()
+                    && crossfade_handoff_pending.is_none()
                     && let Some(offset) = liked_next_offset
                     && next_liked_page_at.is_none_or(|due| Instant::now() >= due)
                 {
@@ -2206,19 +2291,16 @@ fn run_live_worker(
                 let original_tracks = Arc::clone(&tracks);
                 let (active_tracks_vec, active_start_index, chosen_track) = if tracks.is_empty() {
                     (vec![track.clone()], 0usize, track.clone())
-                } else if shuffle {
-                    let anchor = if pick_random_first {
-                        None
-                    } else {
-                        Some(start_index.min(tracks.len() - 1))
-                    };
-                    let shuffled = shuffle_tracks_vec(&tracks, anchor);
-                    let first = shuffled[0].clone();
-                    (shuffled, 0usize, first)
+                } else if shuffle && pick_random_first {
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_nanos() as usize)
+                        .unwrap_or(0);
+                    let idx = nanos % tracks.len();
+                    ((*tracks).clone(), idx, tracks[idx].clone())
                 } else {
                     let clamped = start_index.min(tracks.len() - 1);
-                    let chosen = tracks[clamped].clone();
-                    ((*tracks).clone(), clamped, chosen)
+                    ((*tracks).clone(), clamped, tracks[clamped].clone())
                 };
                 let active_uris: Vec<String> = if active_tracks_vec.is_empty() {
                     uris
@@ -2248,11 +2330,14 @@ fn run_live_worker(
                             shuffle,
                         }
                     } else {
+                        // Upstream Spotifast `local_load`: load ordered tracks straight at the
+                        // chosen URI so librespot plays the exact selected song, then immediately
+                        // calls `spirc.shuffle(true)` when `shuffle` is enabled.
                         PlaybackCommand::LoadTracks {
                             uris: active_uris.clone(),
                             start_index: active_start_index,
                             start_ms: 0,
-                            shuffle: false,
+                            shuffle,
                         }
                     };
                     match engine.execute_command(cmd) {
@@ -2352,13 +2437,34 @@ fn run_live_worker(
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
                 crossfade_completed_uri = None;
-                let (queue_uris, chosen) = {
+                let (skip_uris, reload_uris, reload_idx, cur_shuffle, chosen) = {
                     let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     if idx < snap.queue_tracks.len() {
-                        snap.queue_index = idx;
+                        let prev_idx = snap.queue_index;
                         let chosen = snap.queue_tracks[idx].clone();
-                        let uris: Vec<String> =
-                            snap.queue_tracks.iter().map(|t| t.uri.clone()).collect();
+                        let skip_uris = if idx > prev_idx {
+                            Some(
+                                snap.queue_tracks[prev_idx + 1..idx]
+                                    .iter()
+                                    .map(|t| t.uri.clone())
+                                    .collect::<Vec<_>>(),
+                            )
+                        } else {
+                            None
+                        };
+                        let base_list = if !snap.queue_original_tracks.is_empty() {
+                            &snap.queue_original_tracks
+                        } else {
+                            &snap.queue_tracks
+                        };
+                        let reload_uris: Vec<String> =
+                            base_list.iter().map(|t| t.uri.clone()).collect();
+                        let reload_idx = reload_uris
+                            .iter()
+                            .position(|u| u == &chosen.uri)
+                            .unwrap_or(0);
+                        let cur_shuffle = snap.shuffle;
+                        snap.queue_index = idx;
                         snap.now_playing = Some(LiveNowPlaying {
                             uri: Some(chosen.uri.clone()),
                             title: chosen.title.clone(),
@@ -2371,9 +2477,15 @@ fn run_live_worker(
                             local_audio_active: local_engine.is_some(),
                             status_hint: None,
                         });
-                        (uris, Some(chosen))
+                        (
+                            skip_uris,
+                            reload_uris,
+                            reload_idx,
+                            cur_shuffle,
+                            Some(chosen),
+                        )
                     } else {
-                        (Vec::new(), None)
+                        (None, Vec::new(), 0, false, None)
                     }
                 };
                 if let Some(chosen) = chosen {
@@ -2382,12 +2494,21 @@ fn run_live_worker(
                         cb();
                     }
                     if let Some(ref mut engine) = local_engine {
-                        let _ = engine.execute_command(PlaybackCommand::LoadTracks {
-                            uris: queue_uris,
-                            start_index: idx,
-                            start_ms: 0,
-                            shuffle: false,
-                        });
+                        if let Some(skip_uris) = skip_uris
+                            && engine.has_spirc()
+                        {
+                            // Upstream Spotifast `play_queue_item`: drop skipped rows via
+                            // `remove_next_track` and advance once, keeping context & shuffle.
+                            let _ = engine
+                                .execute_command(PlaybackCommand::PlayQueueItem { skip_uris });
+                        } else if !reload_uris.is_empty() {
+                            let _ = engine.execute_command(PlaybackCommand::LoadTracks {
+                                uris: reload_uris,
+                                start_index: reload_idx,
+                                start_ms: 0,
+                                shuffle: cur_shuffle,
+                            });
+                        }
                     }
                     spawn_check_liked(
                         chosen.uri,
@@ -2576,17 +2697,34 @@ fn run_live_worker(
                     });
                 }
             }
-            LiveCommand::SeekToMs(raw_ms) => {
+            LiveCommand::SeekToMs(initial_ms) => {
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
                 crossfade_completed_uri = None;
-                let target_ms = snapshot
+                let (cur_pos, max_dur) = snapshot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .now_playing
                     .as_ref()
-                    .map(|np| raw_ms.min(np.duration_ms))
-                    .unwrap_or(raw_ms);
+                    .map(|np| (np.position_ms as i64, np.duration_ms as i64))
+                    .unwrap_or((initial_ms as i64, u32::MAX as i64));
+                let mut acc = (initial_ms as i64).clamp(0, max_dur.max(0));
+                let _ = cur_pos;
+                while let Ok(extra) = cmd_rx.try_recv() {
+                    match extra {
+                        LiveCommand::SeekToMs(ms) => {
+                            acc = (ms as i64).clamp(0, max_dur.max(0));
+                        }
+                        LiveCommand::SeekRelativeMs(d) => {
+                            acc = (acc + d).clamp(0, max_dur.max(0));
+                        }
+                        other => {
+                            pending_cmds.push_back(other);
+                            break;
+                        }
+                    }
+                }
+                let target_ms = acc as u32;
 
                 if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
@@ -2609,17 +2747,29 @@ fn run_live_worker(
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
                 crossfade_completed_uri = None;
-                let target_ms = snapshot
+                let (cur_pos, max_dur) = snapshot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .now_playing
                     .as_ref()
-                    .map(|np| {
-                        let cur = np.position_ms as i64;
-                        let max = np.duration_ms as i64;
-                        (cur + delta).clamp(0, max) as u32
-                    })
-                    .unwrap_or(0);
+                    .map(|np| (np.position_ms as i64, np.duration_ms as i64))
+                    .unwrap_or((0, u32::MAX as i64));
+                let mut acc = (cur_pos + delta).clamp(0, max_dur.max(0));
+                while let Ok(extra) = cmd_rx.try_recv() {
+                    match extra {
+                        LiveCommand::SeekRelativeMs(d) => {
+                            acc = (acc + d).clamp(0, max_dur.max(0));
+                        }
+                        LiveCommand::SeekToMs(ms) => {
+                            acc = (ms as i64).clamp(0, max_dur.max(0));
+                        }
+                        other => {
+                            pending_cmds.push_back(other);
+                            break;
+                        }
+                    }
+                }
+                let target_ms = acc as u32;
 
                 if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
@@ -2641,45 +2791,19 @@ fn run_live_worker(
             LiveCommand::SetShuffle(enabled) => {
                 playback_settings.shuffle = enabled;
                 save_persisted_playback_settings(&eq_config_dir, &playback_settings);
-                let mut new_uris_and_idx: Option<(Vec<String>, usize)> = None;
                 update_snapshot(&snapshot, &on_change, |s| {
                     s.shuffle = enabled;
-                    let orig = if !s.queue_original_tracks.is_empty() {
-                        Arc::clone(&s.queue_original_tracks)
-                    } else {
-                        Arc::clone(&s.queue_tracks)
-                    };
-                    if !orig.is_empty() {
-                        let cur_uri = s
-                            .now_playing
-                            .as_ref()
-                            .and_then(|np| np.uri.clone())
-                            .or_else(|| s.queue_tracks.get(s.queue_index).map(|t| t.uri.clone()));
-                        let orig_idx = cur_uri
-                            .as_deref()
-                            .and_then(|u| orig.iter().position(|t| t.uri == u))
-                            .unwrap_or(0);
-                        if enabled {
-                            let shuffled = shuffle_tracks_vec(&orig, Some(orig_idx));
-                            let uris = shuffled.iter().map(|t| t.uri.clone()).collect();
-                            s.queue_tracks = Arc::new(shuffled);
-                            s.queue_index = 0;
-                            new_uris_and_idx = Some((uris, 0));
-                        } else {
-                            let uris = orig.iter().map(|t| t.uri.clone()).collect();
-                            s.queue_tracks = orig;
-                            s.queue_index = orig_idx;
-                            new_uris_and_idx = Some((uris, orig_idx));
-                        }
-                    }
                 });
                 if let Some(ref mut engine) = local_engine
-                    && let Some((uris, cur_idx)) = new_uris_and_idx
+                    && engine.has_live_player()
                 {
-                    let _ = engine.execute_command(PlaybackCommand::ReplaceQueue {
-                        uris,
-                        current_index: cur_idx,
-                    });
+                    // Upstream Spotifast `PlayerCommand::Shuffle(enabled)` -> `spirc.shuffle(enabled)`.
+                    // Spirc immediately emits `PlayerEvent::SetQueue` with the exact new order.
+                    let _ = engine.execute_command(PlaybackCommand::SetShuffle(enabled));
+                } else if let Ok(token) = (auth.fresh_web_token)() {
+                    let _ = rt.block_on(
+                        transport.put_empty(&token, &format!("/me/player/shuffle?state={enabled}")),
+                    );
                 }
             }
             LiveCommand::SetRepeat(mode) => {

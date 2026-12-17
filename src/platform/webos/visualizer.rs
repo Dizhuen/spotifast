@@ -16,7 +16,7 @@ pub const VIS_W: usize = 240;
 pub const VIS_H: usize = 135;
 
 /// Total number of hand-crafted pixel-art presets.
-pub const PRESET_COUNT: usize = 8;
+pub const PRESET_COUNT: usize = 28;
 
 /// Ordered 4x4 Bayer threshold matrix normalized to `0..16`.
 const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -70,6 +70,106 @@ pub const PRESETS: [PresetInfo; PRESET_COUNT] = [
         id: 7,
         name: "Виниловая волна",
         subtitle: "Пластинка в цветах обложки и импульсы",
+    },
+    PresetInfo {
+        id: 8,
+        name: "Кибер-дождь",
+        subtitle: "Неоновые капли кода и всплески спектра",
+    },
+    PresetInfo {
+        id: 9,
+        name: "Лава-лампа",
+        subtitle: "Метасферы воска в тёплом свечении",
+    },
+    PresetInfo {
+        id: 10,
+        name: "Чёрная дыра",
+        subtitle: "Аккреционный диск и гравитационная линза",
+    },
+    PresetInfo {
+        id: 11,
+        name: "Плазма-вихрь",
+        subtitle: "Закрученный шлейф MilkDrop и спирали",
+    },
+    PresetInfo {
+        id: 12,
+        name: "Неоновые тории",
+        subtitle: "Японские врата, луна и лепестки сакуры",
+    },
+    PresetInfo {
+        id: 13,
+        name: "ДНК-спираль",
+        subtitle: "Объёмная двойная цепь со спектром",
+    },
+    PresetInfo {
+        id: 14,
+        name: "Грозовой фронт",
+        subtitle: "Ветвящиеся молнии над ночным океаном",
+    },
+    PresetInfo {
+        id: 15,
+        name: "Фрактал Жулиа",
+        subtitle: "Живой комплексный фрактал в ритме",
+    },
+    PresetInfo {
+        id: 16,
+        name: "Кассетная дека",
+        subtitle: "Ретро-кассета, катушки и VU-индикаторы",
+    },
+    PresetInfo {
+        id: 17,
+        name: "Пульсар",
+        subtitle: "Нейтронная звезда и лучи маяка",
+    },
+    PresetInfo {
+        id: 18,
+        name: "Разлом магмы",
+        subtitle: "Раскалённые реки лавы под базальтом",
+    },
+    PresetInfo {
+        id: 19,
+        name: "Глубокий океан",
+        subtitle: "Биолюминесцентная медуза и пузырьки",
+    },
+    PresetInfo {
+        id: 20,
+        name: "Радарный рельеф",
+        subtitle: "Трёхмерная векторная горная долина",
+    },
+    PresetInfo {
+        id: 21,
+        name: "Соты энергии",
+        subtitle: "Гексагональная решётка и ударные волны",
+    },
+    PresetInfo {
+        id: 22,
+        name: "Космический варп",
+        subtitle: "Гиперпрыжок сквозь звёздный поток",
+    },
+    PresetInfo {
+        id: 23,
+        name: "Огненный спектр",
+        subtitle: "Демосценовый пиксельный огонь от басов",
+    },
+    PresetInfo {
+        id: 24,
+        name: "Лазерная арена",
+        subtitle: "Концертные прожекторы и лучи в дымке",
+    },
+    PresetInfo {
+        id: 25,
+        name: "Квантовые часы",
+        subtitle: "Светящиеся песочные часы времени",
+    },
+    PresetInfo {
+        id: 26,
+        name: "Спирограф",
+        subtitle: "Математические неоновые розы со шлейфом",
+    },
+    PresetInfo {
+        id: 27,
+        name: "Аркадный космос",
+        subtitle: "Ретро-армада 8-бит и лазерные залпы",
     },
 ];
 
@@ -351,6 +451,35 @@ impl PixelCanvas {
         }
     }
 
+    /// MilkDrop-style swirl + radial zoom persistence feedback.
+    fn decay_and_swirl(&mut self, scratch: &mut Vec<Color32>, decay: f32, zoom: f32, rot: f32) {
+        scratch.clear();
+        scratch.extend_from_slice(&self.pixels);
+        let cx = VIS_W as f32 * 0.5;
+        let cy = VIS_H as f32 * 0.5;
+        let inv_zoom = 1.0 / zoom.max(0.5);
+        let (sr, cr) = rot.sin_cos();
+        for y in 0..VIS_H {
+            let dy = (y as f32 - cy) * inv_zoom;
+            for x in 0..VIS_W {
+                let dx = (x as f32 - cx) * inv_zoom;
+                let sx = (dx * cr - dy * sr + cx).round() as i32;
+                let sy = (dx * sr + dy * cr + cy).round() as i32;
+                let dst = y * VIS_W + x;
+                if sx >= 0 && sy >= 0 && (sx as usize) < VIS_W && (sy as usize) < VIS_H {
+                    let src = scratch[sy as usize * VIS_W + sx as usize];
+                    self.pixels[dst] = Color32::from_rgb(
+                        (f32::from(src.r()) * decay) as u8,
+                        (f32::from(src.g()) * decay) as u8,
+                        (f32::from(src.b()) * decay) as u8,
+                    );
+                } else {
+                    self.pixels[dst] = Color32::BLACK;
+                }
+            }
+        }
+    }
+
     /// Decay persistence buffer in place without zooming.
     fn decay_in_place(&mut self, decay: f32) {
         for p in &mut self.pixels {
@@ -397,10 +526,13 @@ impl PixelCanvas {
     }
 
     fn fill_rect(&mut self, x0: i32, y0: i32, w: i32, h: i32, c: Color32) {
-        let xs = x0.max(0) as usize;
-        let ys = y0.max(0) as usize;
+        let xs = x0.clamp(0, VIS_W as i32) as usize;
+        let ys = y0.clamp(0, VIS_H as i32) as usize;
         let xe = (x0 + w).clamp(0, VIS_W as i32) as usize;
         let ye = (y0 + h).clamp(0, VIS_H as i32) as usize;
+        if xs >= xe || ys >= ye {
+            return;
+        }
         for y in ys..ye {
             let row = y * VIS_W;
             self.pixels[row + xs..row + xe].fill(c);
@@ -435,6 +567,27 @@ fn hash_u32(mut x: u32) -> u32 {
 }
 
 #[inline]
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Color32 {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let c = v.clamp(0.0, 1.0) * s.clamp(0.0, 1.0);
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let m = v.clamp(0.0, 1.0) - c;
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    Color32::from_rgb(
+        ((r + m) * 255.0).clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).clamp(0.0, 255.0) as u8,
+    )
+}
+
+#[inline]
 fn brighten(rgb: [u8; 3], factor: f32) -> Color32 {
     Color32::from_rgb(
         (f32::from(rgb[0]) * factor).clamp(0.0, 255.0) as u8,
@@ -463,6 +616,7 @@ pub struct PixelMilkdropVisualizer {
     prev_canvas: PixelCanvas,
     out_pixels: Vec<Color32>,
     zoom_scratch: Vec<Color32>,
+    fire_heat: Vec<u8>,
 }
 
 impl Default for PixelMilkdropVisualizer {
@@ -491,6 +645,7 @@ impl PixelMilkdropVisualizer {
             prev_canvas: PixelCanvas::new(),
             out_pixels: vec![Color32::BLACK; VIS_W * VIS_H],
             zoom_scratch: Vec::with_capacity(VIS_W * VIS_H),
+            fire_heat: vec![0u8; VIS_W * VIS_H],
         }
     }
 
@@ -590,7 +745,27 @@ impl PixelMilkdropVisualizer {
             4 => self.draw_aurora_peaks(),
             5 => self.draw_prism_lattice(cover_colors),
             6 => self.draw_crt_oscilloscope(cover_colors),
-            _ => self.draw_cover_vinyl(cover_colors),
+            7 => self.draw_cover_vinyl(cover_colors),
+            8 => self.draw_cyber_rain(cover_colors),
+            9 => self.draw_lava_lamp(cover_colors),
+            10 => self.draw_black_hole(cover_colors),
+            11 => self.draw_plasma_vortex(cover_colors),
+            12 => self.draw_neon_torii(cover_colors),
+            13 => self.draw_dna_helix(cover_colors),
+            14 => self.draw_storm_front(),
+            15 => self.draw_julia_fractal(cover_colors),
+            16 => self.draw_cassette_deck(cover_colors),
+            17 => self.draw_pulsar_star(cover_colors),
+            18 => self.draw_magma_rift(),
+            19 => self.draw_abyssal_jelly(cover_colors),
+            20 => self.draw_wireframe_terrain(cover_colors),
+            21 => self.draw_hex_hive(cover_colors),
+            22 => self.draw_starfield_warp(cover_colors),
+            23 => self.draw_inferno_spectrum(),
+            24 => self.draw_laser_arena(cover_colors),
+            25 => self.draw_quantum_hourglass(cover_colors),
+            26 => self.draw_neon_spirograph(cover_colors),
+            _ => self.draw_arcade_invaders(cover_colors),
         }
     }
 
@@ -1271,30 +1446,30 @@ impl PixelMilkdropVisualizer {
         let accent = brighten(cover_colors[0], 1.5);
         let grid_col = Color32::from_rgb(16, 44, 34);
 
-        // 1. Subtle CRT graticule grid (dotted divisions).
-        for gx in (20..VIS_W).step_by(20) {
-            for gy in (4..VIS_H - 24).step_by(4) {
+        // 1. Full-screen CRT graticule grid (dotted divisions edge-to-edge).
+        for gx in (0..VIS_W).step_by(20) {
+            for gy in (0..VIS_H).step_by(4) {
                 self.curr_canvas
                     .blend_px(gx as i32, gy as i32, grid_col, 0.55);
             }
         }
-        for gy in (18..VIS_H - 24).step_by(18) {
-            for gx in (4..VIS_W).step_by(4) {
+        for gy in (0..VIS_H).step_by(18) {
+            for gx in (0..VIS_W).step_by(4) {
                 self.curr_canvas
                     .blend_px(gx as i32, gy as i32, grid_col, 0.55);
             }
         }
         // Center crosshair axis.
-        let mid_y = 54i32;
+        let mid_y = 56i32;
         for gx in (0..VIS_W as i32).step_by(2) {
             self.curr_canvas
                 .blend_px(gx, mid_y, Color32::from_rgb(26, 74, 56), 0.6);
         }
 
-        // 2. Real-time audio oscilloscope waveform trace with phosphor halo.
+        // 2. Real-time audio oscilloscope waveform trace spanning 0..VIS_W edge-to-edge.
         let mut prev = (0i32, mid_y);
         for i in 0..64 {
-            let x = (i as f32 / 63.0 * (VIS_W as f32 - 16.0) + 8.0).round() as i32;
+            let x = (i as f32 / 63.0 * (VIS_W as f32 - 1.0)).round() as i32;
             let amp = self.analysis.wave[i].clamp(-1.0, 1.0);
             let y = (mid_y as f32 - amp * 36.0).round() as i32;
             if i > 0 {
@@ -1340,22 +1515,22 @@ impl PixelMilkdropVisualizer {
         }
 
         // 4. Bottom 16-bar segmented LED spectrum readout with peak-hold pixels.
-        let base_y = VIS_H as i32 - 6;
+        let base_y = VIS_H as i32 - 3;
         for b in 0..16 {
-            let bx = 8 + (b as i32) * 14;
-            let level = (self.analysis.bands[b] * 22.0) as i32;
-            let peak = (self.analysis.peaks[b] * 22.0) as i32;
+            let bx = (b as i32) * 15 + 1;
+            let level = (self.analysis.bands[b] * 24.0) as i32;
+            let peak = (self.analysis.peaks[b] * 24.0) as i32;
             for seg in (0..level).step_by(2) {
-                let c = if seg > 15 {
+                let c = if seg > 16 {
                     Color32::from_rgb(255, 96, 120)
                 } else {
                     phosphor
                 };
-                self.curr_canvas.fill_rect(bx, base_y - seg, 10, 1, c);
+                self.curr_canvas.fill_rect(bx, base_y - seg, 13, 1, c);
             }
             if peak > 1 {
                 self.curr_canvas
-                    .fill_rect(bx, base_y - peak, 10, 1, phosphor_core);
+                    .fill_rect(bx, base_y - peak, 13, 1, phosphor_core);
             }
         }
     }
@@ -1459,6 +1634,1103 @@ impl PixelMilkdropVisualizer {
             }
         }
     }
+
+    /// Preset 8: Cyber Rain — Neon digital rain columns with FFT-driven drop speed & ripples.
+    fn draw_cyber_rain(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas.decay_in_place(0.84);
+        let accent = brighten(cover_colors[0], 1.25);
+        let cols = 48usize;
+        for c in 0..cols {
+            let h = hash_u32(c as u32 * 313 + 17);
+            let band = self.analysis.bands[c % 16];
+            let speed = 22.0 + (h % 28) as f32 + band * 52.0 + self.analysis.beat * 20.0;
+            let phase = (h >> 8) as f32 * 0.07;
+            let head_y = ((self.time * speed + phase) % (VIS_H as f32 + 28.0)) as i32 - 14;
+            let x = (c * 5 + 2) as i32;
+            let tail_len = (10 + (band * 24.0) as i32).min(36);
+            for k in 0..tail_len {
+                let py = head_y - k * 2;
+                if py < 0 || py >= VIS_H as i32 {
+                    continue;
+                }
+                let fade = 1.0 - k as f32 / tail_len as f32;
+                let col = if k == 0 {
+                    Color32::from_rgb(230, 255, 240)
+                } else {
+                    lerp_color(Color32::from_rgb(0, 60, 28), accent, fade)
+                };
+                // Pixel glyph motif (2x1 or 3x1 changing periodically).
+                let glyph = hash_u32((c as u32 * 91) ^ ((py as u32 / 2) * 37) ^ (self.time as u32));
+                self.curr_canvas.put(x, py, col);
+                if (glyph & 1) == 0 {
+                    self.curr_canvas.put(x + 1, py, col);
+                }
+                if (glyph & 4) == 0 && k < 6 {
+                    self.curr_canvas.put(x - 1, py, col);
+                }
+            }
+            // Splash ripple at floor when drop hits bottom.
+            if head_y >= VIS_H as i32 - 6 && head_y <= VIS_H as i32 + 6 {
+                let rad = (head_y - (VIS_H as i32 - 6)).clamp(1, 8);
+                let splash = lerp_color(accent, Color32::WHITE, 0.45);
+                self.curr_canvas.put(x - rad, VIS_H as i32 - 3, splash);
+                self.curr_canvas.put(x + rad, VIS_H as i32 - 3, splash);
+            }
+        }
+        // Subtle glowing horizon floor bar.
+        let floor_h = 3 + (self.analysis.bass * 4.0) as i32;
+        for b in 0..16 {
+            let bw = VIS_W as i32 / 16;
+            let h = (self.analysis.bands[b] * 14.0) as i32 + floor_h;
+            let col = lerp_color(
+                Color32::from_rgb(0, 120, 70),
+                accent,
+                self.analysis.bands[b],
+            );
+            self.curr_canvas
+                .fill_rect(b as i32 * bw + 1, VIS_H as i32 - h, bw - 2, h, col);
+        }
+    }
+
+    /// Preset 9: Lava Lamp — 5 organic Bayer-dithered metaballs rising in warm fluid.
+    fn draw_lava_lamp(&mut self, cover_colors: [[u8; 3]; 2]) {
+        let t = self.time;
+        let bass = self.analysis.bass;
+        let beat = self.analysis.beat;
+        let c_bg_top = Color32::from_rgb(18, 6, 32);
+        let c_bg_bot = Color32::from_rgb(56, 12, 42);
+        let c_wax_outer = brighten(cover_colors[0], 1.15);
+        let c_wax_inner = Color32::from_rgb(255, 224, 110);
+
+        let mut blobs = [(0.0_f32, 0.0_f32, 0.0_f32); 6];
+        for (i, slot) in blobs.iter_mut().enumerate() {
+            let fi = i as f32;
+            let bx = VIS_W as f32 * (0.20 + 0.12 * fi)
+                + (t * (0.55 + fi * 0.13) + fi * 1.9).sin() * 28.0;
+            let by = VIS_H as f32 * 0.5 + (t * (0.42 + fi * 0.11) + fi * 2.3).cos() * 44.0;
+            let br = 16.0
+                + (i % 3) as f32 * 5.0
+                + self.analysis.bands[i * 2] * 12.0
+                + bass * 8.0
+                + beat * 5.0;
+            *slot = (bx, by, br * br);
+        }
+
+        for y in 0..VIS_H {
+            let fy = y as f32;
+            let bg = bayer_pick(0, y, fy / VIS_H as f32, c_bg_top, c_bg_bot);
+            let row = y * VIS_W;
+            for x in 0..VIS_W {
+                let fx = x as f32;
+                let mut field = 0.0_f32;
+                for &(bx, by, r2) in &blobs {
+                    let dx = fx - bx;
+                    let dy = fy - by;
+                    field += r2 / (dx * dx + dy * dy + 18.0);
+                }
+                let col = if field > 1.55 {
+                    bayer_pick(
+                        x,
+                        y,
+                        ((field - 1.55) * 0.9).min(1.0),
+                        c_wax_outer,
+                        c_wax_inner,
+                    )
+                } else if field > 0.95 {
+                    bayer_pick(x, y, (field - 0.95) / 0.60, bg, c_wax_outer)
+                } else {
+                    bayer_pick(x, y, fy / VIS_H as f32, c_bg_top, c_bg_bot)
+                };
+                self.curr_canvas.pixels[row + x] = col;
+            }
+        }
+    }
+
+    /// Preset 10: Black Hole — Relativistic accretion disk, gravitational lensing ring, orbiting stars.
+    fn draw_black_hole(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas.clear(Color32::from_rgb(5, 4, 12));
+        let cx = VIS_W as f32 * 0.5;
+        let cy = VIS_H as f32 * 0.5;
+        let eh_r = 16.0 + self.analysis.bass * 6.0 + self.analysis.beat * 4.0;
+        let hot = Color32::from_rgb(255, 240, 190);
+        let mid_c = Color32::from_rgb(255, 118, 36);
+        let cool = brighten(cover_colors[0], 1.1);
+
+        // Background lensed stars.
+        for i in 0..70u32 {
+            let h = hash_u32(i * 157 + 9);
+            let ang =
+                (h & 1023) as f32 / 1024.0 * TAU + self.time * (0.04 + (h % 5) as f32 * 0.015);
+            let rad = 32.0 + ((h >> 10) % 95) as f32;
+            let sx = (cx + ang.cos() * rad * 1.35) as i32;
+            let sy = (cy + ang.sin() * rad * 0.85) as i32;
+            let v = (140.0 + self.analysis.treble * 115.0).min(255.0) as u8;
+            self.curr_canvas.put(sx, sy, Color32::from_rgb(v, v, 255));
+        }
+
+        // Photon ring + warped vertical halo (gravitational lensing).
+        for y in 0..VIS_H {
+            let dy = y as f32 - cy;
+            let row = y * VIS_W;
+            for x in 0..VIS_W {
+                let dx = x as f32 - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                // Thin tilted equatorial accretion disk.
+                let disk_y = dy * 3.4 - dx * 0.35;
+                let disk_r = (dx * dx + disk_y * disk_y).sqrt();
+                let disk_ang = disk_y.atan2(dx) + self.time * (2.0 + self.analysis.mid * 2.5);
+                let doppler = 0.65 + 0.35 * (dx / (dist + 8.0));
+                if dist < eh_r {
+                    self.curr_canvas.pixels[row + x] = Color32::BLACK;
+                } else if (dist - eh_r).abs() < 3.5 + self.analysis.beat * 2.0 {
+                    let t = 1.0 - (dist - eh_r).abs() / (3.5 + self.analysis.beat * 2.0);
+                    self.curr_canvas.pixels[row + x] = bayer_pick(x, y, t, mid_c, hot);
+                } else if disk_r > eh_r * 1.05 && disk_r < 84.0 + self.analysis.bass * 18.0 {
+                    let swirl = 0.5 + 0.5 * (disk_ang * 3.0 - disk_r * 0.16).sin();
+                    let band_i = ((disk_r - eh_r) * 0.25) as usize % 16;
+                    let energy = ((1.0 - (disk_r - eh_r) / 86.0) * (0.55 + swirl * 0.45) * doppler
+                        + self.analysis.bands[band_i] * 0.35)
+                        .clamp(0.0, 1.0);
+                    if energy > 0.16 {
+                        let c = if energy > 0.68 {
+                            bayer_pick(x, y, (energy - 0.68) / 0.32, mid_c, hot)
+                        } else {
+                            bayer_pick(x, y, energy / 0.68, cool, mid_c)
+                        };
+                        self.curr_canvas.pixels[row + x] = c;
+                    }
+                }
+            }
+        }
+        // Beat gravitational shockwave ring.
+        for &pr in &self.pulse_rings {
+            if pr >= 0.0 {
+                let rad = eh_r + pr * 78.0;
+                for s in 0..64 {
+                    let a = s as f32 / 64.0 * TAU;
+                    let px = (cx + a.cos() * rad) as i32;
+                    let py = (cy + a.sin() * rad) as i32;
+                    self.curr_canvas.add_px(px, py, 90, 50, 110);
+                }
+            }
+        }
+    }
+
+    /// Preset 11: Plasma Vortex — True MilkDrop swirl-zoom feedback fed by dual spiral emitters.
+    fn draw_plasma_vortex(&mut self, cover_colors: [[u8; 3]; 2]) {
+        let zoom = 1.035 + self.analysis.bass * 0.05 + self.analysis.beat * 0.04;
+        let rot = 0.045 + self.analysis.mid * 0.06 - self.analysis.treble * 0.025;
+        self.curr_canvas
+            .decay_and_swirl(&mut self.zoom_scratch, 0.89, zoom, rot);
+
+        let cx = VIS_W as f32 * 0.5;
+        let cy = VIS_H as f32 * 0.5;
+        let c1 = brighten(cover_colors[0], 1.35);
+        let c2 = hsv_to_rgb((self.time * 0.12) % 1.0, 0.9, 1.0);
+
+        for arm in 0..4 {
+            let base_a = self.time * 2.2 + arm as f32 * (TAU / 4.0);
+            let mut prev: Option<(i32, i32)> = None;
+            for step in 0..24 {
+                let f = step as f32 / 24.0;
+                let w = self.analysis.wave[(step * 2 + arm * 8) % 64];
+                let r = 8.0 + f * (50.0 + self.analysis.bass * 18.0) + w * 14.0;
+                let a = base_a + f * 3.4;
+                let px = (cx + a.cos() * r) as i32;
+                let py = (cy + a.sin() * r * 0.82) as i32;
+                if let Some((ox, oy)) = prev {
+                    let col = if arm % 2 == 0 { c1 } else { c2 };
+                    self.curr_canvas.line(ox, oy, px, py, col, true);
+                }
+                prev = Some((px, py));
+            }
+        }
+    }
+
+    /// Preset 12: Neon Torii — Crimson/cyan Japanese torii gate, giant beat moon, water reflection & sakura.
+    fn draw_neon_torii(&mut self, cover_colors: [[u8; 3]; 2]) {
+        let water_y = 92usize;
+        let sky_top = Color32::from_rgb(10, 8, 26);
+        let sky_bot = Color32::from_rgb(54, 14, 48);
+        for y in 0..water_y {
+            let t = y as f32 / water_y as f32;
+            let row = y * VIS_W;
+            for x in 0..VIS_W {
+                self.curr_canvas.pixels[row + x] = bayer_pick(x, y, t, sky_top, sky_bot);
+            }
+        }
+        // Giant pulsing moon behind torii.
+        let mx = 120i32;
+        let my = 46i32;
+        let mr = 24.0 + self.analysis.bass * 7.0 + self.analysis.beat * 5.0;
+        let moon_c = lerp_color(
+            Color32::from_rgb(255, 72, 108),
+            brighten(cover_colors[0], 1.3),
+            0.35,
+        );
+        for py in (my - 36).max(0)..(my + 36).min(water_y as i32) {
+            for px in (mx - 36).max(0)..(mx + 36).min(VIS_W as i32) {
+                let d = ((px - mx) as f32).hypot((py - my) as f32);
+                if d < mr {
+                    let shade = 1.0 - (d / mr).powf(2.0);
+                    self.curr_canvas.put(
+                        px,
+                        py,
+                        bayer_pick(
+                            px as usize,
+                            py as usize,
+                            shade,
+                            moon_c,
+                            Color32::from_rgb(255, 224, 210),
+                        ),
+                    );
+                }
+            }
+        }
+        // Iconic Torii gate silhouette with neon crimson trim.
+        let gate = Color32::from_rgb(22, 10, 22);
+        let neon = Color32::from_rgb(255, 42, 92);
+        let cyan = Color32::from_rgb(48, 240, 255);
+        self.curr_canvas.fill_rect(76, 36, 88, 6, gate);
+        self.curr_canvas.fill_rect(74, 34, 92, 3, neon);
+        self.curr_canvas.fill_rect(84, 48, 72, 4, gate);
+        self.curr_canvas.fill_rect(84, 48, 72, 1, cyan);
+        self.curr_canvas.fill_rect(92, 40, 8, 52, gate);
+        self.curr_canvas.fill_rect(140, 40, 8, 52, gate);
+        self.curr_canvas.fill_rect(117, 40, 6, 10, neon);
+        // Rippled water reflection below water_y.
+        for y in water_y..VIS_H {
+            let dy = (y - water_y) as f32;
+            let src_y =
+                (water_y as i32 - 1 - (dy * 1.1) as i32).clamp(0, water_y as i32 - 1) as usize;
+            let ripple =
+                ((dy * 0.55 - self.time * 4.2).sin() * (2.0 + self.analysis.bass * 4.0)) as i32;
+            let row = y * VIS_W;
+            let src_row = src_y * VIS_W;
+            for x in 0..VIS_W {
+                let sx = (x as i32 + ripple).clamp(0, VIS_W as i32 - 1) as usize;
+                let s = self.curr_canvas.pixels[src_row + sx];
+                self.curr_canvas.pixels[row + x] =
+                    Color32::from_rgb(s.r() / 2, s.g() / 2, (s.b() / 2).saturating_add(16));
+            }
+        }
+        // Falling sakura petals carried by treble breeze.
+        for i in 0..32u32 {
+            let h = hash_u32(i * 211 + 5);
+            let px = ((h % VIS_W as u32) as f32
+                + self.time * (18.0 + self.analysis.treble * 24.0)
+                + (self.time * 2.0 + i as f32).sin() * 8.0) as i32
+                % VIS_W as i32;
+            let py = (((h >> 9) % VIS_H as u32) as f32 + self.time * (12.0 + (h % 7) as f32))
+                as i32
+                % VIS_H as i32;
+            let c = if i % 3 == 0 {
+                Color32::from_rgb(255, 190, 220)
+            } else {
+                Color32::from_rgb(255, 120, 175)
+            };
+            self.curr_canvas.put(px, py, c);
+            self.curr_canvas.put(px + 1, py, c);
+        }
+    }
+
+    /// Preset 13: DNA Helix — Rotating 3D double helix with FFT base-pair rungs.
+    fn draw_dna_helix(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas.clear(Color32::from_rgb(6, 10, 22));
+        let c_a = Color32::from_rgb(56, 232, 255);
+        let c_b = brighten(cover_colors[0], 1.3);
+        let cy = VIS_H as f32 * 0.5;
+        let twist_speed = self.time * (2.2 + self.analysis.mid * 1.8);
+        let amp = 32.0 + self.analysis.bass * 16.0 + self.analysis.beat * 8.0;
+
+        let mut prev_a: Option<(i32, i32)> = None;
+        let mut prev_b: Option<(i32, i32)> = None;
+        for i in 0..37 {
+            let x = -4 + i as i32 * 7;
+            let ph = i as f32 * 0.34 - twist_speed;
+            let s = ph.sin();
+            let c = ph.cos();
+            let band = self.analysis.bands[i % 16];
+            let ya = (cy + s * (amp + band * 12.0)) as i32;
+            let yb = (cy - s * (amp + band * 12.0)) as i32;
+
+            // Base-pair rung connecting strand A and strand B.
+            let rung_col = lerp_color(
+                Color32::from_rgb(40, 70, 120),
+                Color32::WHITE,
+                (band * 0.7 + self.analysis.beat * 0.5).clamp(0.0, 1.0),
+            );
+            if c.abs() > 0.15 {
+                self.curr_canvas.line(x, ya, x, yb, rung_col, false);
+            }
+            if let Some((ox, oy)) = prev_a {
+                self.curr_canvas.line(ox, oy, x, ya, c_a, true);
+            }
+            if let Some((ox, oy)) = prev_b {
+                self.curr_canvas.line(ox, oy, x, yb, c_b, true);
+            }
+            // Glowing nucleotide nodes sized by depth (cos).
+            let r_a = if c > 0.0 { 2 } else { 1 };
+            let r_b = if c < 0.0 { 2 } else { 1 };
+            self.curr_canvas
+                .fill_rect(x - r_a, ya - r_a, r_a * 2 + 1, r_a * 2 + 1, c_a);
+            self.curr_canvas
+                .fill_rect(x - r_b, yb - r_b, r_b * 2 + 1, r_b * 2 + 1, c_b);
+            prev_a = Some((x, ya));
+            prev_b = Some((x, yb));
+        }
+    }
+
+    /// Preset 14: Storm Front — Jagged lightning bolts, storm clouds, and rain over dark sea.
+    fn draw_storm_front(&mut self) {
+        let flash = (self.analysis.beat * 0.85 + self.analysis.bass * 0.35).clamp(0.0, 1.0);
+        let sky_top = lerp_color(
+            Color32::from_rgb(8, 10, 22),
+            Color32::from_rgb(90, 110, 175),
+            flash * 0.7,
+        );
+        let sky_bot = lerp_color(
+            Color32::from_rgb(20, 26, 46),
+            Color32::from_rgb(130, 150, 210),
+            flash * 0.5,
+        );
+        let sea_y = 104usize;
+        for y in 0..sea_y {
+            let t = y as f32 / sea_y as f32;
+            let row = y * VIS_W;
+            for x in 0..VIS_W {
+                self.curr_canvas.pixels[row + x] = bayer_pick(x, y, t, sky_top, sky_bot);
+            }
+        }
+        // Dark churning storm cloud deck at top.
+        for x in 0..VIS_W {
+            let cloud_h = 22.0
+                + ((x as f32 * 0.06 + self.time * 0.5).sin() * 7.0)
+                + ((x as f32 * 0.14 - self.time * 0.8).cos() * 4.0);
+            for y in 0..(cloud_h as usize).min(sea_y) {
+                self.curr_canvas.pixels[y * VIS_W + x] = Color32::from_rgb(14, 16, 28);
+            }
+        }
+        // Lightning bolt(s) striking from clouds to sea.
+        let bolt_count = if self.analysis.beat > 0.35 { 2 } else { 1 };
+        let seed_frame = (self.time * 12.0) as u32;
+        for b in 0..bolt_count {
+            let mut bx = 48 + (hash_u32(seed_frame * 37 + b * 97) % 144) as i32;
+            let mut by = 18i32;
+            let bolt_c = if b == 0 {
+                Color32::from_rgb(225, 242, 255)
+            } else {
+                Color32::from_rgb(145, 200, 255)
+            };
+            for seg in 0..10 {
+                let jitter = ((hash_u32(seed_frame * 131 + seg * 19 + b * 53) % 21) as i32) - 10;
+                let nx = (bx + jitter).clamp(8, VIS_W as i32 - 8);
+                let ny = (by + 9).min(sea_y as i32);
+                self.curr_canvas.line(bx, by, nx, ny, bolt_c, true);
+                if seg == 3 || seg == 6 {
+                    self.curr_canvas.line(
+                        nx,
+                        ny,
+                        nx + jitter * 2,
+                        (ny + 14).min(sea_y as i32),
+                        Color32::from_rgb(110, 165, 240),
+                        true,
+                    );
+                }
+                bx = nx;
+                by = ny;
+            }
+        }
+        // Slanted pixel rain streaks.
+        for i in 0..64u32 {
+            let h = hash_u32(i * 73 + 3);
+            let rx =
+                ((h % VIS_W as u32) as i32 - (self.time * 90.0) as i32).rem_euclid(VIS_W as i32);
+            let ry = (((h >> 9) % sea_y as u32) as i32 + (self.time * 180.0) as i32)
+                .rem_euclid(sea_y as i32);
+            self.curr_canvas.line(
+                rx,
+                ry,
+                rx - 2,
+                ry + 5,
+                Color32::from_rgb(70, 95, 130),
+                false,
+            );
+        }
+        // Dark sea with spectrum waves.
+        for x in 0..VIS_W {
+            let band = self.analysis.bands[(x * 16) / VIS_W];
+            let wy = sea_y as i32
+                - (band * 10.0) as i32
+                - ((x as f32 * 0.12 + self.time * 4.0).sin() * 2.5) as i32;
+            for y in wy.max(0) as usize..VIS_H {
+                let c = if y == wy.max(0) as usize {
+                    Color32::from_rgb(120, 165, 220)
+                } else {
+                    Color32::from_rgb(8, 14, 28)
+                };
+                self.curr_canvas.pixels[y * VIS_W + x] = c;
+            }
+        }
+    }
+
+    /// Preset 15: Julia Fractal — Animated escape-time Julia set dancing to bass & mid.
+    fn draw_julia_fractal(&mut self, cover_colors: [[u8; 3]; 2]) {
+        let t = self.time * 0.55;
+        let cr = -0.74 + 0.16 * t.cos() + self.analysis.bass * 0.08;
+        let ci = 0.18 + 0.16 * (t * 1.3).sin() + self.analysis.mid * 0.07;
+        let zoom = 1.35 + self.analysis.beat * 0.18;
+        let accent = brighten(cover_colors[0], 1.2);
+        let max_iter = 18u32;
+
+        for y in 0..VIS_H {
+            let zy0 = (y as f32 / VIS_H as f32 - 0.5) * 2.1 / zoom;
+            let row = y * VIS_W;
+            for x in 0..VIS_W {
+                let zx0 = (x as f32 / VIS_W as f32 - 0.5) * 3.7 / zoom;
+                let mut zx = zx0;
+                let mut zy = zy0;
+                let mut it = 0u32;
+                while it < max_iter {
+                    let x2 = zx * zx;
+                    let y2 = zy * zy;
+                    if x2 + y2 > 4.0 {
+                        break;
+                    }
+                    zy = 2.0 * zx * zy + ci;
+                    zx = x2 - y2 + cr;
+                    it += 1;
+                }
+                let col = if it == max_iter {
+                    Color32::from_rgb(6, 4, 14)
+                } else {
+                    let f = it as f32 / max_iter as f32;
+                    let hue = (f * 0.85 + self.time * 0.08 + self.analysis.treble * 0.15) % 1.0;
+                    let c = hsv_to_rgb(hue, 0.88, (0.35 + f * 0.75).min(1.0));
+                    bayer_pick(x, y, f, lerp_color(c, accent, 0.25), c)
+                };
+                self.curr_canvas.pixels[row + x] = col;
+            }
+        }
+    }
+
+    /// Preset 16: Cassette Deck — Retro pixel audio cassette with spinning reels & dual VU meters.
+    fn draw_cassette_deck(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas.clear(Color32::from_rgb(14, 12, 20));
+        let accent = brighten(cover_colors[0], 1.2);
+        // Cassette shell body.
+        self.curr_canvas
+            .fill_rect(28, 18, 184, 98, Color32::from_rgb(36, 38, 48));
+        self.curr_canvas
+            .fill_rect(32, 22, 176, 90, Color32::from_rgb(24, 26, 34));
+        // Colored label strip.
+        self.curr_canvas.fill_rect(38, 26, 164, 18, accent);
+        self.curr_canvas
+            .fill_rect(38, 44, 164, 4, Color32::from_rgb(240, 235, 220));
+        // Tape window.
+        self.curr_canvas
+            .fill_rect(54, 52, 132, 34, Color32::from_rgb(12, 14, 18));
+
+        // Two spinning tape reels (left & right).
+        let reel_ang = self.time * (3.0 + self.analysis.bass * 4.5 + self.analysis.beat * 3.0);
+        for &rx in &[84i32, 156i32] {
+            let ry = 69i32;
+            for py in (ry - 13)..=(ry + 13) {
+                for px in (rx - 13)..=(rx + 13) {
+                    let d = ((px - rx) as f32).hypot((py - ry) as f32);
+                    if d < 12.5 && d > 5.5 {
+                        self.curr_canvas.put(px, py, Color32::from_rgb(72, 54, 42));
+                    } else if d <= 5.5 && d > 2.2 {
+                        self.curr_canvas
+                            .put(px, py, Color32::from_rgb(220, 220, 230));
+                    }
+                }
+            }
+            for spoke in 0..3 {
+                let a = reel_ang + spoke as f32 * (TAU / 3.0);
+                self.curr_canvas.line(
+                    rx,
+                    ry,
+                    rx + (a.cos() * 11.0) as i32,
+                    ry + (a.sin() * 11.0) as i32,
+                    Color32::WHITE,
+                    false,
+                );
+            }
+        }
+        // Live stereo waveform between the two reels.
+        let mut prev: Option<(i32, i32)> = None;
+        for i in 0..32 {
+            let wx = 100 + (i as i32 * 40) / 31;
+            let wy = 69 + (self.analysis.wave[i * 2] * 14.0) as i32;
+            if let Some((ox, oy)) = prev {
+                self.curr_canvas
+                    .line(ox, oy, wx, wy, Color32::from_rgb(90, 255, 165), true);
+            }
+            prev = Some((wx, wy));
+        }
+        // Dual LED VU-meter bars at bottom of deck.
+        let vu_l =
+            ((self.analysis.bass * 0.7 + self.analysis.mid * 0.5) * 16.0).clamp(0.0, 16.0) as i32;
+        let vu_r = ((self.analysis.treble * 0.6 + self.analysis.energy * 0.8) * 16.0)
+            .clamp(0.0, 16.0) as i32;
+        for seg in 0..16 {
+            let col = if seg >= 13 {
+                Color32::from_rgb(255, 58, 58)
+            } else if seg >= 9 {
+                Color32::from_rgb(255, 208, 48)
+            } else {
+                Color32::from_rgb(48, 235, 125)
+            };
+            let off = Color32::from_rgb(36, 38, 44);
+            self.curr_canvas
+                .fill_rect(42 + seg * 10, 94, 8, 5, if seg < vu_l { col } else { off });
+            self.curr_canvas.fill_rect(
+                42 + seg * 10,
+                102,
+                8,
+                5,
+                if seg < vu_r { col } else { off },
+            );
+        }
+    }
+
+    /// Preset 17: Pulsar Star — Spinning neutron star with twin lighthouse beams & dipole field arcs.
+    fn draw_pulsar_star(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas.decay_in_place(0.82);
+        let cx = VIS_W as f32 * 0.5;
+        let cy = VIS_H as f32 * 0.5;
+        let spin = self.time * (2.6 + self.analysis.bass * 2.2);
+        let beam_c = lerp_color(
+            Color32::from_rgb(80, 220, 255),
+            brighten(cover_colors[0], 1.3),
+            0.35,
+        );
+
+        // Twin relativistic lighthouse beams.
+        let spread = 0.14 + self.analysis.beat * 0.16;
+        for dir in [-1.0_f32, 1.0_f32] {
+            let base = spin + if dir > 0.0 { 0.0 } else { PI };
+            for ray in -4..=4 {
+                let a = base + ray as f32 * (spread * 0.25);
+                let len = 180.0;
+                let ex = (cx + a.cos() * len) as i32;
+                let ey = (cy + a.sin() * len) as i32;
+                let c = if ray == 0 { Color32::WHITE } else { beam_c };
+                self.curr_canvas.line(cx as i32, cy as i32, ex, ey, c, true);
+            }
+        }
+        // Magnetic dipole field loops.
+        for side in [-1.0_f32, 1.0_f32] {
+            for loop_i in 1..=3 {
+                let rad = 14.0 * loop_i as f32 + self.analysis.mid * 10.0;
+                let mut prev: Option<(i32, i32)> = None;
+                for s in 0..24 {
+                    let a = s as f32 / 23.0 * TAU;
+                    let lx = a.cos() * rad * 0.8 + side * rad * 0.7;
+                    let ly = a.sin() * rad;
+                    let (sr, cr) = (spin + 0.5).sin_cos();
+                    let px = (cx + lx * cr - ly * sr) as i32;
+                    let py = (cy + lx * sr + ly * cr) as i32;
+                    if let Some((ox, oy)) = prev {
+                        self.curr_canvas
+                            .line(ox, oy, px, py, Color32::from_rgb(95, 70, 180), true);
+                    }
+                    prev = Some((px, py));
+                }
+            }
+        }
+        // Blazing neutron core.
+        let core_r = 7.0 + self.analysis.beat * 5.0;
+        for py in (cy as i32 - 14)..=(cy as i32 + 14) {
+            for px in (cx as i32 - 14)..=(cx as i32 + 14) {
+                let d = ((px as f32 - cx).hypot(py as f32 - cy)) / core_r;
+                if d < 1.0 {
+                    self.curr_canvas
+                        .put(px, py, lerp_color(Color32::WHITE, beam_c, d));
+                }
+            }
+        }
+    }
+
+    /// Preset 18: Magma Rift — Cracked obsidian plates over incandescent flowing lava.
+    fn draw_magma_rift(&mut self) {
+        let t = self.time;
+        let heat_boost = self.analysis.bass * 0.55 + self.analysis.beat * 0.45;
+        let rock = Color32::from_rgb(16, 12, 16);
+        let red = Color32::from_rgb(190, 28, 12);
+        let orange = Color32::from_rgb(255, 132, 24);
+        let gold = Color32::from_rgb(255, 244, 175);
+
+        for y in 0..VIS_H {
+            let fy = y as f32 * 0.055;
+            let row = y * VIS_W;
+            for x in 0..VIS_W {
+                let fx = x as f32 * 0.045;
+                let v1 = (fx + t * 0.35 + (fy * 1.4).sin()).sin();
+                let v2 = (fy - t * 0.25 + (fx * 1.3).cos()).cos();
+                let crack = (v1 + v2).abs();
+                let threshold = 0.28 + heat_boost * 0.26;
+                let col = if crack < threshold {
+                    let glow = (1.0 - crack / threshold).clamp(0.0, 1.0);
+                    if glow > 0.72 {
+                        bayer_pick(x, y, (glow - 0.72) / 0.28, orange, gold)
+                    } else if glow > 0.35 {
+                        bayer_pick(x, y, (glow - 0.35) / 0.37, red, orange)
+                    } else {
+                        bayer_pick(x, y, glow / 0.35, rock, red)
+                    }
+                } else {
+                    rock
+                };
+                self.curr_canvas.pixels[row + x] = col;
+            }
+        }
+        // Rising glowing embers.
+        for i in 0..28u32 {
+            let h = hash_u32(i * 193 + 11);
+            let ex = ((h % VIS_W as u32) as f32 + (t * 2.5 + i as f32).sin() * 6.0) as i32;
+            let ey = (VIS_H as i32 - 1)
+                - (((h >> 9) % VIS_H as u32) as i32
+                    + (t * (28.0 + self.analysis.treble * 36.0)) as i32)
+                    % VIS_H as i32;
+            self.curr_canvas.add_px(ex, ey, 255, 180, 60);
+        }
+    }
+
+    /// Preset 19: Abyssal Jelly — Bioluminescent deep-sea jellyfish pulsing on bass with waveform tentacles.
+    fn draw_abyssal_jelly(&mut self, cover_colors: [[u8; 3]; 2]) {
+        let top = Color32::from_rgb(3, 8, 24);
+        let bot = Color32::from_rgb(6, 26, 52);
+        for y in 0..VIS_H {
+            let row = y * VIS_W;
+            let t = y as f32 / VIS_H as f32;
+            for x in 0..VIS_W {
+                self.curr_canvas.pixels[row + x] = bayer_pick(x, y, t, top, bot);
+            }
+        }
+        let cx = VIS_W as f32 * 0.5 + (self.time * 0.7).sin() * 24.0;
+        let cy = 48.0 + (self.time * 1.3).sin() * 8.0 - self.analysis.beat * 10.0;
+        let bell_w = 26.0 + self.analysis.bass * 12.0;
+        let bell_h = 18.0 - self.analysis.bass * 4.0 + self.analysis.beat * 4.0;
+        let glow_c = lerp_color(
+            Color32::from_rgb(64, 240, 255),
+            brighten(cover_colors[0], 1.35),
+            0.45,
+        );
+        let core_c = Color32::from_rgb(230, 255, 255);
+
+        // 8 sinuous waveform-modulated tentacles.
+        for t_i in 0..8 {
+            let tx0 = cx + (t_i as f32 - 3.5) * (bell_w * 0.22);
+            let mut prev = (tx0 as i32, (cy + 4.0) as i32);
+            for seg in 1..20 {
+                let f = seg as f32 / 19.0;
+                let w = self.analysis.wave[(seg * 3 + t_i * 5) % 64];
+                let nx = tx0
+                    + (self.time * 3.2 - f * 4.5 + t_i as f32 * 0.7).sin() * (6.0 + f * 10.0)
+                    + w * 8.0;
+                let ny = cy + 4.0 + f * 68.0;
+                let c = lerp_color(glow_c, Color32::from_rgb(120, 40, 220), f);
+                self.curr_canvas
+                    .line(prev.0, prev.1, nx as i32, ny as i32, c, true);
+                prev = (nx as i32, ny as i32);
+            }
+        }
+        // Translucent glowing bell dome.
+        for py in (cy as i32 - 28).max(0)..=(cy as i32 + 6).min(VIS_H as i32 - 1) {
+            for px in (cx as i32 - 42).max(0)..=(cx as i32 + 42).min(VIS_W as i32 - 1) {
+                let nx = (px as f32 - cx) / bell_w.max(8.0);
+                let ny = (py as f32 - cy) / bell_h.max(8.0);
+                let d = nx * nx + ny * ny;
+                if d < 1.0 && ny <= 0.25 {
+                    let shade = (1.0 - d).sqrt();
+                    let col = bayer_pick(px as usize, py as usize, shade, glow_c, core_c);
+                    self.curr_canvas.blend_px(px, py, col, 0.78);
+                }
+            }
+        }
+        // Rising bioluminescent bubbles.
+        for i in 0..24u32 {
+            let h = hash_u32(i * 107 + 19);
+            let bx = (h % VIS_W as u32) as i32;
+            let by = (VIS_H as i32 - 1)
+                - (((h >> 8) % VIS_H as u32) as i32
+                    + (self.time * (16.0 + (h % 14) as f32)) as i32)
+                    % VIS_H as i32;
+            self.curr_canvas.add_px(bx, by, 60, 175, 220);
+        }
+    }
+
+    /// Preset 20: Wireframe Terrain — 3D flying radar mountain landscape lifted by the 16-band FFT.
+    fn draw_wireframe_terrain(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas.clear(Color32::from_rgb(6, 8, 18));
+        let line_c = lerp_color(
+            Color32::from_rgb(48, 255, 195),
+            brighten(cover_colors[0], 1.25),
+            0.35,
+        );
+        let hi_c = Color32::from_rgb(255, 92, 195);
+        let rows = 14usize;
+        let cols = 16usize;
+
+        for r in (0..rows).rev() {
+            let z = (r as f32 + 1.0 - self.grid_scroll).max(0.35);
+            let inv_z = 1.0 / (z * 0.42 + 0.55);
+            let base_y = 26.0 + inv_z * 96.0;
+            let row_col = lerp_color(
+                Color32::from_rgb(24, 52, 84),
+                line_c,
+                (inv_z * 0.9).clamp(0.0, 1.0),
+            );
+            let mut prev: Option<(i32, i32)> = None;
+            for c in 0..cols {
+                let nx = (c as f32 / (cols - 1) as f32 - 0.5) * 2.8;
+                let sx = (VIS_W as f32 * 0.5 + nx * inv_z * 215.0) as i32;
+                let ridge = (nx * 4.0).abs().min(1.0);
+                let band = self.analysis.bands[(c + r) % 16];
+                let h = (band * 36.0 * (0.4 + ridge * 0.8)
+                    + (c as f32 * 0.8 + r as f32 * 0.5 - self.time * 2.0)
+                        .sin()
+                        .abs()
+                        * 8.0)
+                    * inv_z;
+                let sy = (base_y - h).clamp(6.0, VIS_H as f32 - 2.0) as i32;
+                if let Some((ox, oy)) = prev {
+                    let seg_c = if band > 0.55 { hi_c } else { row_col };
+                    self.curr_canvas.line(ox, oy, sx, sy, seg_c, true);
+                }
+                prev = Some((sx, sy));
+            }
+        }
+    }
+
+    /// Preset 21: Hex Hive — Crisp pixel honeycomb lighting up with beat shockwaves.
+    fn draw_hex_hive(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas.clear(Color32::from_rgb(8, 10, 18));
+        let accent = brighten(cover_colors[0], 1.3);
+        let cx = VIS_W as f32 * 0.5;
+        let cy = VIS_H as f32 * 0.5;
+        let hex_w = 18i32;
+        let hex_h = 15i32;
+
+        for row in 0..11 {
+            for col_i in 0..16 {
+                let hx = col_i * hex_w + if row % 2 == 1 { hex_w / 2 } else { 0 } - 6;
+                let hy = row * hex_h + 6;
+                let dist = ((hx as f32 - cx).hypot(hy as f32 - cy)) / 115.0;
+                let wave = 0.5 + 0.5 * (dist * 10.0 - self.time * 4.5).sin();
+                let band = self.analysis.bands[((dist * 15.0) as usize).min(15)];
+                let pulse = (band * 0.85 + wave * 0.3 + self.analysis.beat * (1.0 - dist).max(0.0))
+                    .clamp(0.0, 1.0);
+                let border = lerp_color(Color32::from_rgb(24, 34, 58), accent, pulse);
+                let fill = lerp_color(
+                    Color32::from_rgb(10, 14, 24),
+                    Color32::from_rgb(240, 250, 255),
+                    (pulse - 0.55).max(0.0) * 1.4,
+                );
+                // Draw crisp pixel hexagon cell.
+                self.curr_canvas.fill_rect(hx - 4, hy - 4, 9, 9, fill);
+                let pts = [
+                    (hx, hy - 7),
+                    (hx + 7, hy - 3),
+                    (hx + 7, hy + 3),
+                    (hx, hy + 7),
+                    (hx - 7, hy + 3),
+                    (hx - 7, hy - 3),
+                ];
+                for k in 0..6 {
+                    let (x0, y0) = pts[k];
+                    let (x1, y1) = pts[(k + 1) % 6];
+                    self.curr_canvas.line(x0, y0, x1, y1, border, false);
+                }
+            }
+        }
+    }
+
+    /// Preset 22: Starfield Warp — 3D hyperspace starfield stretching into warp lasers on bass.
+    fn draw_starfield_warp(&mut self, cover_colors: [[u8; 3]; 2]) {
+        let zoom = 1.04 + self.analysis.bass * 0.08 + self.analysis.beat * 0.06;
+        self.curr_canvas
+            .decay_and_zoom(&mut self.zoom_scratch, 0.84, zoom);
+        let cx = VIS_W as f32 * 0.5;
+        let cy = VIS_H as f32 * 0.5;
+        let accent = brighten(cover_colors[0], 1.35);
+        let speed = 0.45 + self.analysis.bass * 1.2 + self.analysis.beat * 0.9;
+
+        for i in 0..96u32 {
+            let h = hash_u32(i * 409 + 23);
+            let sx = ((h & 511) as f32 / 511.0 - 0.5) * 2.2;
+            let sy = (((h >> 9) & 511) as f32 / 511.0 - 0.5) * 1.6;
+            let z = 1.0 - ((self.time * speed + ((h >> 18) as f32 / 1024.0)) % 0.98);
+            let px = (cx + (sx / z) * 60.0) as i32;
+            let py = (cy + (sy / z) * 60.0) as i32;
+            let z_prev = (z + 0.08 + self.analysis.bass * 0.08).min(1.0);
+            let ox = (cx + (sx / z_prev) * 60.0) as i32;
+            let oy = (cy + (sy / z_prev) * 60.0) as i32;
+            let col = if i % 4 == 0 {
+                accent
+            } else if i % 3 == 0 {
+                Color32::from_rgb(130, 210, 255)
+            } else {
+                Color32::WHITE
+            };
+            self.curr_canvas.line(ox, oy, px, py, col, true);
+        }
+    }
+
+    /// Preset 23: Inferno Spectrum — Classic demoscene pixel fire driven by 16-band FFT embers.
+    fn draw_inferno_spectrum(&mut self) {
+        if self.fire_heat.len() != VIS_W * VIS_H {
+            self.fire_heat.resize(VIS_W * VIS_H, 0);
+        }
+        // Seed bottom ember row from 16-band FFT + beat bursts.
+        let base_row = (VIS_H - 1) * VIS_W;
+        let tick = (self.time * 60.0) as u32;
+        for x in 0..VIS_W {
+            let band = self.analysis.bands[(x * 16) / VIS_W];
+            let jitter = (hash_u32(tick * 97 + x as u32 * 13) & 63) as f32;
+            let heat =
+                (90.0 + band * 165.0 + self.analysis.beat * 65.0 + jitter).clamp(0.0, 255.0) as u8;
+            self.fire_heat[base_row + x] = heat;
+        }
+        // Propagate fire upward with wind turbulence & cooling.
+        for y in 0..(VIS_H - 1) {
+            let row = y * VIS_W;
+            let below = (y + 1) * VIS_W;
+            for x in 0..VIS_W {
+                let h = hash_u32(tick.wrapping_mul(31) ^ (y as u32 * 197) ^ (x as u32 * 73));
+                let drift = ((h & 3) as i32) - 1;
+                let sx = (x as i32 + drift).clamp(0, VIS_W as i32 - 1) as usize;
+                let cool = (1 + (h >> 4) % 4) as u8;
+                let val = self.fire_heat[below + sx].saturating_sub(cool);
+                self.fire_heat[row + x] = val;
+                let col = if val < 42 {
+                    Color32::from_rgb(val * 2, 0, 0)
+                } else if val < 120 {
+                    let f = (val - 42) as f32 / 78.0;
+                    lerp_color(
+                        Color32::from_rgb(84, 0, 0),
+                        Color32::from_rgb(235, 72, 10),
+                        f,
+                    )
+                } else if val < 200 {
+                    let f = (val - 120) as f32 / 80.0;
+                    lerp_color(
+                        Color32::from_rgb(235, 72, 10),
+                        Color32::from_rgb(255, 224, 60),
+                        f,
+                    )
+                } else {
+                    let f = (val - 200) as f32 / 55.0;
+                    lerp_color(Color32::from_rgb(255, 224, 60), Color32::WHITE, f)
+                };
+                self.curr_canvas.pixels[row + x] = col;
+            }
+        }
+    }
+
+    /// Preset 24: Laser Arena — Sweeping concert laser fans, volumetric haze & bouncing crowd.
+    fn draw_laser_arena(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas.decay_in_place(0.76);
+        let rigs = [34i32, 92, 148, 206];
+        let colors = [
+            Color32::from_rgb(36, 255, 140),
+            Color32::from_rgb(48, 210, 255),
+            Color32::from_rgb(255, 48, 175),
+            brighten(cover_colors[0], 1.35),
+        ];
+        for (idx, &rx) in rigs.iter().enumerate() {
+            let sweep = (self.time * (1.8 + idx as f32 * 0.35) + idx as f32 * 1.4).sin() * 0.72;
+            let band = self.analysis.bands[idx * 4];
+            let fan = 3 + if self.analysis.beat > 0.35 { 2 } else { 0 };
+            for ray in -fan..=fan {
+                let ang = PI * 0.5 + sweep + ray as f32 * (0.11 + band * 0.05);
+                let ex = rx + (ang.cos() * 155.0) as i32;
+                let ey = 6 + (ang.sin() * 155.0) as i32;
+                self.curr_canvas.line(rx, 6, ex, ey, colors[idx], true);
+            }
+            // Rig lamp head.
+            self.curr_canvas.fill_rect(rx - 3, 2, 7, 5, Color32::WHITE);
+        }
+        // Bouncing concert crowd silhouette at bottom.
+        let bounce = (self.analysis.beat * 6.0 + self.analysis.bass * 4.0) as i32;
+        for x in 0..VIS_W {
+            let head = ((x as f32 * 0.38).sin().abs() * 7.0) as i32;
+            let y_top =
+                (VIS_H as i32 - 14 - head - (if (x / 9) % 2 == 0 { bounce } else { bounce / 2 }))
+                    .max(90);
+            for y in y_top as usize..VIS_H {
+                self.curr_canvas.pixels[y * VIS_W + x] = Color32::from_rgb(8, 6, 14);
+            }
+        }
+    }
+
+    /// Preset 25: Quantum Hourglass — Glowing pixel hourglass with luminous falling sand & time rings.
+    fn draw_quantum_hourglass(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas.clear(Color32::from_rgb(8, 6, 20));
+        let cx = VIS_W as i32 / 2;
+        let cy = VIS_H as i32 / 2;
+        let frame_c = Color32::from_rgb(190, 210, 255);
+        let sand_c = lerp_color(
+            Color32::from_rgb(255, 204, 72),
+            brighten(cover_colors[0], 1.3),
+            0.35,
+        );
+
+        // Orbiting quantum time rings around hourglass.
+        for r_i in 0..3 {
+            let rx = 46.0 + r_i as f32 * 16.0 + self.analysis.bass * 12.0;
+            let ry = 16.0 + r_i as f32 * 6.0;
+            let tilt =
+                self.time * (0.7 + r_i as f32 * 0.25) * if r_i % 2 == 0 { 1.0 } else { -1.0 };
+            let (st, ct) = tilt.sin_cos();
+            for s in 0..48 {
+                let a = s as f32 / 48.0 * TAU;
+                let lx = a.cos() * rx;
+                let ly = a.sin() * ry;
+                let px = cx + (lx * ct - ly * st) as i32;
+                let py = cy + (lx * st + ly * ct) as i32;
+                self.curr_canvas.add_px(px, py, 60, 120, 190);
+            }
+        }
+        // Hourglass glass outline.
+        self.curr_canvas.fill_rect(cx - 32, 16, 65, 4, frame_c);
+        self.curr_canvas.fill_rect(cx - 32, 115, 65, 4, frame_c);
+        self.curr_canvas
+            .line(cx - 28, 20, cx - 3, cy, frame_c, false);
+        self.curr_canvas
+            .line(cx + 28, 20, cx + 3, cy, frame_c, false);
+        self.curr_canvas
+            .line(cx - 3, cy, cx - 28, 115, frame_c, false);
+        self.curr_canvas
+            .line(cx + 3, cy, cx + 28, 115, frame_c, false);
+
+        // Top & bottom sand cones.
+        let cycle = (self.time * 0.08) % 1.0;
+        let top_h = ((1.0 - cycle) * 32.0) as i32;
+        for dy in 0..top_h {
+            let y = cy - 4 - dy;
+            let w = (dy * 24 / 36).max(1);
+            self.curr_canvas.line(cx - w, y, cx + w, y, sand_c, false);
+        }
+        let bot_h = (cycle * 34.0) as i32 + 6;
+        for dy in 0..bot_h {
+            let y = 114 - dy;
+            let w = ((bot_h - dy) * 24 / 36).max(1);
+            self.curr_canvas.line(cx - w, y, cx + w, y, sand_c, false);
+        }
+        // Falling luminous sand stream pulsing with beat.
+        for sy in (cy - 2)..(114 - bot_h).max(cy) {
+            if ((sy + (self.time * 40.0) as i32) & 1) == 0 {
+                self.curr_canvas.put(cx, sy, Color32::WHITE);
+            }
+        }
+        if self.analysis.beat > 0.3 {
+            self.curr_canvas
+                .fill_rect(cx - 2, cy - 2, 5, 5, Color32::WHITE);
+        }
+    }
+
+    /// Preset 26: Neon Spirograph — Mathematical hypotrochoid rose curves over swirl persistence.
+    fn draw_neon_spirograph(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas
+            .decay_and_swirl(&mut self.zoom_scratch, 0.90, 1.018, 0.015);
+        let cx = VIS_W as f32 * 0.5;
+        let cy = VIS_H as f32 * 0.5;
+        let big_r = 44.0 + self.analysis.bass * 16.0;
+        let small_r = 14.0 + (self.time * 0.3).sin() * 6.0 + self.analysis.mid * 6.0;
+        let d = 22.0 + self.analysis.treble * 18.0 + self.analysis.beat * 10.0;
+        let ratio = (big_r - small_r) / small_r.max(3.0);
+        let c1 = hsv_to_rgb((self.time * 0.09) % 1.0, 0.92, 1.0);
+        let c2 = brighten(cover_colors[0], 1.3);
+
+        let mut prev: Option<(i32, i32)> = None;
+        for i in 0..160 {
+            let th = self.time * 1.4 + i as f32 * 0.12;
+            let x = (big_r - small_r) * th.cos() + d * (ratio * th).cos();
+            let y = (big_r - small_r) * th.sin() - d * (ratio * th).sin();
+            let px = (cx + x) as i32;
+            let py = (cy + y * 0.85) as i32;
+            if let Some((ox, oy)) = prev {
+                let col = lerp_color(c1, c2, i as f32 / 160.0);
+                self.curr_canvas.line(ox, oy, px, py, col, true);
+            }
+            prev = Some((px, py));
+        }
+    }
+
+    /// Preset 27: Arcade Invaders — 8-bit pixel alien armada dancing to FFT bands & firing beat lasers.
+    fn draw_arcade_invaders(&mut self, cover_colors: [[u8; 3]; 2]) {
+        self.curr_canvas.clear(Color32::from_rgb(6, 6, 16));
+        // Scrolling retro starfield.
+        for i in 0..48u32 {
+            let h = hash_u32(i * 179 + 7);
+            let sx = (h % VIS_W as u32) as i32;
+            let sy = (((h >> 9) % VIS_H as u32) as i32
+                + (self.time * (18.0 + (h % 20) as f32)) as i32)
+                % VIS_H as i32;
+            self.curr_canvas
+                .put(sx, sy, Color32::from_rgb(120, 130, 175));
+        }
+        // 3 rows x 8 columns of classic 8-bit alien sprites dancing in unison.
+        let sway = ((self.time * 1.6).sin() * 18.0) as i32;
+        let step_frame = ((self.time * 3.5) as usize) & 1;
+        let row_colors = [
+            Color32::from_rgb(255, 64, 148),
+            Color32::from_rgb(56, 240, 255),
+            brighten(cover_colors[0], 1.35),
+        ];
+        for (row, &c) in row_colors.iter().enumerate() {
+            for col_i in 0..8 {
+                let band = self.analysis.bands[(row * 5 + col_i) % 16];
+                let ax = 30 + col_i as i32 * 24 + sway;
+                let ay = 18 + row as i32 * 20 - (band * 8.0) as i32;
+                // Crisp 7x5 pixel invader body.
+                self.curr_canvas.fill_rect(ax - 3, ay - 1, 7, 3, c);
+                self.curr_canvas.put(ax - 2, ay - 2, c);
+                self.curr_canvas.put(ax + 2, ay - 2, c);
+                self.curr_canvas.put(ax - 1, ay, Color32::BLACK);
+                self.curr_canvas.put(ax + 1, ay, Color32::BLACK);
+                if step_frame == 0 {
+                    self.curr_canvas.put(ax - 4, ay + 1, c);
+                    self.curr_canvas.put(ax + 4, ay + 1, c);
+                    self.curr_canvas.put(ax - 2, ay + 2, c);
+                    self.curr_canvas.put(ax + 2, ay + 2, c);
+                } else {
+                    self.curr_canvas.put(ax - 4, ay - 1, c);
+                    self.curr_canvas.put(ax + 4, ay - 1, c);
+                    self.curr_canvas.put(ax - 3, ay + 2, c);
+                    self.curr_canvas.put(ax + 3, ay + 2, c);
+                }
+            }
+        }
+        // Player star-cruiser at bottom firing beat-synced laser bolts.
+        let ship_x = (VIS_W as f32 * 0.5 + (self.time * 2.1).sin() * 72.0) as i32;
+        let ship_y = 118i32;
+        let ship_c = Color32::from_rgb(72, 255, 136);
+        self.curr_canvas
+            .fill_rect(ship_x - 6, ship_y, 13, 4, ship_c);
+        self.curr_canvas
+            .fill_rect(ship_x - 2, ship_y - 3, 5, 3, ship_c);
+        self.curr_canvas.put(ship_x, ship_y - 4, Color32::WHITE);
+        // Upward laser bolts.
+        for b in 0..3 {
+            let ly = 110 - (((self.time * 160.0 + b as f32 * 38.0) as i32) % 98);
+            self.curr_canvas
+                .fill_rect(ship_x, ly, 2, 7, Color32::from_rgb(255, 240, 90));
+        }
+        if self.analysis.beat > 0.35 {
+            self.curr_canvas.line(
+                ship_x,
+                ship_y - 5,
+                ship_x,
+                12,
+                Color32::from_rgb(255, 255, 200),
+                true,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1528,7 +2800,7 @@ mod tests {
         );
         std::fs::create_dir_all(&out_dir).unwrap();
 
-        let palettes: [[[u8; 3]; 2]; PRESET_COUNT] = [
+        let palettes: [[[u8; 3]; 2]; 8] = [
             [[0xFF, 0x38, 0xA8], [0x2A, 0x10, 0x52]], // 0 Synthwave
             [[0x38, 0xB6, 0xFF], [0x5B, 0x22, 0xA8]], // 1 Hyper Tunnel
             [[0xFF, 0x7A, 0x45], [0x1C, 0x2A, 0x58]], // 2 Pixel Skyline
@@ -1554,7 +2826,7 @@ mod tests {
         let sh = (VIS_H * scale) as u32;
         let mut sheet = image::RgbaImage::new(sw * 2, sh * 4);
 
-        for p in 0..PRESET_COUNT {
+        for p in 0..8 {
             let mut vis = PixelMilkdropVisualizer::new();
             vis.auto_cycle = false;
             vis.preset_index = p;
