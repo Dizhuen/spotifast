@@ -1208,8 +1208,10 @@ impl TvUiState {
         if self.is_live_active() {
             if !self.live.active_tracks.is_empty() {
                 self.live.active_tracks.len()
-            } else {
+            } else if self.active_is_liked_songs() {
                 self.live.saved_tracks.len()
+            } else {
+                0
             }
         } else {
             GRID_COUNT
@@ -1290,11 +1292,22 @@ impl TvUiState {
         self.track_scroll_offset = 0;
         match card.kind {
             LiveItemKind::LikedSongs => {
+                self.live.active_context_kind = Some(LiveItemKind::LikedSongs);
+                self.live.active_list_title = "Любимые треки".to_string();
+                self.live.active_tracks = std::sync::Arc::clone(&self.live.saved_tracks);
                 self.pending_live_commands.push(LiveCommand::OpenLikedSongs);
                 self.page = TvPage::Playlist;
                 self.focus = TvFocusId::GridCard(0);
             }
             LiveItemKind::Playlist | LiveItemKind::Podcast => {
+                self.live.active_context_kind = Some(card.kind);
+                self.live.active_context_id = Some(card.id.clone());
+                self.live.active_context_uri = Some(card.uri.clone());
+                self.live.active_context_image_url = card.image_url.clone();
+                self.live.active_list_title = card.title.clone();
+                self.live.active_list_subtitle = "Загрузка…".to_string();
+                self.live.active_tracks = std::sync::Arc::new(Vec::new());
+                self.live.loading = true;
                 self.pending_live_commands.push(LiveCommand::OpenPlaylist {
                     id: card.id.clone(),
                     uri: card.uri.clone(),
@@ -1306,6 +1319,14 @@ impl TvUiState {
                 self.focus = TvFocusId::GridCard(0);
             }
             LiveItemKind::Album => {
+                self.live.active_context_kind = Some(LiveItemKind::Album);
+                self.live.active_context_id = Some(card.id.clone());
+                self.live.active_context_uri = Some(card.uri.clone());
+                self.live.active_context_image_url = card.image_url.clone();
+                self.live.active_list_title = card.title.clone();
+                self.live.active_list_subtitle = "Загрузка…".to_string();
+                self.live.active_tracks = std::sync::Arc::new(Vec::new());
+                self.live.loading = true;
                 self.pending_live_commands.push(LiveCommand::OpenAlbum {
                     id: card.id.clone(),
                     uri: card.uri.clone(),
@@ -1317,6 +1338,16 @@ impl TvUiState {
                 self.focus = TvFocusId::GridCard(0);
             }
             LiveItemKind::Artist => {
+                self.live.active_context_kind = Some(LiveItemKind::Artist);
+                self.live.active_context_id = Some(card.id.clone());
+                self.live.active_context_uri = Some(card.uri.clone());
+                self.live.active_context_image_url = card.image_url.clone();
+                self.live.active_list_title = card.title.clone();
+                self.live.active_list_subtitle = "Исполнитель • Загрузка…".to_string();
+                self.live.active_tracks = std::sync::Arc::new(Vec::new());
+                self.live.active_artist_albums.clear();
+                self.live.active_artist_related.clear();
+                self.live.loading = true;
                 self.pending_live_commands.push(LiveCommand::OpenArtist {
                     id: card.id.clone(),
                     uri: card.uri.clone(),
@@ -1352,12 +1383,14 @@ impl TvUiState {
     }
 
     fn play_live_track_at(&mut self, idx: usize) {
+        let is_liked = self.active_is_liked_songs();
         let tracks = if !self.live.active_tracks.is_empty() {
             std::sync::Arc::clone(&self.live.active_tracks)
-        } else {
+        } else if is_liked {
             std::sync::Arc::clone(&self.live.saved_tracks)
+        } else {
+            return;
         };
-        let is_liked = self.active_is_liked_songs();
         if let Some(track) = tracks.get(idx).cloned() {
             let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
             self.current_track_idx = idx;
@@ -1385,8 +1418,10 @@ impl TvUiState {
             let is_liked = self.active_is_liked_songs();
             let src_tracks = if !self.live.active_tracks.is_empty() {
                 std::sync::Arc::clone(&self.live.active_tracks)
-            } else {
+            } else if is_liked {
                 std::sync::Arc::clone(&self.live.saved_tracks)
+            } else {
+                return;
             };
             if src_tracks.is_empty() {
                 return;
@@ -2334,7 +2369,9 @@ impl TvUiState {
                     }
                 }
                 TvFocusId::ActionPlay => {
-                    if self.is_live_active() {
+                    if self.shuffle {
+                        self.play_active_shuffled();
+                    } else if self.is_live_active() {
                         self.play_live_track_at(0);
                     } else {
                         self.current_track_idx = 0;
@@ -2343,7 +2380,11 @@ impl TvUiState {
                     }
                 }
                 TvFocusId::ActionShuffle => {
-                    self.play_active_shuffled();
+                    self.shuffle = !self.shuffle;
+                    if self.is_live_active() {
+                        self.pending_live_commands
+                            .push(LiveCommand::SetShuffle(self.shuffle));
+                    }
                 }
                 TvFocusId::ActionLike
                     if !(self.page == TvPage::Playlist && self.active_is_liked_songs()) =>
@@ -3305,7 +3346,7 @@ pub fn extract_cover_gradient_colors(img: &ColorImage) -> [[u8; 3]; 2] {
         return fallback_cover_gradient_from_accent(base);
     }
 
-    let c1 = clamp_backdrop_color(bucket_rgb(primary_idx), 0.56);
+    let c1 = clamp_backdrop_color(bucket_rgb(primary_idx), 0.78);
     let secondary_idx = (0..BUCKETS)
         .filter(|&i| {
             let d = primary_idx.abs_diff(i);
@@ -3314,11 +3355,11 @@ pub fn extract_cover_gradient_colors(img: &ColorImage) -> [[u8; 3]; 2] {
         .max_by(|&a, &b| bucket_w[a].total_cmp(&bucket_w[b]));
 
     let c2 = match secondary_idx {
-        Some(idx) => clamp_backdrop_color(bucket_rgb(idx), 0.44),
+        Some(idx) => clamp_backdrop_color(bucket_rgb(idx), 0.66),
         None => [
-            (f32::from(c1[0]) * 0.62 + 8.0).min(255.0) as u8,
-            (f32::from(c1[1]) * 0.62 + 10.0).min(255.0) as u8,
-            (f32::from(c1[2]) * 0.72 + 14.0).min(255.0) as u8,
+            (f32::from(c1[0]) * 0.70 + 10.0).min(255.0) as u8,
+            (f32::from(c1[1]) * 0.70 + 12.0).min(255.0) as u8,
+            (f32::from(c1[2]) * 0.80 + 16.0).min(255.0) as u8,
         ],
     };
 
@@ -3329,29 +3370,35 @@ fn clamp_backdrop_color(rgb: [u8; 3], scale: f32) -> [u8; 3] {
     let mut r = f32::from(rgb[0]) * scale;
     let mut g = f32::from(rgb[1]) * scale;
     let mut b = f32::from(rgb[2]) * scale;
+    // Gently boost chroma so the player backdrop feels vivid and expressive.
+    let avg = (r + g + b) / 3.0;
+    const SAT_BOOST: f32 = 1.28;
+    r = (avg + (r - avg) * SAT_BOOST).max(0.0);
+    g = (avg + (g - avg) * SAT_BOOST).max(0.0);
+    b = (avg + (b - avg) * SAT_BOOST).max(0.0);
     let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    if lum > 108.0 {
-        let k = 108.0 / lum;
+    if lum > 142.0 {
+        let k = 142.0 / lum;
         r *= k;
         g *= k;
         b *= k;
     }
     [
-        r.round().clamp(14.0, 148.0) as u8,
-        g.round().clamp(16.0, 148.0) as u8,
-        b.round().clamp(20.0, 158.0) as u8,
+        r.round().clamp(16.0, 208.0) as u8,
+        g.round().clamp(18.0, 208.0) as u8,
+        b.round().clamp(22.0, 216.0) as u8,
     ]
 }
 
 fn fallback_cover_gradient_from_accent(accent: [u8; 3]) -> [[u8; 3]; 2] {
-    let c1 = clamp_backdrop_color(accent, 0.52);
+    let c1 = clamp_backdrop_color(accent, 0.74);
     let c2 = clamp_backdrop_color(
         [
-            accent[0].saturating_mul(2) / 3 + 12,
-            accent[1].saturating_mul(2) / 3 + 14,
-            accent[2].saturating_mul(3) / 4 + 22,
+            accent[0].saturating_mul(3) / 4 + 14,
+            accent[1].saturating_mul(3) / 4 + 16,
+            accent[2].saturating_mul(4) / 5 + 24,
         ],
-        0.42,
+        0.62,
     );
     [c1, c2]
 }
@@ -3383,28 +3430,28 @@ fn paint_cover_gradient_backdrop(painter: &egui::Painter, rect: Rect, colors: [[
     let ys = [0.0_f32, 0.36, 0.72, 1.0];
     let grid_colors: [[Color32; 4]; 4] = [
         [
-            mix_rgb(c1, deep, 0.08),
-            mix_rgb(c1, mid_top, 0.45),
-            mix_rgb(mid_top, c2, 0.60),
-            mix_rgb(c2, deep, 0.16),
+            mix_rgb(c1, deep, 0.02),
+            mix_rgb(c1, mid_top, 0.42),
+            mix_rgb(mid_top, c2, 0.58),
+            mix_rgb(c2, deep, 0.06),
         ],
         [
-            mix_rgb(c1, deep, 0.28),
-            mix_rgb(mid_top, deep, 0.34),
-            mix_rgb(c2, deep, 0.38),
-            mix_rgb(c2, deep, 0.44),
+            mix_rgb(c1, deep, 0.14),
+            mix_rgb(mid_top, deep, 0.18),
+            mix_rgb(c2, deep, 0.22),
+            mix_rgb(c2, deep, 0.26),
         ],
         [
-            mix_rgb(c1, deep, 0.72),
-            mix_rgb(mid_top, deep, 0.76),
-            mix_rgb(c2, deep, 0.78),
-            mix_rgb(deep, bottom, 0.40),
+            mix_rgb(c1, deep, 0.42),
+            mix_rgb(mid_top, deep, 0.46),
+            mix_rgb(c2, deep, 0.50),
+            mix_rgb(c2, bottom, 0.54),
         ],
         [
-            Color32::from_rgb(bottom[0], bottom[1], bottom[2]),
-            Color32::from_rgb(bottom[0], bottom[1], bottom[2]),
-            Color32::from_rgb(bottom[0], bottom[1], bottom[2]),
-            Color32::from_rgb(bottom[0], bottom[1], bottom[2]),
+            mix_rgb(c1, bottom, 0.68),
+            mix_rgb(mid_top, bottom, 0.70),
+            mix_rgb(c2, bottom, 0.72),
+            mix_rgb(c2, bottom, 0.76),
         ],
     ];
 
@@ -4497,14 +4544,16 @@ fn render_page_playlist(
     } else if state.is_live_active() && !state.live.active_list_subtitle.is_empty() {
         truncate_chars(&state.live.active_list_subtitle, 48)
     } else if state.is_live_active() {
-        format!(
-            "{} треков",
+        let count = if state.active_is_liked_songs() {
             state
                 .live
                 .active_tracks
                 .len()
                 .max(state.live.saved_tracks.len())
-        )
+        } else {
+            state.live.active_tracks.len()
+        };
+        format!("{count} треков")
     } else {
         "8 треков · 33 мин".to_string()
     };
@@ -4570,11 +4619,15 @@ fn render_page_playlist(
     if state.is_live_active() {
         let tracks = if !state.live.active_tracks.is_empty() {
             std::sync::Arc::clone(&state.live.active_tracks)
-        } else {
+        } else if state.active_is_liked_songs() {
             std::sync::Arc::clone(&state.live.saved_tracks)
+        } else {
+            std::sync::Arc::new(Vec::new())
         };
         if tracks.is_empty() {
-            let msg = if state.live.loading {
+            let is_loading =
+                state.live.loading || state.live.active_list_subtitle.contains("Загрузка");
+            let msg = if is_loading {
                 "Загрузка треков…"
             } else {
                 "В этом списке пока нет треков."
@@ -6459,7 +6512,9 @@ fn render_account_auth_panel(
 fn paint_playing_eq_bars(painter: &egui::Painter, center: Pos2, playing: bool, color: Color32) {
     let time = painter.ctx().input(|i| i.time) as f32;
     if playing {
-        painter.ctx().request_repaint();
+        painter
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(160));
     }
     let bar_w = 3.0;
     let gap = 2.5;
@@ -7689,7 +7744,9 @@ fn paint_up_next_droplet(
 
     let time = child.ctx().input(|i| i.time) as f32;
     if in_countdown {
-        child.ctx().request_repaint();
+        child
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
     }
 
     // Harmonized tinted glass droplet blending softly with the active cover gradient.
@@ -8079,7 +8136,12 @@ fn render_player_sheet(
             let now_time = ui.ctx().input(|i| i.time);
             let (interp_pos_ms, interp_dur_ms) = state.interpolated_player_pos_ms(now_time);
             if state.is_playing && state.player_open && !state.sleep_screen_blanked {
-                ui.ctx().request_repaint();
+                if state.is_animating() || state.seek_scrub_debounce_secs > 0.0 {
+                    ui.ctx().request_repaint();
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(125));
+                }
             }
 
             let (p_title, p_sub, p_dur_secs, p_hint) = if let Some(ref np) = state.live.now_playing
@@ -8822,8 +8884,25 @@ mod tests {
             "scrolling near end of 50/850 liked songs must request next page lazily"
         );
 
-        // Pressing Shuffle on Liked Songs dispatches PlayTracks with is_liked_context=true, shuffle=true
+        // Pressing Shuffle toggles shuffle mode without starting playback.
+        assert!(!s.shuffle);
         s.focus = TvFocusId::ActionShuffle;
+        s.handle_action(TvAction::Select);
+        assert!(s.shuffle);
+        let shuf_cmds = std::mem::take(&mut s.pending_live_commands);
+        assert!(
+            shuf_cmds
+                .iter()
+                .any(|c| matches!(c, LiveCommand::SetShuffle(true)))
+        );
+        assert!(
+            !shuf_cmds
+                .iter()
+                .any(|c| matches!(c, LiveCommand::PlayTracks { .. }))
+        );
+
+        // Pressing Play ("Слушать") while shuffle is ON starts shuffled playback of Liked Songs.
+        s.focus = TvFocusId::ActionPlay;
         s.handle_action(TvAction::Select);
         let play_cmds = std::mem::take(&mut s.pending_live_commands);
         assert!(play_cmds.iter().any(|c| matches!(
@@ -8831,9 +8910,42 @@ mod tests {
             LiveCommand::PlayTracks {
                 is_liked_context: true,
                 shuffle: true,
+                pick_random_first: true,
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn opening_non_liked_playlist_clears_tracks_and_never_falls_back_to_liked_songs() {
+        let mut s = TvUiState::default();
+        s.live.signed_in = true;
+        s.live.saved_tracks = std::sync::Arc::new(vec![LiveTrackItem {
+            uri: "spotify:track:liked1".into(),
+            title: "Liked Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 180_000,
+            image_url: None,
+        }]);
+        s.live.active_context_kind = Some(LiveItemKind::LikedSongs);
+        s.live.active_tracks = std::sync::Arc::clone(&s.live.saved_tracks);
+
+        let card = LiveCardItem {
+            id: "pl123".into(),
+            uri: "spotify:playlist:pl123".into(),
+            title: "My Rock Mix".into(),
+            subtitle: "User".into(),
+            image_url: None,
+            kind: LiveItemKind::Playlist,
+        };
+        s.open_live_card(&card);
+
+        assert_eq!(s.page, TvPage::Playlist);
+        assert!(!s.active_is_liked_songs());
+        assert!(s.live.active_tracks.is_empty());
+        assert_eq!(s.active_tracks_len(), 0);
+        assert!(s.live.loading);
     }
 
     #[test]

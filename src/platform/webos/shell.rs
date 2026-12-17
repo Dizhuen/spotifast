@@ -867,7 +867,7 @@ fn run_webos_inner(
                 pending_cover_uploads.push_back(item);
             }
             // Budget GL texture uploads to at most 2 per frame so cover batches never stall 60fps.
-            const MAX_COVER_UPLOADS_PER_FRAME: usize = 2;
+            const MAX_COVER_UPLOADS_PER_FRAME: usize = 1;
             for _ in 0..MAX_COVER_UPLOADS_PER_FRAME {
                 let Some((url, img)) = pending_cover_uploads.pop_front() else {
                     break;
