@@ -443,6 +443,67 @@ impl RepeatMode {
     }
 }
 
+/// O(1)-cloneable shared URI list backing [`LocalState`] queue snapshots.
+///
+/// Derefs to `[String]` and implements `IntoIterator` for `&SharedUriList` so
+/// callers iterating `&state.queue_next_uris` / `&state.queue_prev_uris` keep
+/// zero-allocation clones without any interface changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedUriList(Arc<Vec<String>>);
+
+impl Default for SharedUriList {
+    fn default() -> Self {
+        static EMPTY: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
+        Self(Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new()))))
+    }
+}
+
+impl From<Vec<String>> for SharedUriList {
+    fn from(uris: Vec<String>) -> Self {
+        if uris.is_empty() {
+            Self::default()
+        } else {
+            Self(Arc::new(uris))
+        }
+    }
+}
+
+impl std::ops::Deref for SharedUriList {
+    type Target = [String];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a SharedUriList {
+    type Item = &'a String;
+    type IntoIter = std::slice::Iter<'a, String>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl PartialEq<Vec<String>> for SharedUriList {
+    fn eq(&self, other: &Vec<String>) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<&str>> for SharedUriList {
+    fn eq(&self, other: &Vec<&str>) -> bool {
+        self.0.len() == other.len()
+            && self
+                .0
+                .iter()
+                .zip(other.iter())
+                .all(|(a, b)| a.as_str() == *b)
+    }
+}
+
 /// Snapshot of local playback state folded from `librespot` [`PlayerEvent`]s.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalState {
@@ -484,8 +545,8 @@ pub struct LocalState {
     pub replay_pending: bool,
     pub queue_context_uri: String,
     pub queue_current_uri: Option<String>,
-    pub queue_next_uris: Vec<String>,
-    pub queue_prev_uris: Vec<String>,
+    pub queue_next_uris: SharedUriList,
+    pub queue_prev_uris: SharedUriList,
     pub queue_sequence: u64,
 }
 
@@ -531,8 +592,8 @@ impl Default for LocalState {
             replay_pending: false,
             queue_context_uri: String::new(),
             queue_current_uri: None,
-            queue_next_uris: Vec::new(),
-            queue_prev_uris: Vec::new(),
+            queue_next_uris: SharedUriList::default(),
+            queue_prev_uris: SharedUriList::default(),
             queue_sequence: 0,
         }
     }
@@ -784,8 +845,14 @@ impl LocalState {
                 let prev: Vec<String> = prev_tracks.iter().map(|t| t.uri.clone()).collect();
                 let mut changed = set_if_changed(&mut self.queue_context_uri, context_uri.clone());
                 changed |= set_if_changed(&mut self.queue_current_uri, cur);
-                changed |= set_if_changed(&mut self.queue_next_uris, next);
-                changed |= set_if_changed(&mut self.queue_prev_uris, prev);
+                if &*self.queue_next_uris != next.as_slice() {
+                    self.queue_next_uris = SharedUriList::from(next);
+                    changed = true;
+                }
+                if &*self.queue_prev_uris != prev.as_slice() {
+                    self.queue_prev_uris = SharedUriList::from(prev);
+                    changed = true;
+                }
                 if changed {
                     self.queue_sequence = self.queue_sequence.wrapping_add(1);
                 }
@@ -901,6 +968,7 @@ impl GaplessQueueController {
         } else {
             Some(start_index.min(self.queue.len() - 1))
         };
+        self.unavailable.clear();
         self.preloaded_uri = None;
         self.last_gapless_promoted_uri = None;
         self.rebuild_shuffle_order();
@@ -983,21 +1051,28 @@ impl GaplessQueueController {
             self.shuffle_order.extend(0..len);
             return;
         }
-        // Deterministic rotation/interleave anchored on current_index so shuffle
+        // O(N) deterministic rotation/interleave anchored on current_index so shuffle
         // order is reproducible in tests while visiting every track once.
         let current = self.current_index.unwrap_or(0).min(len - 1);
+        self.shuffle_order.reserve(len);
+        let mut visited = vec![false; len];
         self.shuffle_order.push(current);
+        visited[current] = true;
         let mut step = 1usize;
+        let mut next_fallback = 0usize;
         while self.shuffle_order.len() < len {
             let candidate = (current + step * 3) % len;
-            if !self.shuffle_order.contains(&candidate) {
+            if !visited[candidate] {
+                visited[candidate] = true;
                 self.shuffle_order.push(candidate);
             } else {
-                for fallback in 0..len {
-                    if !self.shuffle_order.contains(&fallback) {
-                        self.shuffle_order.push(fallback);
-                        break;
-                    }
+                while next_fallback < len && visited[next_fallback] {
+                    next_fallback += 1;
+                }
+                if next_fallback < len {
+                    visited[next_fallback] = true;
+                    self.shuffle_order.push(next_fallback);
+                    next_fallback += 1;
                 }
             }
             step += 1;
@@ -1344,7 +1419,8 @@ pub struct SinkBridge {
     focus: Mutex<Option<Arc<AudioFocusController>>>,
     volume_getter: Mutex<Option<Box<dyn VolumeGetter + Send>>>,
     volume: AtomicU16,
-    normalisation_factor: Mutex<Arc<AtomicU64>>,
+    cached_attenuation: AtomicU64,
+    normalisation_factor: Arc<AtomicU64>,
     waiting_for_track: AtomicBool,
     crossfade_handoff_pending: AtomicBool,
     pending_seek_flush: AtomicBool,
@@ -1366,7 +1442,8 @@ impl Default for SinkBridge {
             focus: Mutex::new(None),
             volume_getter: Mutex::new(None),
             volume: AtomicU16::new(u16::MAX),
-            normalisation_factor: Mutex::new(Arc::new(AtomicU64::new(1.0_f64.to_bits()))),
+            cached_attenuation: AtomicU64::new(1.0_f64.to_bits()),
+            normalisation_factor: Arc::new(AtomicU64::new(1.0_f64.to_bits())),
             waiting_for_track: AtomicBool::new(false),
             crossfade_handoff_pending: AtomicBool::new(false),
             pending_seek_flush: AtomicBool::new(false),
@@ -1399,16 +1476,27 @@ impl SinkBridge {
     /// Binds the `SoftMixer`'s [`VolumeGetter`] so volume changes apply at the
     /// output stage with zero decoder-buffer lag (matching `NoOpVolume` in `Player::new`).
     pub fn bind_volume_getter(&self, getter: Box<dyn VolumeGetter + Send>) {
+        let atten = getter.attenuation_factor().clamp(0.0, 1.0);
         *lock_unpoisoned(&self.volume_getter) = Some(getter);
+        self.cached_attenuation
+            .store(atten.to_bits(), Ordering::Relaxed);
     }
 
-    /// Shares the engine's live `normalisation_factor` atomic with the sink bridge.
-    pub fn bind_normalisation_factor(&self, factor: Arc<AtomicU64>) {
-        *lock_unpoisoned(&self.normalisation_factor) = factor;
+    /// Returns a clone of the lock-free `normalisation_factor` atomic shared with
+    /// `librespot`'s `PlayerConfig`.
+    pub fn normalisation_factor_arc(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.normalisation_factor)
     }
 
     pub fn set_volume(&self, volume: u16) {
         self.volume.store(volume, Ordering::Relaxed);
+        let atten = if let Some(getter) = lock_unpoisoned(&self.volume_getter).as_ref() {
+            getter.attenuation_factor().clamp(0.0, 1.0)
+        } else {
+            f64::from(volume) / f64::from(u16::MAX)
+        };
+        self.cached_attenuation
+            .store(atten.to_bits(), Ordering::Relaxed);
     }
 
     pub fn volume(&self) -> u16 {
@@ -1416,18 +1504,13 @@ impl SinkBridge {
     }
 
     pub fn normalisation_factor(&self) -> f64 {
-        let arc = lock_unpoisoned(&self.normalisation_factor);
-        f64::from_bits(arc.load(Ordering::Relaxed))
+        f64::from_bits(self.normalisation_factor.load(Ordering::Relaxed))
     }
 
-    /// Returns the output-stage attenuation factor (`0.0..=1.0`) from the bound
-    /// `SoftMixer` [`VolumeGetter`], falling back to the cached `volume` `u16`.
+    /// Returns the lock-free cached output-stage attenuation factor (`0.0..=1.0`).
+    #[inline]
     pub fn output_attenuation(&self) -> f64 {
-        if let Some(getter) = lock_unpoisoned(&self.volume_getter).as_ref() {
-            getter.attenuation_factor().clamp(0.0, 1.0)
-        } else {
-            f64::from(self.volume.load(Ordering::Relaxed)) / f64::from(u16::MAX)
-        }
+        f64::from_bits(self.cached_attenuation.load(Ordering::Relaxed))
     }
 
     /// Closes the write-gate and flushes the ring buffer before a user-requested
@@ -2208,6 +2291,10 @@ fn process_player_event(
 
     let mut gapless = lock_unpoisoned(ctx.gapless);
     let action = match event {
+        PlayerEvent::VolumeChanged { volume } => {
+            ctx.sink_bridge.set_volume(*volume);
+            None
+        }
         PlayerEvent::ShuffleChanged { shuffle } => {
             gapless.set_shuffle(*shuffle);
             None
@@ -2397,6 +2484,7 @@ pub struct WebOsPlaybackEngine {
     state: Arc<Mutex<LocalState>>,
     gapless: Arc<Mutex<GaplessQueueController>>,
     watch: Arc<Mutex<Watch>>,
+    watchdog_wake: Arc<tokio::sync::Notify>,
     sink_bridge: Arc<SinkBridge>,
     normalisation_factor: Arc<AtomicU64>,
     runtime: Option<ActiveRuntime>,
@@ -2415,15 +2503,15 @@ impl WebOsPlaybackEngine {
     pub fn new(config: EngineConfig) -> Self {
         let state = LocalState::from_config(&config);
         let gapless = GaplessQueueController::new(config.gapless);
-        let normalisation_factor = Arc::new(AtomicU64::new(1.0_f64.to_bits()));
         let sink_bridge = SinkBridge::new();
+        let normalisation_factor = sink_bridge.normalisation_factor_arc();
         sink_bridge.set_volume(config.initial_volume);
-        sink_bridge.bind_normalisation_factor(Arc::clone(&normalisation_factor));
         Self {
             config,
             state: Arc::new(Mutex::new(state)),
             gapless: Arc::new(Mutex::new(gapless)),
             watch: Arc::new(Mutex::new(Watch::default())),
+            watchdog_wake: Arc::new(tokio::sync::Notify::new()),
             sink_bridge,
             normalisation_factor,
             runtime: None,
@@ -2476,8 +2564,6 @@ impl WebOsPlaybackEngine {
         let mixer = self.config.build_soft_mixer()?;
         self.sink_bridge.bind_volume_getter(mixer.get_soft_volume());
         self.sink_bridge.set_volume(self.config.initial_volume);
-        self.sink_bridge
-            .bind_normalisation_factor(Arc::clone(&self.normalisation_factor));
 
         let eq = Arc::clone(&self.config.eq);
         let bridge = Arc::clone(&self.sink_bridge);
@@ -2561,11 +2647,16 @@ impl WebOsPlaybackEngine {
         let state = Arc::clone(&self.state);
         let gapless = Arc::clone(&self.gapless);
         let watch = Arc::clone(&self.watch);
+        let watchdog_wake = Arc::clone(&self.watchdog_wake);
         let sink_bridge = Arc::clone(&self.sink_bridge);
         let notify = Arc::clone(&self.notify);
         tokio::spawn(async move {
             let mut watchdog_tick = tokio::time::interval(Duration::from_secs(1));
             watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut watchdog_armed = {
+                let st = lock_unpoisoned(&state);
+                !matches!(st.playback, Playback::Paused | Playback::Stopped)
+            };
             loop {
                 tokio::select! {
                     maybe_event = event_rx.recv() => {
@@ -2582,8 +2673,26 @@ impl WebOsPlaybackEngine {
                             notify: &notify,
                         };
                         let _ = process_player_event(&ctx, &event, Instant::now());
+                        let should_arm = {
+                            let st = lock_unpoisoned(&state);
+                            !matches!(st.playback, Playback::Paused | Playback::Stopped)
+                        };
+                        if should_arm && !watchdog_armed {
+                            watchdog_tick.reset();
+                        }
+                        watchdog_armed = should_arm;
                     }
-                    _ = watchdog_tick.tick() => {
+                    _ = watchdog_wake.notified() => {
+                        let should_arm = {
+                            let st = lock_unpoisoned(&state);
+                            !matches!(st.playback, Playback::Paused | Playback::Stopped)
+                        };
+                        if should_arm && !watchdog_armed {
+                            watchdog_tick.reset();
+                        }
+                        watchdog_armed = should_arm;
+                    }
+                    _ = watchdog_tick.tick(), if watchdog_armed => {
                         let now = Instant::now();
                         let snapshot = {
                             let mut st = lock_unpoisoned(&state);
@@ -2773,8 +2882,14 @@ impl WebOsPlaybackEngine {
                         let snapshot = {
                             let mut st = lock_unpoisoned(&cluster_state);
                             let mut changed = false;
-                            changed |= set_if_changed(&mut st.queue_prev_uris, q.prev_tracks);
-                            changed |= set_if_changed(&mut st.queue_next_uris, q.next_tracks);
+                            if &*st.queue_prev_uris != q.prev_tracks.as_slice() {
+                                st.queue_prev_uris = SharedUriList::from(q.prev_tracks);
+                                changed = true;
+                            }
+                            if &*st.queue_next_uris != q.next_tracks.as_slice() {
+                                st.queue_next_uris = SharedUriList::from(q.next_tracks);
+                                changed = true;
+                            }
                             if let Some(u) = cur_uri {
                                 changed |= set_if_changed(&mut st.queue_current_uri, Some(u));
                             } else if st.queue_current_uri.is_none() && st.track_uri.is_some() {
@@ -3191,10 +3306,13 @@ impl WebOsPlaybackEngine {
                         runtime.player.play();
                     }
                 }
-                let mut state = lock_unpoisoned(&self.state);
-                state.playback = Playback::Playing;
-                state.playing = true;
-                state.position_updated_at = Some(now);
+                {
+                    let mut state = lock_unpoisoned(&self.state);
+                    state.playback = Playback::Playing;
+                    state.playing = true;
+                    state.position_updated_at = Some(now);
+                }
+                self.watchdog_wake.notify_one();
                 Ok(CommandOutcome::none())
             }
             PlaybackCommand::Pause => {
@@ -3418,20 +3536,22 @@ impl WebOsPlaybackEngine {
                 .flush_pending_seek(now)?
                 .unwrap_or_else(CommandOutcome::none)),
             PlaybackCommand::SetVolume(volume) => {
-                self.sink_bridge.set_volume(volume);
                 if let Some(runtime) = &self.runtime {
                     runtime.mixer.set_volume(volume);
-                    if let Some(spirc) = &runtime.spirc {
-                        record_spirc_result(
-                            &self.state,
-                            &self.notify,
-                            "set_volume",
-                            spirc.set_volume(volume),
-                        )?;
-                    }
                 }
+                self.sink_bridge.set_volume(volume);
                 self.config.initial_volume = volume;
                 lock_unpoisoned(&self.state).volume = volume;
+                if let Some(runtime) = &self.runtime
+                    && let Some(spirc) = &runtime.spirc
+                {
+                    record_spirc_result(
+                        &self.state,
+                        &self.notify,
+                        "set_volume",
+                        spirc.set_volume(volume),
+                    )?;
+                }
                 Ok(CommandOutcome::none())
             }
             PlaybackCommand::SetShuffle(enabled) => {
@@ -3544,16 +3664,19 @@ impl WebOsPlaybackEngine {
                         runtime.player.load(parsed, true, start_ms);
                     }
                 }
-                let mut state = lock_unpoisoned(&self.state);
-                state.playback = Playback::Loading;
-                state.loading = true;
-                state.loading_uri = Some(uri.clone());
-                state.track_uri = Some(uri.clone());
-                state.is_local_track = uri.starts_with("spotify:local:");
-                state.position_ms = start_ms;
-                state.position_updated_at = None;
-                state.preloaded_uri = None;
-                state.last_error = None;
+                {
+                    let mut state = lock_unpoisoned(&self.state);
+                    state.playback = Playback::Loading;
+                    state.loading = true;
+                    state.loading_uri = Some(uri.clone());
+                    state.track_uri = Some(uri.clone());
+                    state.is_local_track = uri.starts_with("spotify:local:");
+                    state.position_ms = start_ms;
+                    state.position_updated_at = None;
+                    state.preloaded_uri = None;
+                    state.last_error = None;
+                }
+                self.watchdog_wake.notify_one();
                 Ok(CommandOutcome {
                     transition: Some(TransitionKind::ManualInterrupt),
                     gapless_action: Some(action),
@@ -3607,17 +3730,20 @@ impl WebOsPlaybackEngine {
                     }
                 }
                 lock_unpoisoned(&self.gapless).set_shuffle(shuffle);
-                let mut state = lock_unpoisoned(&self.state);
-                state.playback = Playback::Loading;
-                state.loading = true;
-                state.shuffle = shuffle;
-                state.loading_uri = offset_uri.clone();
-                state.track_uri = offset_uri;
-                state.is_local_track = false;
-                state.position_ms = start_ms;
-                state.position_updated_at = None;
-                state.preloaded_uri = None;
-                state.last_error = None;
+                {
+                    let mut state = lock_unpoisoned(&self.state);
+                    state.playback = Playback::Loading;
+                    state.loading = true;
+                    state.shuffle = shuffle;
+                    state.loading_uri = offset_uri.clone();
+                    state.track_uri = offset_uri;
+                    state.is_local_track = false;
+                    state.position_ms = start_ms;
+                    state.position_updated_at = None;
+                    state.preloaded_uri = None;
+                    state.last_error = None;
+                }
+                self.watchdog_wake.notify_one();
                 Ok(CommandOutcome {
                     transition: Some(TransitionKind::ManualInterrupt),
                     gapless_action: None,
@@ -3686,17 +3812,20 @@ impl WebOsPlaybackEngine {
                         runtime.player.load(parsed, true, start_ms);
                     }
                 }
-                let mut state = lock_unpoisoned(&self.state);
-                state.playback = Playback::Loading;
-                state.loading = true;
-                state.shuffle = shuffle;
-                state.loading_uri = Some(chosen_uri.clone());
-                state.track_uri = Some(chosen_uri.clone());
-                state.is_local_track = chosen_uri.starts_with("spotify:local:");
-                state.position_ms = start_ms;
-                state.position_updated_at = None;
-                state.preloaded_uri = None;
-                state.last_error = None;
+                {
+                    let mut state = lock_unpoisoned(&self.state);
+                    state.playback = Playback::Loading;
+                    state.loading = true;
+                    state.shuffle = shuffle;
+                    state.loading_uri = Some(chosen_uri.clone());
+                    state.track_uri = Some(chosen_uri.clone());
+                    state.is_local_track = chosen_uri.starts_with("spotify:local:");
+                    state.position_ms = start_ms;
+                    state.position_updated_at = None;
+                    state.preloaded_uri = None;
+                    state.last_error = None;
+                }
+                self.watchdog_wake.notify_one();
                 Ok(CommandOutcome {
                     transition: Some(TransitionKind::ManualInterrupt),
                     gapless_action: None,
@@ -3937,11 +4066,19 @@ impl WebOsPlaybackEngine {
                             runtime.player.play();
                         }
                     }
-                    let mut state = lock_unpoisoned(&self.state);
-                    if state.track_uri.is_some() {
-                        state.playback = Playback::Playing;
-                        state.playing = true;
-                        state.position_updated_at = Some(now);
+                    let resumed_playing = {
+                        let mut state = lock_unpoisoned(&self.state);
+                        if state.track_uri.is_some() {
+                            state.playback = Playback::Playing;
+                            state.playing = true;
+                            state.position_updated_at = Some(now);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if resumed_playing {
+                        self.watchdog_wake.notify_one();
                     }
                 }
                 Ok(CommandOutcome::none())

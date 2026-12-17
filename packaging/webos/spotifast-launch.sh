@@ -21,6 +21,12 @@ fi
 
 if [ -d "$DATA_DIR/logs" ] && [ -w "$DATA_DIR/logs" ]; then
     LOG_FILE="$DATA_DIR/logs/launch.log"
+    if [ -f "$LOG_FILE" ]; then
+        LOG_SIZE="$(wc -c < "$LOG_FILE" 2>/dev/null | tr -dc '0-9' || echo 0)"
+        if [ "${LOG_SIZE:-0}" -gt 262144 ]; then
+            mv -f "$LOG_FILE" "$LOG_FILE.prev" 2>/dev/null || : >"$LOG_FILE" 2>/dev/null || true
+        fi
+    fi
     {
         printf '=== spotifast launch: %s ===\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)"
         printf 'APP_DIR=%s\n' "$APP_DIR"

@@ -148,33 +148,61 @@ fn reduction_db_f32(over_db: f32) -> f32 {
     }
 }
 
+/// Linear amplitude where the soft knee starts: `10^((THRESHOLD_DB - KNEE_DB / 2) / 20)`
+/// = `10^(-2.0 / 20.0)` ≈ `0.7943282`. Any sample at or below `full_scale * KNEE_START_LINEAR`
+/// has zero gain reduction (`target = 1.0`), skipping `log10f`/`powf` completely.
+const KNEE_START_LINEAR: f32 = 0.794_328_2;
+
 /// Single-precision look-ahead soft-knee limiter for ARMv7 NEON / `f32` paths.
-/// Uses [`crate::eq::ScopedFlushToZero`] and zero-allocation `VecDeque<[f32; 2]>`.
+/// Uses [`crate::eq::ScopedFlushToZero`], a fixed circular buffer, and a linear-domain
+/// fast path that skips `log10f`/`powf` whenever the signal is below the soft knee.
 pub struct LimiterF32 {
     gain: f32,
     attack: f32,
     release: f32,
-    held: std::collections::VecDeque<[f32; 2]>,
+    held: Vec<[f32; 2]>,
+    cursor: usize,
 }
 
 impl LimiterF32 {
     pub fn new(sample_rate: f32) -> Self {
         let rate_f64 = f64::from(sample_rate.max(1.0));
         let lookahead = ((LOOKAHEAD_MS / 1000.0 * rate_f64).round() as usize).max(1);
-        let mut held = std::collections::VecDeque::with_capacity(lookahead + 1);
-        held.resize(lookahead, [0.0; 2]);
         Self {
             gain: 1.0,
             attack: coefficient(ATTACK_MS, rate_f64) as f32,
             release: coefficient(RELEASE_MS, rate_f64) as f32,
-            held,
+            held: vec![[0.0; 2]; lookahead],
+            cursor: 0,
         }
     }
 
     /// Forgets the signal, as a new limiter would start, without allocating.
     pub fn reset(&mut self) {
         self.gain = 1.0;
-        self.held.iter_mut().for_each(|frame| *frame = [0.0; 2]);
+        self.held.fill([0.0; 2]);
+        self.cursor = 0;
+    }
+
+    #[inline]
+    fn step_gain(&mut self, peak: f32, knee_linear: f32, threshold_db: f32) -> f32 {
+        if peak <= knee_linear {
+            if self.gain >= 0.999_99 {
+                self.gain = 1.0;
+            } else {
+                self.gain =
+                    crate::eq::flush_denormal_f32(self.gain + (1.0 - self.gain) * self.release);
+            }
+        } else {
+            let target = from_db_f32(-reduction_db_f32(to_db_f32(peak) - threshold_db));
+            let coeff = if target < self.gain {
+                self.attack
+            } else {
+                self.release
+            };
+            self.gain = crate::eq::flush_denormal_f32(self.gain + (target - self.gain) * coeff);
+        }
+        self.gain
     }
 
     /// Limits interleaved stereo `f32` `frames` to `full_scale`.
@@ -183,37 +211,40 @@ impl LimiterF32 {
         if !(full_scale.is_finite() && full_scale > 0.0) {
             return;
         }
+        let knee_linear = full_scale * KNEE_START_LINEAR;
         let threshold_db = to_db_f32(full_scale) + THRESHOLD_DB as f32;
         let ceiling = full_scale;
+        let len = self.held.len();
         let (chunks, remainder) = frames.as_chunks_mut::<2>();
         for frame in chunks {
             let peak = frame[0].abs().max(frame[1].abs());
-            let target = from_db_f32(-reduction_db_f32(to_db_f32(peak) - threshold_db));
-            let coeff = if target < self.gain {
-                self.attack
-            } else {
-                self.release
-            };
-            self.gain = crate::eq::flush_denormal_f32(self.gain + (target - self.gain) * coeff);
+            let gain = self.step_gain(peak, knee_linear, threshold_db);
 
-            self.held.push_back([frame[0], frame[1]]);
-            let due = self.held.pop_front().unwrap_or([0.0; 2]);
-            frame[0] = (due[0] * self.gain).clamp(-ceiling, ceiling);
-            frame[1] = (due[1] * self.gain).clamp(-ceiling, ceiling);
+            let due = self.held[self.cursor];
+            self.held[self.cursor] = [frame[0], frame[1]];
+            self.cursor += 1;
+            if self.cursor == len {
+                self.cursor = 0;
+            }
+            if gain == 1.0 {
+                frame[0] = due[0].clamp(-ceiling, ceiling);
+                frame[1] = due[1].clamp(-ceiling, ceiling);
+            } else {
+                frame[0] = (due[0] * gain).clamp(-ceiling, ceiling);
+                frame[1] = (due[1] * gain).clamp(-ceiling, ceiling);
+            }
         }
         if !remainder.is_empty() {
             let peak = remainder[0].abs();
-            let target = from_db_f32(-reduction_db_f32(to_db_f32(peak) - threshold_db));
-            let coeff = if target < self.gain {
-                self.attack
-            } else {
-                self.release
-            };
-            self.gain = crate::eq::flush_denormal_f32(self.gain + (target - self.gain) * coeff);
+            let gain = self.step_gain(peak, knee_linear, threshold_db);
 
-            self.held.push_back([remainder[0], 0.0]);
-            let due = self.held.pop_front().unwrap_or([0.0; 2]);
-            remainder[0] = (due[0] * self.gain).clamp(-ceiling, ceiling);
+            let due = self.held[self.cursor];
+            self.held[self.cursor] = [remainder[0], 0.0];
+            self.cursor += 1;
+            if self.cursor == len {
+                self.cursor = 0;
+            }
+            remainder[0] = (due[0] * gain).clamp(-ceiling, ceiling);
         }
     }
 }

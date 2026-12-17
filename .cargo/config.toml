@@ -11,8 +11,11 @@ rustflags = ["-C", "target-feature=+crt-static"]
 linker = "arm-webos-linux-gnueabi-gcc"
 ar = "arm-webos-linux-gnueabi-ar"
 rustflags = [
+    "-C", "target-cpu=cortex-a9",
     "-C", "target-feature=+neon,+vfp3,-soft-float",
     "-C", "link-arg=-static-libstdc++",
+    "-C", "link-arg=-Wl,--gc-sections",
+    "-C", "link-arg=-Wl,--as-needed",
     "-C", "link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib",
 ]
 

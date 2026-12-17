@@ -157,6 +157,7 @@ fn webos_glibc_compat() {
             "-Werror",
             "-DWEBOS_WRAP_SYSCALL",
             "-march=armv7-a",
+            "-mtune=cortex-a9",
             "-mfpu=neon-vfpv3",
             "-mfloat-abi=softfp",
             source,

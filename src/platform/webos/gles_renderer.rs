@@ -3,6 +3,7 @@
 //! Designed for ARM Mali-400 MP (OpenGL ES 2.0, GLSL ES 1.00, EGL 1.4, Wayland)
 //! without any desktop OpenGL extensions or desktop-only GL calls.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -205,6 +206,18 @@ pub struct GlesCapabilities {
     pub has_vao: bool,
     pub has_npot: bool,
     pub use_u16_indices: bool,
+    pub is_software_renderer: bool,
+}
+
+/// Returns `true` when `GL_RENDERER` matches a known software rasterizer
+/// (`llvmpipe`, `softpipe`, `swrast`, or `swiftshader`, case-insensitive).
+#[must_use]
+pub fn is_software_gl_renderer(renderer: &str) -> bool {
+    let lower = renderer.to_ascii_lowercase();
+    lower.contains("llvmpipe")
+        || lower.contains("softpipe")
+        || lower.contains("swrast")
+        || lower.contains("swiftshader")
 }
 
 /// Probes OpenGL ES capabilities from an active `glow::Context`.
@@ -230,6 +243,7 @@ pub fn probe_gles_capabilities(gl: &glow::Context, negotiated: (u8, u8)) -> Gles
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let use_u16_indices = is_gles2 && (force_u16 || !has_uint_indices);
+    let is_software_renderer = is_software_gl_renderer(&renderer);
 
     GlesCapabilities {
         gl_es_version: negotiated,
@@ -242,6 +256,7 @@ pub fn probe_gles_capabilities(gl: &glow::Context, negotiated: (u8, u8)) -> Gles
         has_vao,
         has_npot,
         use_u16_indices,
+        is_software_renderer,
     }
 }
 
@@ -444,13 +459,56 @@ pub fn translate_es2_internal_format(internalformat: i32, format: u32) -> i32 {
     }
 }
 
-/// Downcasts native-endian `u32` element indices to `u16` using `as_chunks::<4>()`.
+thread_local! {
+    static U16_SCRATCH: RefCell<Vec<u16>> = RefCell::new(Vec::with_capacity(4096));
+}
+
+/// Downcasts native-endian `u32` element indices into a reusable `Vec<u16>` scratch buffer.
+///
+/// Uses an aligned `&[u32]` fast path for LLVM auto-vectorization (ARMv7 NEON `vqmovn.u32`)
+/// and falls back to `as_chunks::<4>()` for unaligned slices.
+pub fn downcast_u32_indices_into_u16(bytes: &[u8], out: &mut Vec<u16>) {
+    let count = bytes.len() / 4;
+    out.clear();
+    out.reserve(count);
+
+    let (prefix, aligned, suffix) = unsafe { bytes.align_to::<u32>() };
+    if prefix.is_empty() && suffix.len() < 4 {
+        out.extend(
+            aligned
+                .iter()
+                .map(|&idx| idx.min(u32::from(u16::MAX)) as u16),
+        );
+    } else {
+        let (chunks, _) = bytes.as_chunks::<4>();
+        out.extend(
+            chunks
+                .iter()
+                .map(|&chunk| u32::from_ne_bytes(chunk).min(u32::from(u16::MAX)) as u16),
+        );
+    }
+}
+
+/// Zero-allocation helper that downcasts `u32` element indices into the thread-local
+/// `U16_SCRATCH` buffer and passes the resulting `&[u16]` slice to `f`.
+pub fn with_downcast_u32_indices_scratch<R>(bytes: &[u8], f: impl FnOnce(&[u16]) -> R) -> R {
+    U16_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            downcast_u32_indices_into_u16(bytes, &mut buf);
+            f(&buf)
+        }
+        Err(_) => {
+            let mut fallback = Vec::with_capacity(bytes.len() / 4);
+            downcast_u32_indices_into_u16(bytes, &mut fallback);
+            f(&fallback)
+        }
+    })
+}
+
+/// Downcasts native-endian `u32` element indices to a newly allocated `Vec<u16>`.
 pub fn downcast_u32_indices_to_u16(bytes: &[u8]) -> Vec<u16> {
     let mut u16_buf = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.as_chunks::<4>().0 {
-        let idx = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        u16_buf.push(idx.min(u32::from(u16::MAX)) as u16);
-    }
+    downcast_u32_indices_into_u16(bytes, &mut u16_buf);
     u16_buf
 }
 
@@ -465,13 +523,29 @@ pub fn translate_draw_elements_type(ty: u32, downcast_u32: bool) -> u32 {
     }
 }
 
+/// Adjusts the element buffer byte-offset pointer when downcasting `GL_UNSIGNED_INT` (4 bytes)
+/// to `GL_UNSIGNED_SHORT` (2 bytes) by halving the byte offset.
+#[inline]
+pub fn translate_draw_elements_offset(
+    ty: u32,
+    indices: *const c_void,
+    downcast_u32: bool,
+) -> *const c_void {
+    const GL_UNSIGNED_INT: u32 = 0x1405;
+    if downcast_u32 && ty == GL_UNSIGNED_INT {
+        ((indices as usize) / 2) as *const c_void
+    } else {
+        indices
+    }
+}
+
 unsafe extern "C" fn webos_gl_shader_source(
     shader: u32,
     count: i32,
     string: *const *const c_char,
     length: *const i32,
 ) {
-    let raw = REAL_GL_SHADER_SOURCE.load(Ordering::SeqCst);
+    let raw = REAL_GL_SHADER_SOURCE.load(Ordering::Acquire);
     if raw.is_null() {
         return;
     }
@@ -520,7 +594,7 @@ unsafe extern "C" fn webos_gl_tex_image_2d(
     ty: u32,
     pixels: *const c_void,
 ) {
-    let raw = REAL_GL_TEX_IMAGE_2D.load(Ordering::SeqCst);
+    let raw = REAL_GL_TEX_IMAGE_2D.load(Ordering::Acquire);
     if raw.is_null() {
         return;
     }
@@ -548,7 +622,7 @@ unsafe extern "C" fn webos_gl_buffer_data(
     data: *const c_void,
     usage: u32,
 ) {
-    let raw = REAL_GL_BUFFER_DATA.load(Ordering::SeqCst);
+    let raw = REAL_GL_BUFFER_DATA.load(Ordering::Acquire);
     if raw.is_null() {
         return;
     }
@@ -562,15 +636,14 @@ unsafe extern "C" fn webos_gl_buffer_data(
     {
         record_u32_downcast();
         let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
-        let u16_buf = downcast_u32_indices_to_u16(bytes);
-        unsafe {
+        with_downcast_u32_indices_scratch(bytes, |u16_buf| unsafe {
             real_fn(
                 target,
                 (u16_buf.len() * 2) as isize,
                 u16_buf.as_ptr().cast::<c_void>(),
                 usage,
             )
-        };
+        });
         return;
     }
     unsafe { real_fn(target, size, data, usage) };
@@ -582,14 +655,16 @@ unsafe extern "C" fn webos_gl_draw_elements(
     ty: u32,
     indices: *const c_void,
 ) {
-    let raw = REAL_GL_DRAW_ELEMENTS.load(Ordering::SeqCst);
+    let raw = REAL_GL_DRAW_ELEMENTS.load(Ordering::Acquire);
     if raw.is_null() {
         return;
     }
     let real_fn: GlDrawElementsFn = unsafe { std::mem::transmute(raw) };
     record_draw_call(count.max(0) as u32 / 3);
-    let fixed_ty = translate_draw_elements_type(ty, DOWNCAST_U32_INDICES.load(Ordering::Relaxed));
-    unsafe { real_fn(mode, count, fixed_ty, indices) };
+    let downcast = DOWNCAST_U32_INDICES.load(Ordering::Relaxed);
+    let fixed_ty = translate_draw_elements_type(ty, downcast);
+    let fixed_indices = translate_draw_elements_offset(ty, indices, downcast);
+    unsafe { real_fn(mode, count, fixed_ty, fixed_indices) };
 }
 
 /// Dynamically loaded `libGLESv2.so.2` handle.
@@ -936,6 +1011,51 @@ mod tests {
         assert_eq!(translate_draw_elements_type(0x1405, true), 0x1403);
         assert_eq!(translate_draw_elements_type(0x1405, false), 0x1405);
         assert_eq!(translate_draw_elements_type(0x1403, true), 0x1403);
+
+        // Byte-offset halving when downcasting GL_UNSIGNED_INT (4B) -> GL_UNSIGNED_SHORT (2B).
+        assert_eq!(
+            translate_draw_elements_offset(0x1405, std::ptr::null(), true),
+            std::ptr::null()
+        );
+        assert_eq!(
+            translate_draw_elements_offset(0x1405, 24_usize as *const c_void, true) as usize,
+            12
+        );
+        assert_eq!(
+            translate_draw_elements_offset(0x1405, 24_usize as *const c_void, false) as usize,
+            24
+        );
+        assert_eq!(
+            translate_draw_elements_offset(0x1403, 24_usize as *const c_void, true) as usize,
+            24
+        );
+
+        // Zero-alloc reusable scratch path + unaligned slice fallback.
+        let mut scratch = Vec::with_capacity(16);
+        downcast_u32_indices_into_u16(&raw, &mut scratch);
+        assert_eq!(scratch, vec![0, 1, 65535, 65535]);
+        let cap_before = scratch.capacity();
+        downcast_u32_indices_into_u16(&raw, &mut scratch);
+        assert_eq!(scratch.capacity(), cap_before);
+
+        let mut unaligned = vec![0xAA_u8];
+        unaligned.extend_from_slice(&raw);
+        let scratch_res = with_downcast_u32_indices_scratch(&unaligned[1..], |outer| {
+            let inner = with_downcast_u32_indices_scratch(&raw, |s| s.to_vec());
+            assert_eq!(inner, vec![0, 1, 65535, 65535]);
+            outer.to_vec()
+        });
+        assert_eq!(scratch_res, vec![0, 1, 65535, 65535]);
+    }
+
+    #[test]
+    fn detects_software_gl_renderers_case_insensitively() {
+        assert!(is_software_gl_renderer("llvmpipe (LLVM 18.1.3, 256 bits)"));
+        assert!(is_software_gl_renderer("Mesa Softpipe"));
+        assert!(is_software_gl_renderer("SWRAST"));
+        assert!(is_software_gl_renderer("Google SwiftShader"));
+        assert!(!is_software_gl_renderer("Mali-400 MP"));
+        assert!(!is_software_gl_renderer("Mali-T860"));
     }
 
     #[test]

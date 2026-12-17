@@ -4,8 +4,11 @@
 //! Loads LG's native `/usr/lib/libSDL2-2.0.so.0` before any bundled fallback
 //! (`WEBOS_CONSTRAINTS.md` §2.1) and negotiates OpenGL ES 2.0 before 3.0.
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::platform::webos::log_server;
 
@@ -25,6 +28,7 @@ pub const SDL_GL_ALPHA_SIZE: c_int = 3;
 pub const SDL_GL_DOUBLEBUFFER: c_int = 5;
 pub const SDL_GL_DEPTH_SIZE: c_int = 6;
 pub const SDL_GL_STENCIL_SIZE: c_int = 7;
+pub const SDL_GL_ACCELERATED_VISUAL: c_int = 15;
 pub const SDL_GL_CONTEXT_MAJOR_VERSION: c_int = 17;
 pub const SDL_GL_CONTEXT_MINOR_VERSION: c_int = 18;
 pub const SDL_GL_CONTEXT_PROFILE_MASK: c_int = 21;
@@ -168,49 +172,118 @@ pub struct DecodedSdlKey {
     pub webos_shifted_abi: bool,
 }
 
-impl DecodedSdlKey {
-    #[must_use]
-    pub fn from_sdl_event(ev: &SdlEvent) -> Self {
-        let raw = unsafe { ev.padding };
-        let std_state = raw[12];
-        let std_repeat = raw[13];
-        let std_scancode = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
-        let std_sym = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
-        let std_mod = u16::from_ne_bytes([raw[24], raw[25]]);
+const SDL_KEY_ABI_UNKNOWN: u8 = 0;
+const SDL_KEY_ABI_STANDARD: u8 = 1;
+const SDL_KEY_ABI_WEBOS_SHIFTED: u8 = 2;
 
-        let wos_state = raw[16];
-        let wos_repeat = raw[17];
+static LATCHED_SDL_KEY_ABI: AtomicU8 = AtomicU8::new(SDL_KEY_ABI_UNKNOWN);
+
+/// Explicit ABI hint for stateless decoding via [`DecodedSdlKey::from_sdl_event_with_hint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdlKeyAbiHint {
+    Auto,
+    Standard,
+    WebOsShifted,
+}
+
+impl DecodedSdlKey {
+    /// Detects whether raw `SDL_KeyboardEvent` bytes decisively match the LG webOS 3.5
+    /// +4-byte shifted ABI (`Some(true)`) or standard SDL2 ABI (`Some(false)`).
+    fn detect_webos_abi(raw: &[u8; 64]) -> Option<bool> {
+        let std_state = raw[12];
+        let std_scancode = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
         let wos_scancode = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
-        let wos_sym = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
-        let wos_mod = u16::from_ne_bytes([raw[28], raw[29]]);
 
         // On LG webOS 3.5 `/usr/lib/libSDL2-2.0.so.0`, bytes 16..20 hold `state` (0/1),
         // `repeat` (0/1), and 2 uninitialized padding bytes (observed on real TV as 0x8080,
         // 0x0000, or 0x00ff -> 0x00ff0001), while `keysym.scancode` starts at byte 20 and
         // `keysym.sym` at byte 24. Standard SDL2 USB-HID scancodes live in 4..=512 (never
-        // <= 1, negative, > 512, or 0x0101 repeat+pressed with a valid shifted scancode).
-        let looks_like_webos_abi = (!(4..=512).contains(&std_scancode) || std_scancode == 0x0101)
+        // <= 1, negative, > 512, or 0x0100/0x0101/0x0200 state+repeat with a valid shifted scancode).
+        let looks_like_webos_abi = (!(4..=512).contains(&std_scancode)
+            || matches!(std_scancode, 0x0100 | 0x0101 | 0x0200))
             && (4..=1024).contains(&wos_scancode);
 
         if looks_like_webos_abi {
+            Some(true)
+        } else if (4..=512).contains(&std_scancode) && (std_state == 0 || std_state == 1) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Statelessly decodes an `SDL_KeyboardEvent` using the provided [`SdlKeyAbiHint`].
+    #[must_use]
+    pub fn from_sdl_event_with_hint(ev: &SdlEvent, abi_hint: SdlKeyAbiHint) -> Self {
+        let raw = unsafe { ev.padding };
+        let use_webos = match abi_hint {
+            SdlKeyAbiHint::Standard => false,
+            SdlKeyAbiHint::WebOsShifted => true,
+            SdlKeyAbiHint::Auto => Self::detect_webos_abi(&raw).unwrap_or(false),
+        };
+
+        if use_webos {
             Self {
-                scancode: wos_scancode,
-                sym: wos_sym,
-                r#mod: wos_mod,
-                state: wos_state,
-                repeat: wos_repeat,
+                scancode: i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]),
+                sym: i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]),
+                r#mod: u16::from_ne_bytes([raw[28], raw[29]]),
+                state: raw[16],
+                repeat: raw[17],
                 webos_shifted_abi: true,
             }
         } else {
             Self {
-                scancode: std_scancode,
-                sym: std_sym,
-                r#mod: std_mod,
-                state: std_state,
-                repeat: std_repeat,
+                scancode: i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]),
+                sym: i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]),
+                r#mod: u16::from_ne_bytes([raw[24], raw[25]]),
+                state: raw[12],
+                repeat: raw[13],
                 webos_shifted_abi: false,
             }
         }
+    }
+
+    /// Decodes an `SDL_KeyboardEvent`, latching the detected ABI once on the first
+    /// decisive `SDL_KEYDOWN` event so uninitialized padding bytes on later events
+    /// can never flip the ABI classification.
+    #[must_use]
+    pub fn from_sdl_event(ev: &SdlEvent) -> Self {
+        let hint = match LATCHED_SDL_KEY_ABI.load(Ordering::Relaxed) {
+            SDL_KEY_ABI_STANDARD => SdlKeyAbiHint::Standard,
+            SDL_KEY_ABI_WEBOS_SHIFTED => SdlKeyAbiHint::WebOsShifted,
+            _ => {
+                let raw = unsafe { ev.padding };
+                let ev_type = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                if let Some(is_webos) = Self::detect_webos_abi(&raw) {
+                    if ev_type == SDL_KEYDOWN {
+                        let latched = if is_webos {
+                            SDL_KEY_ABI_WEBOS_SHIFTED
+                        } else {
+                            SDL_KEY_ABI_STANDARD
+                        };
+                        let _ = LATCHED_SDL_KEY_ABI.compare_exchange(
+                            SDL_KEY_ABI_UNKNOWN,
+                            latched,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    if is_webos {
+                        SdlKeyAbiHint::WebOsShifted
+                    } else {
+                        SdlKeyAbiHint::Standard
+                    }
+                } else {
+                    SdlKeyAbiHint::Auto
+                }
+            }
+        };
+        Self::from_sdl_event_with_hint(ev, hint)
+    }
+
+    #[cfg(test)]
+    fn reset_abi_latch() {
+        LATCHED_SDL_KEY_ABI.store(SDL_KEY_ABI_UNKNOWN, Ordering::Relaxed);
     }
 }
 
@@ -259,6 +332,7 @@ pub type SdlInitFn = unsafe extern "C" fn(flags: u32) -> c_int;
 pub type SdlQuitFn = unsafe extern "C" fn();
 pub type SdlSetHintFn = unsafe extern "C" fn(name: *const c_char, value: *const c_char) -> c_int;
 pub type SdlGlSetAttributeFn = unsafe extern "C" fn(attr: c_int, value: c_int) -> c_int;
+pub type SdlGlResetAttributesFn = unsafe extern "C" fn();
 pub type SdlCreateWindowFn = unsafe extern "C" fn(
     title: *const c_char,
     x: c_int,
@@ -299,6 +373,7 @@ pub struct Sdl2Api {
     pub quit: SdlQuitFn,
     pub set_hint: SdlSetHintFn,
     pub gl_set_attribute: SdlGlSetAttributeFn,
+    pub gl_reset_attributes: Option<SdlGlResetAttributesFn>,
     pub create_window: SdlCreateWindowFn,
     pub destroy_window: SdlDestroyWindowFn,
     pub gl_create_context: SdlGlCreateContextFn,
@@ -380,6 +455,7 @@ impl Sdl2Api {
                 quit: sym!(c"SDL_Quit", SdlQuitFn),
                 set_hint: sym!(c"SDL_SetHint", SdlSetHintFn),
                 gl_set_attribute: sym!(c"SDL_GL_SetAttribute", SdlGlSetAttributeFn),
+                gl_reset_attributes: opt_sym!(c"SDL_GL_ResetAttributes", SdlGlResetAttributesFn),
                 create_window: sym!(c"SDL_CreateWindow", SdlCreateWindowFn),
                 destroy_window: sym!(c"SDL_DestroyWindow", SdlDestroyWindowFn),
                 gl_create_context: sym!(c"SDL_GL_CreateContext", SdlGlCreateContextFn),
@@ -708,15 +784,13 @@ pub fn resolve_requested_window_size(
         }
     }
 
-    if let Some((w, h)) = desktop_mode
-        && w > 0
-        && h > 0
-    {
-        return clamp_dims(w, h);
-    }
-
+    // Default to 1280x720 for ARM Mali-400 MP fill-rate safety unless
+    // SPOTIFAST_WEBOS_RESOLUTION explicitly requests 1080p, 4k, auto, or WxH.
     (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
 }
+
+static CACHED_SCALE_OVERRIDE: OnceLock<Option<f32>> = OnceLock::new();
+static CACHED_OVERSCAN_RATIO: OnceLock<f32> = OnceLock::new();
 
 fn read_scale_override_env() -> Option<f32> {
     std::env::var("SPOTIFAST_WEBOS_SCALE")
@@ -733,13 +807,78 @@ fn read_overscan_ratio_env() -> f32 {
         .unwrap_or(0.0)
 }
 
+fn cached_scale_override() -> Option<f32> {
+    *CACHED_SCALE_OVERRIDE.get_or_init(read_scale_override_env)
+}
+
+fn cached_overscan_ratio() -> f32 {
+    *CACHED_OVERSCAN_RATIO.get_or_init(read_overscan_ratio_env)
+}
+
+fn allow_software_gl_env() -> bool {
+    std::env::var("SPOTIFAST_ALLOW_SW_GL")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlesAttrProfile {
+    alpha_size: c_int,
+    accelerated_visual: Option<c_int>,
+}
+
+/// Returns ordered EGL/SDL2 visual attribute fallback profiles:
+/// - Prefers `SDL_GL_ALPHA_SIZE = 0` (Wayland opaque scanout fast-path) before `8`.
+/// - Requests `SDL_GL_ACCELERATED_VISUAL = 1` first when `allow_sw_gl` is `false`,
+///   falling back to unset so Mesa `llvmpipe` CI E2E keeps working seamlessly.
+fn gles_attr_profiles(allow_sw_gl: bool) -> Vec<GlesAttrProfile> {
+    if allow_sw_gl {
+        vec![
+            GlesAttrProfile {
+                alpha_size: 0,
+                accelerated_visual: None,
+            },
+            GlesAttrProfile {
+                alpha_size: 8,
+                accelerated_visual: None,
+            },
+        ]
+    } else {
+        vec![
+            GlesAttrProfile {
+                alpha_size: 0,
+                accelerated_visual: Some(1),
+            },
+            GlesAttrProfile {
+                alpha_size: 8,
+                accelerated_visual: Some(1),
+            },
+            GlesAttrProfile {
+                alpha_size: 0,
+                accelerated_visual: None,
+            },
+            GlesAttrProfile {
+                alpha_size: 8,
+                accelerated_visual: None,
+            },
+        ]
+    }
+}
+
 /// Owns the SDL2 lifecycle, fullscreen Wayland/EGL window, and OpenGL ES context.
 pub struct WebOsWindow {
     sdl: Sdl2Api,
     window: *mut c_void,
     gl_ctx: *mut c_void,
     negotiated_gles: (u8, u8),
+    active_profile: GlesAttrProfile,
+    last_swap_interval: Cell<c_int>,
     requested_size: (i32, i32),
+    cached_window_size: (i32, i32),
+    cached_metrics: DisplayMetrics,
 }
 
 impl WebOsWindow {
@@ -806,63 +945,89 @@ impl WebOsWindow {
         let mut window: *mut c_void = std::ptr::null_mut();
         let mut gl_ctx: *mut c_void = std::ptr::null_mut();
         let mut negotiated_gles = (2_u8, 0_u8);
+        let mut active_profile = GlesAttrProfile {
+            alpha_size: 0,
+            accelerated_visual: None,
+        };
         let mut attempt_errors: Vec<String> = Vec::new();
+        let profiles = gles_attr_profiles(allow_software_gl_env());
 
-        for (major, minor) in gles_fallback_order() {
-            log_server::set_checkpoint(4);
-            log_server::push_log(
-                "INFO",
-                &format!(
-                    "Attempting GLES {major}.{minor} window + context ({}x{})...",
-                    requested_size.0, requested_size.1
-                ),
-            );
-            Self::set_gles_attributes(&sdl, major, minor);
+        'gles_versions: for (major, minor) in gles_fallback_order() {
+            for profile in &profiles {
+                log_server::set_checkpoint(4);
+                log_server::push_log(
+                    "INFO",
+                    &format!(
+                        "Attempting GLES {major}.{minor} window + context ({}x{}, alpha={}, accel={:?})...",
+                        requested_size.0,
+                        requested_size.1,
+                        profile.alpha_size,
+                        profile.accelerated_visual,
+                    ),
+                );
+                Self::set_gles_attributes(&sdl, major, minor, *profile);
 
-            let w = unsafe {
-                (sdl.create_window)(
-                    c"Spotifast".as_ptr(),
-                    SDL_WINDOWPOS_UNDEFINED,
-                    SDL_WINDOWPOS_UNDEFINED,
-                    requested_size.0,
-                    requested_size.1,
-                    SDL_WINDOW_OPENGL
-                        | SDL_WINDOW_SHOWN
-                        | SDL_WINDOW_FULLSCREEN
-                        | SDL_WINDOW_ALLOW_HIGHDPI,
-                )
-            };
-            if w.is_null() {
+                let w = unsafe {
+                    (sdl.create_window)(
+                        c"Spotifast".as_ptr(),
+                        SDL_WINDOWPOS_UNDEFINED,
+                        SDL_WINDOWPOS_UNDEFINED,
+                        requested_size.0,
+                        requested_size.1,
+                        SDL_WINDOW_OPENGL
+                            | SDL_WINDOW_SHOWN
+                            | SDL_WINDOW_FULLSCREEN
+                            | SDL_WINDOW_ALLOW_HIGHDPI,
+                    )
+                };
+                if w.is_null() {
+                    let err = sdl.last_error();
+                    log_server::push_log(
+                        "WARN",
+                        &format!(
+                            "SDL_CreateWindow (GLES {major}.{minor}, alpha={}, accel={:?}) failed: {err}",
+                            profile.alpha_size, profile.accelerated_visual
+                        ),
+                    );
+                    attempt_errors.push(format!(
+                        "GLES {major}.{minor} window (alpha={}, accel={:?}): {err}",
+                        profile.alpha_size, profile.accelerated_visual
+                    ));
+                    continue;
+                }
+
+                log_server::set_checkpoint(5);
+                let ctx = unsafe { (sdl.gl_create_context)(w) };
+                if !ctx.is_null() {
+                    window = w;
+                    gl_ctx = ctx;
+                    negotiated_gles = (major, minor);
+                    active_profile = *profile;
+                    log_server::push_log(
+                        "INFO",
+                        &format!(
+                            "SDL_GL_CreateContext succeeded for GLES {major}.{minor} (alpha={}, depth=0, stencil=0, accel={:?})",
+                            profile.alpha_size, profile.accelerated_visual
+                        ),
+                    );
+                    break 'gles_versions;
+                }
+
                 let err = sdl.last_error();
                 log_server::push_log(
                     "WARN",
-                    &format!("SDL_CreateWindow (GLES {major}.{minor}) failed: {err}"),
+                    &format!(
+                        "SDL_GL_CreateContext (GLES {major}.{minor}, alpha={}, accel={:?}) failed: {err}",
+                        profile.alpha_size, profile.accelerated_visual
+                    ),
                 );
-                attempt_errors.push(format!("GLES {major}.{minor} window: {err}"));
-                continue;
-            }
-
-            log_server::set_checkpoint(5);
-            let ctx = unsafe { (sdl.gl_create_context)(w) };
-            if !ctx.is_null() {
-                window = w;
-                gl_ctx = ctx;
-                negotiated_gles = (major, minor);
-                log_server::push_log(
-                    "INFO",
-                    &format!("SDL_GL_CreateContext succeeded for GLES {major}.{minor}"),
-                );
-                break;
-            }
-
-            let err = sdl.last_error();
-            log_server::push_log(
-                "WARN",
-                &format!("SDL_GL_CreateContext (GLES {major}.{minor}) failed: {err}"),
-            );
-            attempt_errors.push(format!("GLES {major}.{minor} ctx: {err}"));
-            unsafe {
-                (sdl.destroy_window)(w);
+                attempt_errors.push(format!(
+                    "GLES {major}.{minor} ctx (alpha={}, accel={:?}): {err}",
+                    profile.alpha_size, profile.accelerated_visual
+                ));
+                unsafe {
+                    (sdl.destroy_window)(w);
+                }
             }
         }
 
@@ -874,24 +1039,40 @@ impl WebOsWindow {
             ));
         }
 
-        let win = Self {
+        let (cached_window_size, cached_metrics) =
+            Self::compute_live_metrics(&sdl, window, requested_size);
+
+        Ok(Self {
             sdl,
             window,
             gl_ctx,
             negotiated_gles,
+            active_profile,
+            last_swap_interval: Cell::new(1),
             requested_size,
-        };
-        let _ = win.set_swap_interval(1);
-        Ok(win)
+            cached_window_size,
+            cached_metrics,
+        })
     }
 
-    fn set_gles_attributes(sdl: &Sdl2Api, major: u8, minor: u8) {
+    fn set_gles_attributes(sdl: &Sdl2Api, major: u8, minor: u8, profile: GlesAttrProfile) {
         unsafe {
+            if let Some(reset) = sdl.gl_reset_attributes {
+                reset();
+            } else {
+                // SDL2 default "don't care" value when SDL_GL_ResetAttributes is absent.
+                (sdl.gl_set_attribute)(SDL_GL_ACCELERATED_VISUAL, -1);
+            }
             (sdl.gl_set_attribute)(SDL_GL_RED_SIZE, 8);
             (sdl.gl_set_attribute)(SDL_GL_GREEN_SIZE, 8);
             (sdl.gl_set_attribute)(SDL_GL_BLUE_SIZE, 8);
-            (sdl.gl_set_attribute)(SDL_GL_ALPHA_SIZE, 8);
+            (sdl.gl_set_attribute)(SDL_GL_ALPHA_SIZE, profile.alpha_size);
             (sdl.gl_set_attribute)(SDL_GL_DOUBLEBUFFER, 1);
+            (sdl.gl_set_attribute)(SDL_GL_DEPTH_SIZE, 0);
+            (sdl.gl_set_attribute)(SDL_GL_STENCIL_SIZE, 0);
+            if let Some(accel) = profile.accelerated_visual {
+                (sdl.gl_set_attribute)(SDL_GL_ACCELERATED_VISUAL, accel);
+            }
             (sdl.gl_set_attribute)(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
             (sdl.gl_set_attribute)(SDL_GL_CONTEXT_MAJOR_VERSION, c_int::from(major));
             (sdl.gl_set_attribute)(SDL_GL_CONTEXT_MINOR_VERSION, c_int::from(minor));
@@ -908,22 +1089,40 @@ impl WebOsWindow {
         }
 
         let mut errors = Vec::new();
-        for (major, minor) in gles_fallback_order() {
-            Self::set_gles_attributes(&self.sdl, major, minor);
-            let ctx = unsafe { (self.sdl.gl_create_context)(self.window) };
-            if !ctx.is_null() {
-                self.gl_ctx = ctx;
-                self.negotiated_gles = (major, minor);
-                self.make_current()?;
-                let _ = self.set_swap_interval(1);
-                log_server::push_log(
-                    "INFO",
-                    &format!("Recreated GLES {major}.{minor} context after device reset"),
-                );
-                return Ok((major, minor));
+        let mut profiles = Vec::with_capacity(5);
+        profiles.push(self.active_profile);
+        for candidate in gles_attr_profiles(allow_software_gl_env()) {
+            if candidate != self.active_profile {
+                profiles.push(candidate);
             }
-            let err = self.sdl.last_error();
-            errors.push(format!("GLES {major}.{minor}: {err}"));
+        }
+        let swap_interval = self.last_swap_interval.get();
+        for (major, minor) in gles_fallback_order() {
+            for profile in &profiles {
+                Self::set_gles_attributes(&self.sdl, major, minor, *profile);
+                let ctx = unsafe { (self.sdl.gl_create_context)(self.window) };
+                if !ctx.is_null() {
+                    self.gl_ctx = ctx;
+                    self.negotiated_gles = (major, minor);
+                    self.active_profile = *profile;
+                    self.make_current()?;
+                    let _ = self.set_swap_interval(swap_interval);
+                    let _ = self.refresh_metrics();
+                    log_server::push_log(
+                        "INFO",
+                        &format!(
+                            "Recreated GLES {major}.{minor} context after device reset (alpha={}, accel={:?})",
+                            profile.alpha_size, profile.accelerated_visual
+                        ),
+                    );
+                    return Ok((major, minor));
+                }
+                let err = self.sdl.last_error();
+                errors.push(format!(
+                    "GLES {major}.{minor} (alpha={}, accel={:?}): {err}",
+                    profile.alpha_size, profile.accelerated_visual
+                ));
+            }
         }
 
         Err(format!(
@@ -932,9 +1131,51 @@ impl WebOsWindow {
         ))
     }
 
-    /// Queries the current window size and GL drawable size and computes `DisplayMetrics`.
-    pub fn query_metrics(&self) -> DisplayMetrics {
-        let win_size = self.window_size();
+    fn compute_live_metrics(
+        sdl: &Sdl2Api,
+        window: *mut c_void,
+        requested_size: (i32, i32),
+    ) -> ((i32, i32), DisplayMetrics) {
+        let mut w = requested_size.0;
+        let mut h = requested_size.1;
+        if let Some(get_size) = sdl.get_window_size {
+            unsafe {
+                get_size(window, &mut w, &mut h);
+            }
+        }
+        let win_size = (w.max(1), h.max(1));
+
+        let mut draw_w = win_size.0;
+        let mut draw_h = win_size.1;
+        if let Some(get_drawable) = sdl.gl_get_drawable_size {
+            unsafe {
+                get_drawable(window, &mut draw_w, &mut draw_h);
+            }
+        }
+        let metrics = compute_display_metrics(
+            win_size,
+            (draw_w, draw_h),
+            cached_scale_override(),
+            cached_overscan_ratio(),
+        );
+        (win_size, metrics)
+    }
+
+    /// Re-queries SDL window/drawable sizes and updates the cached `DisplayMetrics`.
+    ///
+    /// Call on resize or context recreation so per-frame [`Self::query_metrics`] stays
+    /// zero-FFI and zero-`std::env::var`.
+    pub fn refresh_metrics(&mut self) -> DisplayMetrics {
+        let (win_size, metrics) =
+            Self::compute_live_metrics(&self.sdl, self.window, self.requested_size);
+        self.cached_window_size = win_size;
+        self.cached_metrics = metrics;
+        metrics
+    }
+
+    /// Updates the cached window size from a resize event and recomputes cached `DisplayMetrics`.
+    pub fn update_cached_window_size(&mut self, w: u32, h: u32) -> DisplayMetrics {
+        let win_size = (w.max(1) as i32, h.max(1) as i32);
         let mut draw_w = win_size.0;
         let mut draw_h = win_size.1;
         if let Some(get_drawable) = self.sdl.gl_get_drawable_size {
@@ -942,24 +1183,25 @@ impl WebOsWindow {
                 get_drawable(self.window, &mut draw_w, &mut draw_h);
             }
         }
-        compute_display_metrics(
+        let metrics = compute_display_metrics(
             win_size,
             (draw_w, draw_h),
-            read_scale_override_env(),
-            read_overscan_ratio_env(),
-        )
+            cached_scale_override(),
+            cached_overscan_ratio(),
+        );
+        self.cached_window_size = win_size;
+        self.cached_metrics = metrics;
+        metrics
     }
 
-    /// Returns the current SDL window size in window coordinates.
-    pub fn window_size(&self) -> (i32, i32) {
-        let mut w = self.requested_size.0;
-        let mut h = self.requested_size.1;
-        if let Some(get_size) = self.sdl.get_window_size {
-            unsafe {
-                get_size(self.window, &mut w, &mut h);
-            }
-        }
-        (w.max(1), h.max(1))
+    /// Returns the cached `DisplayMetrics` without per-frame `std::env::var` or SDL FFI.
+    pub const fn query_metrics(&self) -> DisplayMetrics {
+        self.cached_metrics
+    }
+
+    /// Returns the cached SDL window size in window coordinates.
+    pub const fn window_size(&self) -> (i32, i32) {
+        self.cached_window_size
     }
 
     pub fn swap_buffers(&self) {
@@ -974,6 +1216,7 @@ impl WebOsWindow {
         };
         let rc = unsafe { set_swap(interval) };
         if rc == 0 {
+            self.last_swap_interval.set(interval);
             Ok(())
         } else {
             Err(format!(
@@ -1164,11 +1407,58 @@ mod tests {
     }
 
     #[test]
+    fn gles_attr_profiles_prioritize_opaque_hw_visual_with_sw_fallback() {
+        let hw = gles_attr_profiles(false);
+        assert_eq!(
+            hw,
+            vec![
+                GlesAttrProfile {
+                    alpha_size: 0,
+                    accelerated_visual: Some(1),
+                },
+                GlesAttrProfile {
+                    alpha_size: 8,
+                    accelerated_visual: Some(1),
+                },
+                GlesAttrProfile {
+                    alpha_size: 0,
+                    accelerated_visual: None,
+                },
+                GlesAttrProfile {
+                    alpha_size: 8,
+                    accelerated_visual: None,
+                },
+            ]
+        );
+
+        let sw = gles_attr_profiles(true);
+        assert_eq!(
+            sw,
+            vec![
+                GlesAttrProfile {
+                    alpha_size: 0,
+                    accelerated_visual: None,
+                },
+                GlesAttrProfile {
+                    alpha_size: 8,
+                    accelerated_visual: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn resolve_window_size_handles_defaults_presets_and_clamping() {
         assert_eq!(resolve_requested_window_size(None, None), (1280, 720));
+        // Defaults to 720p for Mali-400 MP fill-rate safety even on 1080p/4K desktops
+        // unless SPOTIFAST_WEBOS_RESOLUTION explicitly overrides it.
         assert_eq!(
             resolve_requested_window_size(Some((1920, 1080)), None),
-            (1920, 1080)
+            (1280, 720)
+        );
+        assert_eq!(
+            resolve_requested_window_size(Some((3840, 2160)), None),
+            (1280, 720)
         );
         assert_eq!(
             resolve_requested_window_size(Some((1280, 720)), Some("4K")),
@@ -1190,6 +1480,10 @@ mod tests {
             resolve_requested_window_size(Some((3840, 2160)), Some("auto")),
             (3840, 2160)
         );
+        assert_eq!(
+            resolve_requested_window_size(Some((1920, 1080)), Some("desktop")),
+            (1920, 1080)
+        );
     }
 
     #[test]
@@ -1203,7 +1497,7 @@ mod tests {
         raw[20..24].copy_from_slice(&80i32.to_ne_bytes());
         raw[24..28].copy_from_slice(&0x4000_0050i32.to_ne_bytes());
         let ev = SdlEvent { padding: raw };
-        let decoded = DecodedSdlKey::from_sdl_event(&ev);
+        let decoded = DecodedSdlKey::from_sdl_event_with_hint(&ev, SdlKeyAbiHint::Auto);
         assert!(decoded.webos_shifted_abi);
         assert_eq!(decoded.scancode, 80);
         assert_eq!(decoded.sym, 0x4000_0050);
@@ -1215,7 +1509,10 @@ mod tests {
         raw_first[0..4].copy_from_slice(&SDL_KEYDOWN.to_ne_bytes());
         raw_first[16..20].copy_from_slice(&1u32.to_ne_bytes());
         raw_first[20..24].copy_from_slice(&482i32.to_ne_bytes());
-        let decoded_first = DecodedSdlKey::from_sdl_event(&SdlEvent { padding: raw_first });
+        let decoded_first = DecodedSdlKey::from_sdl_event_with_hint(
+            &SdlEvent { padding: raw_first },
+            SdlKeyAbiHint::Auto,
+        );
         assert!(decoded_first.webos_shifted_abi);
         assert_eq!(decoded_first.scancode, 482);
 
@@ -1225,7 +1522,10 @@ mod tests {
         raw_ff[16..20].copy_from_slice(&0x00ff_0001u32.to_ne_bytes());
         raw_ff[20..24].copy_from_slice(&80i32.to_ne_bytes());
         raw_ff[24..28].copy_from_slice(&0x4000_0050i32.to_ne_bytes());
-        let decoded_ff = DecodedSdlKey::from_sdl_event(&SdlEvent { padding: raw_ff });
+        let decoded_ff = DecodedSdlKey::from_sdl_event_with_hint(
+            &SdlEvent { padding: raw_ff },
+            SdlKeyAbiHint::Auto,
+        );
         assert!(decoded_ff.webos_shifted_abi);
         assert_eq!(decoded_ff.scancode, 80);
 
@@ -1235,9 +1535,38 @@ mod tests {
         raw_std[12] = 1;
         raw_std[16..20].copy_from_slice(&40i32.to_ne_bytes());
         raw_std[20..24].copy_from_slice(&0x0di32.to_ne_bytes());
-        let decoded_std = DecodedSdlKey::from_sdl_event(&SdlEvent { padding: raw_std });
+        let decoded_std = DecodedSdlKey::from_sdl_event_with_hint(
+            &SdlEvent { padding: raw_std },
+            SdlKeyAbiHint::Auto,
+        );
         assert!(!decoded_std.webos_shifted_abi);
         assert_eq!(decoded_std.scancode, 40);
         assert_eq!(decoded_std.sym, 0x0d);
+    }
+
+    #[test]
+    fn from_sdl_event_latches_webos_abi_on_first_decisive_keydown() {
+        DecodedSdlKey::reset_abi_latch();
+
+        // Decisive webOS KEY_DOWN latches webOS +4 ABI.
+        let mut raw_wos = [0u8; 64];
+        raw_wos[0..4].copy_from_slice(&SDL_KEYDOWN.to_ne_bytes());
+        raw_wos[16..20].copy_from_slice(&0x8080_0001u32.to_ne_bytes());
+        raw_wos[20..24].copy_from_slice(&79i32.to_ne_bytes());
+        let first = DecodedSdlKey::from_sdl_event(&SdlEvent { padding: raw_wos });
+        assert!(first.webos_shifted_abi);
+        assert_eq!(first.scancode, 79);
+
+        // Subsequent KEY_UP with ambiguous padding bytes (e.g. 0x0000_0028 == 40 at bytes 16..20)
+        // stays latched to webOS +4 ABI and reads real scancode 79 at bytes 20..24.
+        let mut raw_ambig = [0u8; 64];
+        raw_ambig[0..4].copy_from_slice(&SDL_KEYUP.to_ne_bytes());
+        raw_ambig[16..20].copy_from_slice(&40i32.to_ne_bytes());
+        raw_ambig[20..24].copy_from_slice(&79i32.to_ne_bytes());
+        let second = DecodedSdlKey::from_sdl_event(&SdlEvent { padding: raw_ambig });
+        assert!(second.webos_shifted_abi);
+        assert_eq!(second.scancode, 79);
+
+        DecodedSdlKey::reset_abi_latch();
     }
 }

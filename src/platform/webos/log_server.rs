@@ -7,11 +7,12 @@
 //! `http://<TV-IP>:8787/`.
 
 use std::collections::VecDeque;
-use std::fs::OpenOptions;
-use std::io::{Read as _, Write as _};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 pub const LOG_SERVER_PORT: u16 = 8787;
@@ -25,18 +26,24 @@ fn server_port() -> u16 {
         .filter(|&p| p > 0)
         .unwrap_or(LOG_SERVER_PORT)
 }
+
 const MAX_LOG_LINES: usize = 1000;
+const DISK_LOG_CHANNEL_CAP: usize = 512;
+const DISK_LOG_MAX_BYTES: u64 = 512 * 1024;
+const DISK_LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 
 struct LogState {
-    started_at: Instant,
     status: String,
     fatal_error: Option<String>,
-    previous_crash_log: Option<String>,
-    lines: VecDeque<String>,
+    lines: VecDeque<Arc<str>>,
     telemetry_json: Option<String>,
 }
 
+static STARTED_AT: OnceLock<Instant> = OnceLock::new();
 static STATE: OnceLock<Mutex<LogState>> = OnceLock::new();
+static PREVIOUS_CRASH_LOG: OnceLock<Option<Arc<str>>> = OnceLock::new();
+static DISK_LOG_TX: OnceLock<mpsc::SyncSender<Arc<str>>> = OnceLock::new();
+static DEBUG_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static LOGGER: WebOsRingLogger = WebOsRingLogger;
 static CRASH_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -64,47 +71,152 @@ pub fn set_checkpoint(step_idx: usize) {
     push_log("STEP", label);
 }
 
-fn crash_log_path() -> std::path::PathBuf {
+fn started_at() -> Instant {
+    *STARTED_AT.get_or_init(Instant::now)
+}
+
+fn crash_log_path() -> PathBuf {
     let base = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    std::path::PathBuf::from(base).join("spotifast-last.log")
+    PathBuf::from(base).join("spotifast-last.log")
+}
+
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".prev");
+    PathBuf::from(os)
+}
+
+fn previous_crash_log() -> Option<Arc<str>> {
+    PREVIOUS_CRASH_LOG
+        .get_or_init(|| {
+            std::fs::read_to_string(crash_log_path())
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(Arc::<str>::from)
+        })
+        .clone()
 }
 
 fn state() -> &'static Mutex<LogState> {
+    let _ = started_at();
     STATE.get_or_init(|| {
-        let prev = std::fs::read_to_string(crash_log_path())
-            .ok()
-            .filter(|s| !s.trim().is_empty());
         Mutex::new(LogState {
-            started_at: Instant::now(),
             status: "starting".to_string(),
             fatal_error: None,
-            previous_crash_log: prev,
             lines: VecDeque::with_capacity(MAX_LOG_LINES),
             telemetry_json: None,
         })
     })
 }
 
-/// Appends a timestamped line to the in-memory ring buffer, stderr, and `spotifast-last.log`.
+fn open_disk_log(path: &Path) -> Option<BufWriter<File>> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+        .map(BufWriter::new)
+}
+
+fn start_disk_writer() {
+    let _ = DISK_LOG_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Arc<str>>(DISK_LOG_CHANNEL_CAP);
+        let path = crash_log_path();
+        let mirror_stderr = std::env::var("SPOTIFAST_WEBOS_STDERR_LOG")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let _ = std::thread::Builder::new()
+            .name("webos-log-disk".to_string())
+            .spawn(move || run_disk_writer(rx, path, mirror_stderr));
+        tx
+    });
+}
+
+fn run_disk_writer(rx: mpsc::Receiver<Arc<str>>, path: PathBuf, mirror_stderr: bool) {
+    let mut writer = open_disk_log(&path);
+    let mut written_bytes: u64 = 0;
+    let mut dirty = false;
+    let mut last_flush = Instant::now();
+
+    loop {
+        let received = if dirty {
+            let wait = DISK_LOG_FLUSH_INTERVAL.saturating_sub(last_flush.elapsed());
+            match rx.recv_timeout(wait) {
+                Ok(line) => Some(line),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(w) = writer.as_mut() {
+                        let _ = w.flush();
+                    }
+                    dirty = false;
+                    last_flush = Instant::now();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            rx.recv().ok()
+        };
+
+        let Some(line) = received else {
+            if dirty && let Some(w) = writer.as_mut() {
+                let _ = w.flush();
+            }
+            break;
+        };
+
+        let is_fatal = line.contains("] [FATAL] ");
+        if mirror_stderr && !is_fatal {
+            eprintln!("{line}");
+        }
+
+        if writer.is_none() {
+            writer = open_disk_log(&path);
+        }
+
+        if let Some(w) = writer.as_mut() {
+            if w.write_all(line.as_bytes()).is_ok() && w.write_all(b"\n").is_ok() {
+                written_bytes = written_bytes.saturating_add((line.len() + 1) as u64);
+                dirty = true;
+            }
+
+            let is_urgent = is_fatal || line.contains("] [ERROR] ");
+            if is_urgent || last_flush.elapsed() >= DISK_LOG_FLUSH_INTERVAL {
+                let _ = w.flush();
+                dirty = false;
+                last_flush = Instant::now();
+            }
+
+            if written_bytes >= DISK_LOG_MAX_BYTES {
+                let _ = w.flush();
+                writer = None;
+                let prev_path = rotated_log_path(&path);
+                let _ = std::fs::rename(&path, &prev_path);
+                writer = open_disk_log(&path);
+                written_bytes = 0;
+                dirty = false;
+                last_flush = Instant::now();
+            }
+        }
+    }
+}
+
+/// Appends a timestamped line to the in-memory ring buffer and the async disk writer.
+/// Only `FATAL` lines write directly to stderr so UI/audio threads never block on flash I/O.
 pub fn push_log(level: &str, msg: &str) {
-    let line = {
+    let secs = started_at().elapsed().as_secs_f64();
+    let line: Arc<str> = Arc::from(format!("[{secs:8.3}s] [{level}] {msg}"));
+    {
         let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
-        let secs = guard.started_at.elapsed().as_secs_f64();
-        let line = format!("[{secs:8.3}s] [{level}] {msg}");
         if guard.lines.len() >= MAX_LOG_LINES {
             guard.lines.pop_front();
         }
-        guard.lines.push_back(line.clone());
-        line
-    };
-    eprintln!("{line}");
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(crash_log_path())
-    {
-        let _ = writeln!(f, "{line}");
-        let _ = f.flush();
+        guard.lines.push_back(Arc::clone(&line));
+    }
+    if level == "FATAL" {
+        eprintln!("{line}");
+    }
+    if let Some(tx) = DISK_LOG_TX.get() {
+        let _ = tx.try_send(line);
     }
 }
 
@@ -141,11 +253,32 @@ pub fn detect_lan_ip() -> String {
     "<TV-IP>".to_string()
 }
 
+fn is_noisy_target(target: &str) -> bool {
+    const NOISY_PREFIXES: &[&str] = &[
+        "h2", "hyper", "rustls", "reqwest", "mio", "tokio", "want", "polling",
+    ];
+    NOISY_PREFIXES.iter().any(|&prefix| {
+        target == prefix
+            || target
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with("::") || rest.starts_with('_'))
+    })
+}
+
 struct WebOsRingLogger;
 
 impl log::Log for WebOsRingLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Debug
+        let level = metadata.level();
+        if is_noisy_target(metadata.target()) {
+            return level <= log::Level::Warn;
+        }
+        let max = if DEBUG_LOG_ENABLED.load(Ordering::Relaxed) {
+            log::Level::Debug
+        } else {
+            log::Level::Info
+        };
+        level <= max
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -200,11 +333,22 @@ pub fn start() {
     }
 
     // Read previous run's log BEFORE truncating spotifast-last.log.
+    let _ = previous_crash_log();
     let _ = state();
     let _ = std::fs::write(crash_log_path(), b"");
+    start_disk_writer();
+
+    let debug_enabled = std::env::var("SPOTIFAST_WEBOS_DEBUG_LOG")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    DEBUG_LOG_ENABLED.store(debug_enabled, Ordering::Relaxed);
 
     if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Debug);
+        log::set_max_level(if debug_enabled {
+            log::LevelFilter::Debug
+        } else {
+            log::LevelFilter::Info
+        });
     }
 
     install_signal_handlers();
@@ -379,18 +523,21 @@ fn signal_banner_text() -> Option<String> {
 }
 
 fn render_plain_logs() -> String {
-    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = String::new();
+    let lines: Vec<Arc<str>> = {
+        let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        guard.lines.iter().cloned().collect()
+    };
+    let mut out = String::with_capacity(lines.len() * 80);
     if let Some(sig_msg) = signal_banner_text() {
         out.push_str(&format!("[CRASH] {sig_msg}\n"));
     }
-    for line in &guard.lines {
+    for line in &lines {
         out.push_str(line);
         out.push('\n');
     }
-    if let Some(prev) = &guard.previous_crash_log {
+    if let Some(prev) = previous_crash_log() {
         out.push_str("\n=== PREVIOUS RUN LOG ===\n");
-        out.push_str(prev);
+        out.push_str(&prev);
         if !prev.ends_with('\n') {
             out.push('\n');
         }
@@ -415,23 +562,29 @@ fn json_escape(s: &str) -> String {
 }
 
 fn render_status_json() -> String {
-    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    let uptime = guard.started_at.elapsed().as_secs_f64();
-    let fatal_opt = signal_banner_text().or_else(|| guard.fatal_error.clone());
+    let uptime = started_at().elapsed().as_secs_f64();
+    let (status, fatal_opt, telemetry, line_count) = {
+        let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.status.clone(),
+            signal_banner_text().or_else(|| guard.fatal_error.clone()),
+            guard.telemetry_json.clone(),
+            guard.lines.len(),
+        )
+    };
     let fatal = match fatal_opt {
         Some(f) => format!("\"{}\"", json_escape(&f)),
         None => "null".to_string(),
     };
     let step_idx = LAST_STEP_ID.load(Ordering::SeqCst);
     let step = STEP_NAMES.get(step_idx).copied().unwrap_or("unknown");
-    let telemetry = guard.telemetry_json.as_deref().unwrap_or("null");
+    let telemetry_str = telemetry.as_deref().unwrap_or("null");
     format!(
-        "{{\"version\":\"{}\",\"upstream_version\":\"{}\",\"status\":\"{}\",\"checkpoint\":\"{}\",\"uptime_secs\":{uptime:.2},\"log_lines\":{},\"fatal_error\":{fatal},\"telemetry\":{telemetry}}}\n",
+        "{{\"version\":\"{}\",\"upstream_version\":\"{}\",\"status\":\"{}\",\"checkpoint\":\"{}\",\"uptime_secs\":{uptime:.2},\"log_lines\":{line_count},\"fatal_error\":{fatal},\"telemetry\":{telemetry_str}}}\n",
         json_escape(WEBOS_PORT_VERSION),
         json_escape(UPSTREAM_VERSION),
-        json_escape(&guard.status),
+        json_escape(&status),
         json_escape(step),
-        guard.lines.len()
     )
 }
 
@@ -442,21 +595,21 @@ fn html_escape(s: &str) -> String {
 }
 
 fn render_html_page() -> String {
-    let (status, fatal, logs_text, prev_log, uptime) = {
+    let uptime = started_at().elapsed().as_secs();
+    let (status, fatal, lines) = {
         let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-        let mut txt = String::new();
-        for line in &guard.lines {
-            txt.push_str(line);
-            txt.push('\n');
-        }
         (
             guard.status.clone(),
             signal_banner_text().or_else(|| guard.fatal_error.clone()),
-            txt,
-            guard.previous_crash_log.clone(),
-            guard.started_at.elapsed().as_secs(),
+            guard.lines.iter().cloned().collect::<Vec<Arc<str>>>(),
         )
     };
+
+    let mut logs_text = String::with_capacity(lines.len() * 80);
+    for line in &lines {
+        logs_text.push_str(line);
+        logs_text.push('\n');
+    }
 
     let fatal_banner = match fatal {
         Some(err) => format!(
@@ -466,7 +619,7 @@ fn render_html_page() -> String {
         None => String::new(),
     };
 
-    let prev_block = match prev_log {
+    let prev_block = match previous_crash_log() {
         Some(p) => format!("<h2>Previous Run Log</h2><pre>{}</pre>", html_escape(&p)),
         None => String::new(),
     };
@@ -523,5 +676,21 @@ mod tests {
         assert!(json.contains(&format!("\"version\":\"{WEBOS_PORT_VERSION}\"")));
         let html = render_html_page();
         assert!(html.contains("Spotifast LG webOS 3.5"));
+    }
+
+    #[test]
+    fn noisy_target_filtering_matches_expected_crates() {
+        assert!(is_noisy_target("h2"));
+        assert!(is_noisy_target("h2::codec::framed_read"));
+        assert!(is_noisy_target("hyper::proto::h1"));
+        assert!(is_noisy_target("hyper_util::client::legacy"));
+        assert!(is_noisy_target("rustls::client::hs"));
+        assert!(is_noisy_target("reqwest::connect"));
+        assert!(is_noisy_target("mio::poll"));
+        assert!(is_noisy_target("tokio::runtime"));
+        assert!(is_noisy_target("want"));
+        assert!(is_noisy_target("polling::epoll"));
+        assert!(!is_noisy_target("spotifast::platform::webos"));
+        assert!(!is_noisy_target("librespot_core::session"));
     }
 }

@@ -12,6 +12,8 @@ pub mod local_files;
 pub mod log_server;
 pub mod pacing;
 pub mod paths;
+#[cfg(test)]
+mod perf_bench;
 pub mod player_engine;
 pub mod power;
 pub mod sealed_files;
@@ -21,5 +23,3 @@ pub mod tls;
 pub mod tv_auth;
 pub mod tv_ui;
 pub mod visualizer;
-#[cfg(test)]
-mod perf_bench;

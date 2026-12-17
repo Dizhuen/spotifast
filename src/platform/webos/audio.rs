@@ -33,15 +33,34 @@ pub const DEFAULT_BUFFER_SAMPLES: u16 = 1024;
 pub const MIN_BUFFER_SAMPLES: u16 = 512;
 pub const MAX_BUFFER_SAMPLES: u16 = 2048;
 
+fn shared_audio_tap_ref() -> &'static Arc<AudioTap> {
+    static SHARED_TAP: std::sync::OnceLock<Arc<AudioTap>> = std::sync::OnceLock::new();
+    SHARED_TAP.get_or_init(AudioTap::new)
+}
+
 /// Global wait-free audio tap shared between the active `WebOsAudioSink` and
 /// the pixel-art MilkDrop visualizer (zero mutex contention).
 pub fn shared_audio_tap() -> Arc<AudioTap> {
-    static SHARED_TAP: std::sync::OnceLock<Arc<AudioTap>> = std::sync::OnceLock::new();
-    Arc::clone(SHARED_TAP.get_or_init(AudioTap::new))
+    Arc::clone(shared_audio_tap_ref())
 }
 
-/// Default SPSC ring capacity in `i16` samples (`262_144` ≈ 2.73s at 48 kHz stereo).
-pub const DEFAULT_RING_CAPACITY: usize = 262_144;
+/// Gates `WebOsAudioSink` visualizer tap writes so zero atomic stores happen
+/// while the fullscreen visualizer is closed.
+static VISUALIZER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables live PCM tapping into [`shared_audio_tap`] from `WebOsAudioSink`.
+pub fn set_visualizer_active(active: bool) {
+    VISUALIZER_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Returns `true` when the visualizer is actively consuming [`shared_audio_tap`].
+#[must_use]
+pub fn is_visualizer_active() -> bool {
+    VISUALIZER_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Default SPSC ring capacity in `i16` samples (`65_536` = 128 KB ≈ 682 ms at 48 kHz stereo).
+pub const DEFAULT_RING_CAPACITY: usize = 65_536;
 
 /// Target queue-ahead duration matching upstream `src/sink.rs` (`QUEUE_AHEAD = 200ms`).
 pub const QUEUE_AHEAD_MS: u64 = 200;
@@ -68,8 +87,8 @@ pub const DUCKING_GAIN: f32 = 0.25;
 /// Smooth ramp duration when entering or leaving ducking mode.
 pub const DUCKING_RAMP_MS: u32 = 15;
 
-/// Default wait-free visualizer tap capacity in mono `f32` samples (~0.68s at 48 kHz).
-pub const DEFAULT_TAP_CAPACITY: usize = 32_768;
+/// Default wait-free visualizer tap capacity in mono `f32` samples (32 KB ≈ 170 ms at 48 kHz).
+pub const DEFAULT_TAP_CAPACITY: usize = 8_192;
 
 /// Reported when the system has no audio output at all. Matches upstream `src/sink.rs`.
 pub const NO_DEVICE: &str =
@@ -78,7 +97,8 @@ pub const NO_DEVICE: &str =
 /// Told about output failures, with a message fit for the interface. Matches upstream `src/sink.rs`.
 pub type AudioErrorHook = Arc<dyn Fn(String) + Send + Sync>;
 
-const BACKPRESSURE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const BACKPRESSURE_MIN_WAIT_MS: u64 = 10;
+const BACKPRESSURE_MAX_WAIT_MS: u64 = 45;
 const BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(250);
 const FADE_OUT_WAIT_TIMEOUT: Duration = Duration::from_millis(35);
 const CALLBACK_JOIN_TIMEOUT: Duration = Duration::from_millis(50);
@@ -403,6 +423,46 @@ impl RtGainEnvelope {
         self.level.load(Ordering::Acquire) == 0
     }
 
+    /// Estimates remaining ramp duration from the current level, target, step, and sample rate.
+    pub fn remaining_ramp_duration(&self) -> Duration {
+        let level = self.level.load(Ordering::Acquire);
+        let target = self.target.load(Ordering::Acquire);
+        let diff = level.abs_diff(target);
+        if diff == 0 {
+            return Duration::ZERO;
+        }
+        let step = self.step.load(Ordering::Relaxed).max(1);
+        let frames = u64::from(diff.div_ceil(step));
+        let rate = u64::from(self.sample_rate.load(Ordering::Relaxed).max(1));
+        let micros = frames.saturating_mul(1_000_000) / rate;
+        Duration::from_micros(micros.max(1_000))
+    }
+
+    /// Snapshots envelope state once per RT callback buffer (eliminating per-frame barriers).
+    #[inline]
+    fn begin_buffer_rt(&self) -> RtGainCursor {
+        let level = self.level.load(Ordering::Relaxed);
+        let target = self.target.load(Ordering::Acquire);
+        let step = if level != target {
+            self.step.load(Ordering::Relaxed).max(1)
+        } else {
+            0
+        };
+        RtGainCursor {
+            level,
+            target,
+            step,
+        }
+    }
+
+    /// Commits the final envelope level once per RT callback buffer when it changed.
+    #[inline]
+    fn commit_buffer_rt(&self, cursor: RtGainCursor, initial_level: u32) {
+        if cursor.level != initial_level {
+            self.level.store(cursor.level, Ordering::Release);
+        }
+    }
+
     /// Advances one frame on the real-time audio thread and returns the frame's gain.
     ///
     /// Real-time safe: zero locks, zero allocations, zero syscalls, zero panics.
@@ -421,6 +481,57 @@ impl RtGainEnvelope {
         };
         self.level.store(next, Ordering::Release);
         next as f32 / GAIN_SCALE as f32
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RtGainCursor {
+    level: u32,
+    target: u32,
+    step: u32,
+}
+
+impl RtGainCursor {
+    #[inline]
+    fn is_stationary(&self) -> bool {
+        self.level == self.target
+    }
+
+    #[inline]
+    fn is_stationary_unity(&self) -> bool {
+        self.level == GAIN_SCALE && self.target == GAIN_SCALE
+    }
+
+    #[inline]
+    fn is_stationary_silent(&self) -> bool {
+        self.level == 0 && self.target == 0
+    }
+
+    #[inline]
+    fn next_fixed(&mut self) -> u32 {
+        if self.level != self.target {
+            self.level = if self.level < self.target {
+                self.level.saturating_add(self.step).min(self.target)
+            } else {
+                self.level.saturating_sub(self.step).max(self.target)
+            };
+        }
+        self.level
+    }
+
+    #[inline]
+    fn advance_frames(&mut self, frames: usize) {
+        if self.level == self.target || frames == 0 {
+            return;
+        }
+        let delta = u64::from(self.step)
+            .saturating_mul(frames as u64)
+            .min(u64::from(u32::MAX)) as u32;
+        self.level = if self.level < self.target {
+            self.level.saturating_add(delta).min(self.target)
+        } else {
+            self.level.saturating_sub(delta).max(self.target)
+        };
     }
 }
 
@@ -1200,10 +1311,10 @@ impl AudioRingBuffer {
             if was_underrun && read_frames > 0 {
                 let fade_in_frames = read_frames.min(64);
                 for frame_idx in 0..fade_in_frames {
-                    let g = (frame_idx + 1) as f32 / fade_in_frames as f32;
+                    let gain_q15 = (((frame_idx + 1) * 32_768) / fade_in_frames) as i32;
                     let base = frame_idx * ch;
                     for c in 0..ch {
-                        out[base + c] = scale_i16(out[base + c], g);
+                        out[base + c] = scale_i16_q15(out[base + c], gain_q15);
                     }
                 }
             }
@@ -1211,10 +1322,10 @@ impl AudioRingBuffer {
                 let fade_out_frames = read_frames.min(64);
                 let start_frame = read_frames - fade_out_frames;
                 for k in 0..fade_out_frames {
-                    let g = (fade_out_frames - 1 - k) as f32 / fade_out_frames as f32;
+                    let gain_q15 = (((fade_out_frames - 1 - k) * 32_768) / fade_out_frames) as i32;
                     let base = (start_frame + k) * ch;
                     for c in 0..ch {
-                        out[base + c] = scale_i16(out[base + c], g);
+                        out[base + c] = scale_i16_q15(out[base + c], gain_q15);
                     }
                 }
                 for sample in &mut out[read_frames * ch..to_read] {
@@ -1224,29 +1335,69 @@ impl AudioRingBuffer {
             rt.underrun_active.store(is_underrun, Ordering::Relaxed);
         }
 
+        // Hoist envelope atomics once per callback buffer (zero per-frame barriers).
+        let mut fade = rt.transport_fade.begin_buffer_rt();
+        let fade_init = fade.level;
+        let mut duck = rt.ducking_gain.begin_buffer_rt();
+        let duck_init = duck.level;
+
+        if fade.is_stationary_unity() && duck.is_stationary_unity() {
+            // Steady-state playback fast path: pure copy_from_slice, zero sample math.
+            return;
+        }
+        if fade.is_stationary_silent() || duck.is_stationary_silent() {
+            out.fill(0);
+            let frame_count = if ch == 2 {
+                out.len().div_ceil(2)
+            } else {
+                out.len()
+            };
+            if !fade.is_stationary() {
+                fade.advance_frames(frame_count);
+                rt.transport_fade.commit_buffer_rt(fade, fade_init);
+            }
+            if !duck.is_stationary() {
+                duck.advance_frames(frame_count);
+                rt.ducking_gain.commit_buffer_rt(duck, duck_init);
+            }
+            return;
+        }
+        if fade.is_stationary() && duck.is_stationary() {
+            let gain_q15 = combine_gain_q15(fade.level, duck.level);
+            if gain_q15 != 32_768 {
+                for sample in out.iter_mut() {
+                    *sample = scale_i16_q15(*sample, gain_q15);
+                }
+            }
+            return;
+        }
+
         if ch == 2 {
             let (frames, tail) = out.as_chunks_mut::<2>();
             for frame in frames {
-                let gain = rt.transport_fade.next_gain_rt() * rt.ducking_gain.next_gain_rt();
-                if (gain - 1.0).abs() > 1e-6 {
-                    frame[0] = scale_i16(frame[0], gain);
-                    frame[1] = scale_i16(frame[1], gain);
+                let gain_q15 = combine_gain_q15(fade.next_fixed(), duck.next_fixed());
+                if gain_q15 != 32_768 {
+                    frame[0] = scale_i16_q15(frame[0], gain_q15);
+                    frame[1] = scale_i16_q15(frame[1], gain_q15);
                 }
             }
             if !tail.is_empty() {
-                let gain = rt.transport_fade.next_gain_rt() * rt.ducking_gain.next_gain_rt();
-                if (gain - 1.0).abs() > 1e-6 {
-                    tail[0] = scale_i16(tail[0], gain);
+                let gain_q15 = combine_gain_q15(fade.next_fixed(), duck.next_fixed());
+                if gain_q15 != 32_768 {
+                    tail[0] = scale_i16_q15(tail[0], gain_q15);
                 }
             }
         } else {
             for sample in out.iter_mut() {
-                let gain = rt.transport_fade.next_gain_rt() * rt.ducking_gain.next_gain_rt();
-                if (gain - 1.0).abs() > 1e-6 {
-                    *sample = scale_i16(*sample, gain);
+                let gain_q15 = combine_gain_q15(fade.next_fixed(), duck.next_fixed());
+                if gain_q15 != 32_768 {
+                    *sample = scale_i16_q15(*sample, gain_q15);
                 }
             }
         }
+
+        rt.transport_fade.commit_buffer_rt(fade, fade_init);
+        rt.ducking_gain.commit_buffer_rt(duck, duck_init);
     }
 
     /// Requests a lock-free atomic flush from any thread without ever mutating
@@ -1264,11 +1415,16 @@ impl AudioRingBuffer {
     }
 }
 
+/// Combines two `0..=GAIN_SCALE` (`1 << 24`) fixed-point gains into a Q15 (`0..=32768`) multiplier.
 #[inline]
-fn scale_i16(sample: i16, gain: f32) -> i16 {
-    (f32::from(sample) * gain)
-        .round()
-        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+fn combine_gain_q15(a: u32, b: u32) -> i32 {
+    (((u64::from(a) * u64::from(b)) >> 33) as i32).min(32_768)
+}
+
+/// Applies a Q15 (`0..=32768`) fixed-point gain to an `i16` sample without `f32`/`roundf`.
+#[inline]
+fn scale_i16_q15(sample: i16, gain_q15: i32) -> i16 {
+    ((i32::from(sample) * gain_q15) >> 15) as i16
 }
 
 /// Wait-free, non-blocking audio tap for optional downstream spectrum/visualizer
@@ -1353,24 +1509,38 @@ impl AudioTap {
         self.write_pos.store(w, Ordering::Release);
     }
 
-    /// Returns `count` mono samples ending `lag` samples before the newest,
-    /// left-padded with silence when fewer samples are buffered.
-    pub fn window(&self, count: usize, lag: usize) -> Vec<f32> {
+    /// Zero-allocation read of `dst.len()` mono samples ending `offset` samples
+    /// before the newest, left-padded with silence when fewer samples are buffered.
+    pub fn window_into(&self, dst: &mut [f32], offset: usize) {
+        let count = dst.len();
+        if count == 0 {
+            return;
+        }
         let w = self.write_pos.load(Ordering::Acquire);
         let start = self.valid_start.load(Ordering::Acquire);
         let available = w.wrapping_sub(start).min(self.capacity as u64) as usize;
-        let end = available.saturating_sub(lag);
+        let end = available.saturating_sub(offset);
         let take_start = end.saturating_sub(count);
         let taken = end - take_start;
-        let mut out = vec![0.0_f32; count];
+        let pad = count - taken;
+        if pad > 0 {
+            dst[..pad].fill(0.0);
+        }
         let base = w
             .wrapping_sub(available as u64)
             .wrapping_add(take_start as u64);
-        for (i, slot) in out[count - taken..].iter_mut().enumerate() {
+        for (i, slot) in dst[pad..].iter_mut().enumerate() {
             let idx = (base.wrapping_add(i as u64) & self.mask) as usize;
             let bits = self.samples[idx].load(Ordering::Relaxed);
             *slot = f32::from_bits(bits);
         }
+    }
+
+    /// Returns `count` mono samples ending `lag` samples before the newest,
+    /// left-padded with silence when fewer samples are buffered.
+    pub fn window(&self, count: usize, lag: usize) -> Vec<f32> {
+        let mut out = vec![0.0_f32; count];
+        self.window_into(&mut out, lag);
         out
     }
 
@@ -1697,7 +1867,7 @@ impl Drop for SdlAudioHandle {
             (*self.ctx_ptr).shutting_down.store(true, Ordering::SeqCst);
             let deadline = Instant::now() + CALLBACK_JOIN_TIMEOUT;
             while (*self.ctx_ptr).in_callback.load(Ordering::SeqCst) && Instant::now() < deadline {
-                std::thread::yield_now();
+                std::thread::sleep(Duration::from_micros(500));
             }
             (self.close_fn)(self.dev_id);
             let _ = self.lib;
@@ -2284,12 +2454,22 @@ impl WebOsAudioOutput {
     /// Waits up to `FADE_OUT_WAIT_TIMEOUT` for a live SDL2 callback to complete
     /// the 10 ms fade-out before pausing the hardware device.
     fn wait_for_rt_fade_out_if_live(&self) {
-        if self.sdl.is_none() || self.is_paused() {
+        if self.sdl.is_none() || self.is_paused() || self.rt.transport_fade.is_silent() {
             return;
         }
         let deadline = Instant::now() + FADE_OUT_WAIT_TIMEOUT;
-        while !self.rt.transport_fade.is_silent() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
+        while !self.rt.transport_fade.is_silent() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let wait = self
+                .rt
+                .transport_fade
+                .remaining_ramp_duration()
+                .min(remaining);
+            std::thread::sleep(wait);
         }
     }
 
@@ -2409,13 +2589,24 @@ impl WebOsAudioOutput {
     pub fn wait_for_backpressure(&self, start_flush_gen: u64) -> bool {
         let queue_ahead = self.queue_ahead_samples();
         let start_played = self.ring.played_frames();
+        let ch = usize::from(self.output_channels.max(1));
+        let rate = u64::from(self.output_sample_rate.max(1));
         let deadline = Instant::now() + BACKPRESSURE_TIMEOUT;
-        while !self.is_paused()
-            && self.ring.flush_generation() == start_flush_gen
-            && self.ring.len() > queue_ahead
-            && Instant::now() < deadline
-        {
-            self.backpressure.wait_timeout(BACKPRESSURE_POLL_INTERVAL);
+        while !self.is_paused() && self.ring.flush_generation() == start_flush_gen {
+            let queued = self.ring.len();
+            if queued <= queue_ahead {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let excess_frames = queued.saturating_sub(queue_ahead) / ch;
+            let wait_ms = ((excess_frames as u64 * 1_000) / rate)
+                .clamp(BACKPRESSURE_MIN_WAIT_MS, BACKPRESSURE_MAX_WAIT_MS);
+            let remaining = deadline.saturating_duration_since(now);
+            self.backpressure
+                .wait_timeout(Duration::from_millis(wait_ms).min(remaining));
         }
         if self.ring.flush_generation() != start_flush_gen {
             self.stalled.store(false, Ordering::Release);
@@ -2519,6 +2710,16 @@ impl VolumeRamp {
     }
 
     #[inline]
+    fn is_stationary_at(&self, target: f32, sample_rate: u32) -> bool {
+        let target = target.clamp(0.0, 1.0);
+        let rate = sample_rate.max(1);
+        self.remaining == 0
+            && rate == self.sample_rate
+            && (target - self.target).abs() <= 1e-6
+            && (target - self.current).abs() <= 1e-6
+    }
+
+    #[inline]
     fn next_gain(&mut self, target: f32, sample_rate: u32) -> f32 {
         let target = target.clamp(0.0, 1.0);
         let rate = sample_rate.max(1);
@@ -2547,6 +2748,9 @@ pub struct WebOsAudioSink {
     eq: EqProcessor,
     limiter: LimiterF32,
     sleep_peak_env: f32,
+    sleep_peak_rate: u32,
+    sleep_peak_attack: f32,
+    sleep_peak_release: f32,
     fade: TransportFade,
     volume: Arc<AtomicU32>,
     normalisation_factor: Arc<AtomicU32>,
@@ -2576,6 +2780,9 @@ impl WebOsAudioSink {
             eq_shared: eq,
             limiter: LimiterF32::new(source_rate as f32),
             sleep_peak_env: 0.0,
+            sleep_peak_rate: 0,
+            sleep_peak_attack: 0.0,
+            sleep_peak_release: 0.0,
             fade: TransportFade::Silent,
             volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             normalisation_factor: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
@@ -2724,6 +2931,9 @@ impl WebOsAudioSink {
         self.crossfade_mix_pos = 0;
         self.crossfade_target_samples = 0;
         self.crossfade_tail.clear();
+        if crossfade_ms() == 0 {
+            self.crossfade_tail.shrink_to(0);
+        }
         CROSSFADE_TAIL_READY.store(false, Ordering::Release);
         CROSSFADE_HANDOFF_ARMED.store(false, Ordering::Release);
         CROSSFADE_CAPTURE_OR_READY.store(false, Ordering::Release);
@@ -2925,18 +3135,30 @@ impl Sink for WebOsAudioSink {
 
         let peak_cap = sleep_peak_cap();
         let sleep_fade = sleep_fade_gain();
-        let attack = 1.0 - (-1.0 / (0.002 * src_rate.max(1) as f32)).exp();
-        let release = 1.0 - (-1.0 / (0.160 * src_rate.max(1) as f32)).exp();
-        for frame in self
-            .output
-            .scratch_in_f32
-            .as_chunks_mut::<WEBOS_CHANNELS>()
-            .0
-        {
-            let gain = self.volume_ramp.next_gain(vol, src_rate) * sleep_fade;
-            frame[0] *= gain;
-            frame[1] *= gain;
-            if let Some(cap) = peak_cap {
+        if let Some(cap) = peak_cap {
+            let rate = src_rate.max(1);
+            if self.sleep_peak_rate != rate {
+                self.sleep_peak_rate = rate;
+                self.sleep_peak_attack = 1.0 - (-1.0 / (0.002 * rate as f32)).exp();
+                self.sleep_peak_release = 1.0 - (-1.0 / (0.160 * rate as f32)).exp();
+            }
+            let attack = self.sleep_peak_attack;
+            let release = self.sleep_peak_release;
+            let stationary = self.volume_ramp.is_stationary_at(vol, src_rate);
+            let flat_gain = self.volume_ramp.current * sleep_fade;
+            for frame in self
+                .output
+                .scratch_in_f32
+                .as_chunks_mut::<WEBOS_CHANNELS>()
+                .0
+            {
+                let gain = if stationary {
+                    flat_gain
+                } else {
+                    self.volume_ramp.next_gain(vol, src_rate) * sleep_fade
+                };
+                frame[0] *= gain;
+                frame[1] *= gain;
                 let peak = frame[0].abs().max(frame[1].abs());
                 let coeff = if peak > self.sleep_peak_env {
                     attack
@@ -2951,8 +3173,27 @@ impl Sink for WebOsAudioSink {
                 }
                 frame[0] = frame[0].clamp(-cap, cap);
                 frame[1] = frame[1].clamp(-cap, cap);
+            }
+        } else {
+            self.sleep_peak_env = 0.0;
+            if self.volume_ramp.is_stationary_at(vol, src_rate) {
+                let total_gain = self.volume_ramp.current * sleep_fade;
+                if (total_gain - 1.0).abs() > 1e-6 {
+                    for sample in &mut self.output.scratch_in_f32 {
+                        *sample *= total_gain;
+                    }
+                }
             } else {
-                self.sleep_peak_env = 0.0;
+                for frame in self
+                    .output
+                    .scratch_in_f32
+                    .as_chunks_mut::<WEBOS_CHANNELS>()
+                    .0
+                {
+                    let gain = self.volume_ramp.next_gain(vol, src_rate) * sleep_fade;
+                    frame[0] *= gain;
+                    frame[1] *= gain;
+                }
             }
         }
 
@@ -3065,8 +3306,8 @@ impl Sink for WebOsAudioSink {
             // Yield periodically during the fast decode burst so dual-core ARMv7
             // keeps the 60 fps UI render thread and SDL2 audio callback fed cleanly.
             self.crossfade_capture_packets = self.crossfade_capture_packets.wrapping_add(1);
-            if self.crossfade_capture_packets.is_multiple_of(8) {
-                std::thread::yield_now();
+            if self.crossfade_capture_packets.is_multiple_of(16) {
+                std::thread::sleep(Duration::from_millis(1));
             }
             return Ok(());
         }
@@ -3115,7 +3356,9 @@ impl Sink for WebOsAudioSink {
             self.fade.apply_stereo(&mut self.output.scratch_f32);
         }
 
-        if let Some(tap) = &self.output.tap {
+        if let Some(tap) = &self.output.tap
+            && (!Arc::ptr_eq(tap, shared_audio_tap_ref()) || is_visualizer_active())
+        {
             tap.push_stereo_f32(&self.output.scratch_f32, 1.0);
         }
 

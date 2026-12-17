@@ -7,6 +7,7 @@
 //! This stage does not clip boosted samples. `vis::Tapped` limits the signal
 //! later, after accounting for output volume.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use librespot_playback::{NUM_CHANNELS, SAMPLE_RATE};
@@ -407,6 +408,28 @@ pub const PRESETS: &[Preset] = &[
     },
 ];
 
+/// Monotonic generation counter bumped on EQ settings writes so `Processor::sync_fast`
+/// avoids taking the mutex on every audio packet when settings are unchanged.
+static EQ_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Periodic fallback poll interval (in packets) for legacy callers that mutate
+/// `SharedEq` directly through `Mutex::lock` without calling [`bump_eq_generation`].
+const LEGACY_SYNC_POLL_INTERVAL: u32 = 8;
+
+/// Signals active [`Processor`] instances that shared EQ settings changed.
+#[inline]
+pub fn bump_eq_generation() {
+    EQ_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Writes `settings` into `shared` and bumps the lock-free EQ generation counter.
+pub fn write_shared(shared: &SharedEq, settings: EqSettings) {
+    if let Ok(mut guard) = shared.lock() {
+        *guard = settings;
+    }
+    bump_eq_generation();
+}
+
 /// The settings as the window and the player's thread share them.
 pub type SharedEq = Arc<Mutex<EqSettings>>;
 
@@ -513,6 +536,7 @@ impl BiquadF32 {
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
             - self.a1 * self.y1
             - self.a2 * self.y2;
+        #[cfg(not(all(target_arch = "arm", target_os = "linux", feature = "webos")))]
         let y = flush_denormal_f32(y);
         self.x2 = self.x1;
         self.x1 = x;
@@ -527,6 +551,9 @@ pub struct Processor {
     sample_rate: f64,
     shared: SharedEq,
     applied: EqSettings,
+    /// Last observed `EQ_GENERATION` (`u64::MAX` forces an initial sync).
+    synced_generation: u64,
+    packets_since_poll: u32,
     /// One chain per channel; a band at flat is left out of the chain.
     chains: Vec<Vec<Biquad>>,
     chains_f32: Vec<Vec<BiquadF32>>,
@@ -545,6 +572,8 @@ impl Processor {
             sample_rate: f64::from(sample_rate.max(1)),
             shared,
             applied: EqSettings::default(),
+            synced_generation: u64::MAX,
+            packets_since_poll: 0,
             chains: vec![Vec::new(); NUM_CHANNELS as usize],
             chains_f32: vec![Vec::new(); NUM_CHANNELS as usize],
             gain: 1.0,
@@ -592,13 +621,29 @@ impl Processor {
     /// Runs interleaved stereo `f32` samples through the equalizer in place
     /// with hardware/software Flush-to-Zero protection.
     pub fn process_f32(&mut self, samples: &mut [f32]) {
-        self.sync();
+        self.sync_fast();
         self.apply_f32(samples);
+    }
+
+    /// Lock-free generation-guarded sync for the hot `f32` audio path: skips
+    /// the mutex when `EQ_GENERATION` has not changed (with a low-frequency
+    /// fallback poll so legacy direct-mutex writers still take effect promptly).
+    fn sync_fast(&mut self) {
+        let generation = EQ_GENERATION.load(Ordering::Relaxed);
+        if generation == self.synced_generation {
+            self.packets_since_poll = self.packets_since_poll.wrapping_add(1);
+            if self.packets_since_poll < LEGACY_SYNC_POLL_INTERVAL {
+                return;
+            }
+        }
+        self.sync();
     }
 
     /// Takes up the shared settings. Locks and may allocate, so a realtime
     /// thread leaves this to another one: see `prepared`.
     fn sync(&mut self) {
+        self.synced_generation = EQ_GENERATION.load(Ordering::Relaxed);
+        self.packets_since_poll = 0;
         let wanted = self
             .shared
             .lock()

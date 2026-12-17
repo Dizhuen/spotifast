@@ -23,7 +23,7 @@ set(CMAKE_CXX_COMPILER "${_webos_sdk}/bin/arm-webos-linux-gnueabi-g++")
 set(CMAKE_AR "${_webos_sdk}/bin/arm-webos-linux-gnueabi-ar" CACHE FILEPATH "Archiver")
 set(CMAKE_RANLIB "${_webos_sdk}/bin/arm-webos-linux-gnueabi-ranlib" CACHE FILEPATH "Ranlib")
 
-set(_webos_arch_flags "-march=armv7-a -mfpu=neon-vfpv3 -mfloat-abi=softfp")
+set(_webos_arch_flags "-O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon-vfpv3 -mfloat-abi=softfp -ffunction-sections -fdata-sections")
 set(CMAKE_C_FLAGS_INIT "${_webos_arch_flags}")
 set(CMAKE_CXX_FLAGS_INIT "${_webos_arch_flags}")
 

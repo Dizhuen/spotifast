@@ -37,7 +37,7 @@ pub const DEFAULT_MAX_CONTEXT_RECOVERIES: u32 = 5;
 pub const ACTIVE_WAIT_TIMEOUT_MS: i32 = 16;
 
 /// Recommended `SDL_WaitEventTimeout` interval (ms) while paused in background.
-pub const BACKGROUND_WAIT_TIMEOUT_MS: i32 = 250;
+pub const BACKGROUND_WAIT_TIMEOUT_MS: i32 = 2000;
 
 static TERMINATION_REQUESTED: AtomicBool = AtomicBool::new(false);
 

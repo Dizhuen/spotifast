@@ -12,6 +12,7 @@
 //!   `librespot` on Free accounts, where `librespot 0.8` calls `exit(1)`).
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 use librespot_core::authentication::Credentials;
@@ -224,6 +225,24 @@ impl WebOsAuthSession {
 
     pub fn has_web_token(&self) -> bool {
         self.web_token.is_some()
+    }
+
+    /// Returns the current Web API access token and remaining TTL when signed in
+    /// (online) and the token has not yet expired.
+    pub fn cached_web_token_with_ttl(&self) -> Option<(String, Duration)> {
+        if self.offline {
+            return None;
+        }
+        let token = self.web_token.as_ref()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let remaining = token.expires_at.saturating_sub(now);
+        if remaining == 0 {
+            return None;
+        }
+        Some((token.access_token.clone(), Duration::from_secs(remaining)))
     }
 
     pub fn playback_credentials(&self) -> Option<&Credentials> {
@@ -918,6 +937,7 @@ impl WebOsAuthSession {
             .http
             .get(&url)
             .bearer_auth(access_token)
+            .timeout(Duration::from_secs(10))
             .send()
             .await
             .map_err(|err| MeFetchError::Transient(err.to_string()))?;

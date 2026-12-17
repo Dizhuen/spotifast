@@ -511,10 +511,23 @@ impl Analyser {
     }
 }
 
+/// Precomputed 76 frequency-band bin edges for `(SPECTRUM_BINS, COLUMNS)` so
+/// `bands()` never calls `2f32.powf(x / 12.0)` 76 times per frame.
+fn band_edges() -> &'static [f32; COLUMNS + 1] {
+    static EDGES: std::sync::OnceLock<[f32; COLUMNS + 1]> = std::sync::OnceLock::new();
+    EDGES.get_or_init(|| {
+        let bla = (SPECTRUM_BINS - 1) as f32 / 2f32.powf(COLUMNS as f32 / 12.0);
+        let mut edges = [0.0f32; COLUMNS + 1];
+        for (i, edge) in edges.iter_mut().enumerate() {
+            *edge = (2f32.powf(i as f32 / 12.0) - 1.0) * bla + 1.0;
+        }
+        edges
+    })
+}
+
 /// Winamp's bands over a 256-bin spectrum; see [`Analyser::bands`].
 fn bands(spectrum: &[f32; SPECTRUM_BINS]) -> [f32; COLUMNS + 1] {
-    let bla = 255.0 / 2f32.powf(75.0 / 12.0);
-    let warp = |x: f32| (2f32.powf(x / 12.0) - 1.0) * bla;
+    let edges = band_edges();
     let sample = |index: usize| spectrum.get(index).copied().unwrap_or(0.0);
     let hermite = |x: f32, y0: f32, y1: f32, y2: f32, y3: f32| {
         let c1 = 0.5 * (y2 - y0);
@@ -523,10 +536,9 @@ fn bands(spectrum: &[f32; SPECTRUM_BINS]) -> [f32; COLUMNS + 1] {
         ((c3 * x + c2) * x + c1) * x + y1
     };
     let mut columns = [0.0; COLUMNS + 1];
-    let mut next = warp(0.0) + 1.0;
     for (x, column) in columns.iter_mut().take(COLUMNS).enumerate() {
-        let low = next;
-        next = warp(x as f32 + 1.0) + 1.0;
+        let low = edges[x];
+        let next = edges[x + 1];
         let mut value = 0.0f32;
         let mut bin = low.floor() as usize;
         let end = (next.floor() as usize).min(SPECTRUM_BINS - 1);

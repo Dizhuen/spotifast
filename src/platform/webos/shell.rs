@@ -7,7 +7,8 @@
 //! - [`crate::platform::webos::assets`]: Inter fonts, Lucide icons, album art, rounded surfaces & GPU texture guard
 //! - [`crate::platform::webos::pacing`]: event-driven frame pacing & idle/active CPU+GPU telemetry
 
-use std::sync::Arc;
+use std::cell::Cell;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use glow::HasContext as _;
@@ -18,8 +19,8 @@ pub use crate::platform::webos::display::{
 pub use crate::platform::webos::gles_renderer::sanitize_gles100_shader_for_mali400;
 
 use crate::platform::webos::assets::{
-    DEFAULT_VRAM_BUDGET_BYTES, WebOsShowcaseInfo, WebOsTextureGuard, effective_max_texture_side,
-    install_webos_theme_and_fonts,
+    DEFAULT_VRAM_BUDGET_BYTES, WEBOS_COVER_TEXTURE, WebOsShowcaseInfo, WebOsTextureGuard,
+    effective_max_texture_side, install_webos_theme_and_fonts,
 };
 use crate::platform::webos::display::{
     DecodedSdlKey, SDL_APP_DIDENTERBACKGROUND, SDL_APP_DIDENTERFOREGROUND, SDL_APP_LOWMEMORY,
@@ -35,7 +36,9 @@ use crate::platform::webos::gles_renderer::{
     WebOsGlContext, check_gl_errors, create_webos_gl_context, split_primitives_for_u16_indices,
     take_frame_gpu_counters,
 };
-use crate::platform::webos::input::TvInputAdapter;
+use crate::platform::webos::input::{
+    SDL_SCANCODE_WEBOS_BLUE, SDL_SCANCODE_WEBOS_BLUE_HW, TvInputAdapter,
+};
 use crate::platform::webos::lifecycle::{
     LifecycleAction, LifecycleController, LifecycleEvent, LifecycleState, VramShutdownTracker,
     install_termination_signal_handlers, is_context_lost_error, is_termination_requested,
@@ -45,7 +48,16 @@ use crate::platform::webos::log_server;
 use crate::platform::webos::pacing::{FramePacer, FramePhaseSample, FrameSample, RuntimeTelemetry};
 use crate::platform::webos::power::WebOsPower;
 use crate::platform::webos::tv_auth::{QrMatrix, TvAuthCommand, TvAuthCompanion};
-use crate::platform::webos::tv_ui::{TvUiState, render_tv_ui};
+use crate::platform::webos::tv_ui::{TvFocusId, TvPage, TvUiState, render_tv_ui};
+
+thread_local! {
+    static IN_UI_RUN: Cell<bool> = const { Cell::new(false) };
+}
+
+fn log_input_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SPOTIFAST_WEBOS_LOG_INPUT").as_deref() == Ok("1"))
+}
 
 fn save_framebuffer_screenshot(gl: &glow::Context, width: i32, height: i32, path: &str) {
     let w = width.max(1) as usize;
@@ -256,6 +268,7 @@ struct ShellRuntime<'a> {
     egui_ctx: &'a egui::Context,
     palette: &'a mut crate::theme::Palette,
     texture_guard: &'a mut WebOsTextureGuard,
+    tv_ui: &'a mut TvUiState,
     power: &'a WebOsPower,
     lifecycle: &'a mut LifecycleController,
     pacer: &'a mut FramePacer,
@@ -302,6 +315,7 @@ fn dispatch_lifecycle_actions(rt: &mut ShellRuntime<'_>, actions: Vec<LifecycleA
                 log_server::push_log("WARN", "webOS lifecycle: trimming memory caches");
             }
             LifecycleAction::InvalidateAllTextures => {
+                rt.tv_ui.clear_gpu_textures();
                 rt.egui_ctx.forget_all_images();
                 rt.texture_guard.clear();
                 rt.vram_tracker.set_tracked_textures(0);
@@ -363,6 +377,7 @@ fn dispatch_lifecycle_actions(rt: &mut ShellRuntime<'_>, actions: Vec<LifecycleA
                 }
             }
             LifecycleAction::ResizeViewport { width, height } => {
+                let _ = rt.window.refresh_metrics();
                 log_server::push_log(
                     "INFO",
                     &format!("webOS viewport resized to {width}x{height}"),
@@ -385,7 +400,17 @@ fn run_webos_inner(
     vram_tracker.mark_window_created();
     vram_tracker.mark_gl_context_created();
 
-    let vsync_enabled = window.set_swap_interval(1).is_ok();
+    let vsync_enabled = match std::env::var("SPOTIFAST_WEBOS_VSYNC").as_deref() {
+        Ok("0") => {
+            let _ = window.set_swap_interval(0);
+            false
+        }
+        Ok("adaptive") => window
+            .set_swap_interval(-1)
+            .or_else(|_| window.set_swap_interval(1))
+            .is_ok(),
+        _ => window.set_swap_interval(1).is_ok(),
+    };
     let mut graphics = Some(init_graphics(&window, &mut vram_tracker)?);
 
     let initial_metrics = window.query_metrics();
@@ -414,8 +439,13 @@ fn run_webos_inner(
     let power = WebOsPower::new();
     let waker = window.waker();
     let wake_event_type = waker.user_event_type();
-    egui_ctx.set_request_repaint_callback(move |_info| {
-        waker.wake();
+    let ui_thread_id = std::thread::current().id();
+    egui_ctx.set_request_repaint_callback(move |info| {
+        if std::thread::current().id() != ui_thread_id {
+            waker.wake();
+        } else if info.delay.is_zero() && !IN_UI_RUN.with(Cell::get) {
+            waker.wake();
+        }
     });
 
     let mut lifecycle = LifecycleController::new(
@@ -450,11 +480,24 @@ fn run_webos_inner(
     let mut tv_ui = TvUiState::from_env();
     tv_ui.load_saved_eq();
     tv_ui.load_saved_sleep();
+    let gl_debug = std::env::var("SPOTIFAST_GL_DEBUG").as_deref() == Ok("1");
+    let cpu_telemetry_enabled =
+        std::env::var("SPOTIFAST_WEBOS_CPU_TELEMETRY").as_deref() == Ok("1");
+    let ui_state_explicit = std::env::var("SPOTIFAST_WEBOS_UI_STATE")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
     let mut cover_tex_seq: u64 = 0;
-    let mut pending_cover_uploads: std::collections::VecDeque<(String, egui::ColorImage)> =
-        std::collections::VecDeque::new();
+    let mut pending_cover_uploads: std::collections::VecDeque<(
+        String,
+        egui::ColorImage,
+        [[u8; 3]; 2],
+    )> = std::collections::VecDeque::new();
     let mut last_live_version: u64 = 0;
-    let mut last_auth_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_auth_version: u64 = 0;
+    let mut initial_auth_routed = false;
+    let mut last_accepted_pointer_pos: Option<egui::Pos2> = None;
+    let mut blue_key_down_since: Option<Instant> = None;
+    let mut blue_long_press_fired = false;
     let (auth_companion, live_bridge) = if std::env::var("SPOTIFAST_DISABLE_AUTH_SERVER").as_deref()
         == Ok("1")
     {
@@ -478,18 +521,19 @@ fn run_webos_inner(
                 let url = companion.companion_url().to_string();
                 tv_ui.auth_qr = QrMatrix::from_url(&url).ok();
                 tv_ui.auth_companion_url = Some(url);
+                last_auth_version = companion.version();
                 tv_ui.auth_snapshot = companion.snapshot();
-                let ui_state_explicit = std::env::var("SPOTIFAST_WEBOS_UI_STATE")
-                    .ok()
-                    .is_some_and(|s| !s.trim().is_empty());
-                if !ui_state_explicit && !tv_ui.auth_snapshot.can_sign_out() {
-                    tv_ui.page = crate::platform::webos::tv_ui::TvPage::Settings;
-                    tv_ui.settings_category = 3;
-                    tv_ui.focus = crate::platform::webos::tv_ui::TvFocusId::GridCard(3);
-                    log_server::push_log(
-                        "INFO",
-                        "No saved Spotify session: opening initial TV Sign-In (QR/LAN) screen",
-                    );
+                if !tv_ui.auth_snapshot.initializing {
+                    initial_auth_routed = true;
+                    if !ui_state_explicit && !tv_ui.auth_snapshot.can_sign_out() {
+                        tv_ui.page = TvPage::Settings;
+                        tv_ui.settings_category = 3;
+                        tv_ui.focus = TvFocusId::GridCard(3);
+                        log_server::push_log(
+                            "INFO",
+                            "No saved Spotify session: opening initial TV Sign-In (QR/LAN) screen",
+                        );
+                    }
                 }
                 let token_auth = Arc::clone(&companion);
                 let creds_auth = Arc::clone(&companion);
@@ -542,6 +586,7 @@ fn run_webos_inner(
                 egui_ctx: &egui_ctx,
                 palette: &mut palette,
                 texture_guard: &mut texture_guard,
+                tv_ui: &mut tv_ui,
                 power: &power,
                 lifecycle: &mut lifecycle,
                 pacer: &mut pacer,
@@ -560,7 +605,7 @@ fn run_webos_inner(
         } else {
             let has = unsafe { (window.sdl().poll_event)(&mut ev) != 0 };
             if !has && wait_ms > 0 {
-                std::thread::sleep(Duration::from_millis(wait_ms as u64));
+                std::thread::sleep(Duration::from_millis((wait_ms as u64).min(16)));
             }
             has
         };
@@ -572,6 +617,7 @@ fn run_webos_inner(
         if got_event {
             let current_metrics = window.query_metrics();
             let current_win_size = window.window_size();
+            let mut latest_pointer_pos: Option<egui::Pos2> = None;
             loop {
                 match unsafe { ev.r#type } {
                     SDL_QUIT | SDL_APP_TERMINATING => {
@@ -638,33 +684,70 @@ fn run_webos_inner(
                     SDL_KEYDOWN | SDL_KEYUP => {
                         let key = DecodedSdlKey::from_sdl_event(&ev);
                         let pressed = unsafe { ev.r#type } == SDL_KEYDOWN;
-                        let mapped = TvInputAdapter::map_key(key.scancode, key.sym, false);
-                        let egui_key = mapped.and_then(TvInputAdapter::to_egui_key);
-                        let kind = if pressed { "KEY_DOWN" } else { "KEY_UP" };
-                        let abi = if key.webos_shifted_abi {
-                            "webos+4"
-                        } else {
-                            "std"
-                        };
-                        log_server::push_log(
-                            "REMOTE",
-                            &format!(
-                                "{kind} abi={abi} scancode={} (0x{:x}) sym={} (0x{:x}) mod=0x{:x} state={} repeat={} mapped={mapped:?} egui={egui_key:?}",
-                                key.scancode,
-                                key.scancode as u32,
-                                key.sym,
-                                key.sym as u32,
-                                key.r#mod,
-                                key.state,
-                                key.repeat,
-                            ),
-                        );
-                        if let Some(action) = mapped {
+                        let is_blue = key.scancode == SDL_SCANCODE_WEBOS_BLUE
+                            || key.scancode == SDL_SCANCODE_WEBOS_BLUE_HW;
+                        let mut long_press = false;
+                        let mut blue_dispatch = false;
+                        if is_blue {
                             if pressed {
-                                tv_ui.handle_action(action);
+                                if key.repeat == 0 {
+                                    blue_key_down_since = Some(Instant::now());
+                                    blue_long_press_fired = false;
+                                } else if !blue_long_press_fired
+                                    && blue_key_down_since
+                                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(500))
+                                {
+                                    blue_long_press_fired = true;
+                                    long_press = true;
+                                    blue_dispatch = true;
+                                }
+                            } else {
+                                let held_long = blue_key_down_since
+                                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
+                                if !blue_long_press_fired {
+                                    long_press = held_long;
+                                    blue_dispatch = true;
+                                }
+                                blue_key_down_since = None;
+                                blue_long_press_fired = false;
+                            }
+                        }
+                        let mapped = TvInputAdapter::map_key(key.scancode, key.sym, long_press);
+                        let egui_key = mapped.and_then(TvInputAdapter::to_egui_key);
+                        if log_input_enabled() {
+                            let kind = if pressed { "KEY_DOWN" } else { "KEY_UP" };
+                            let abi = if key.webos_shifted_abi {
+                                "webos+4"
+                            } else {
+                                "std"
+                            };
+                            log_server::push_log(
+                                "REMOTE",
+                                &format!(
+                                    "{kind} abi={abi} scancode={} (0x{:x}) sym={} (0x{:x}) mod=0x{:x} state={} repeat={} long_press={long_press} mapped={mapped:?} egui={egui_key:?}",
+                                    key.scancode,
+                                    key.scancode as u32,
+                                    key.sym,
+                                    key.sym as u32,
+                                    key.r#mod,
+                                    key.state,
+                                    key.repeat,
+                                ),
+                            );
+                        }
+                        if let Some(action) = mapped {
+                            if is_blue {
+                                if blue_dispatch {
+                                    tv_ui.handle_action_with_repeat(action, false);
+                                    got_input_or_wake = true;
+                                }
+                            } else if pressed {
+                                tv_ui.handle_action_with_repeat(action, key.repeat != 0);
                                 got_input_or_wake = true;
                             }
-                            if let Some(egui_key) = egui_key {
+                            if egui_ctx.wants_keyboard_input()
+                                && let Some(egui_key) = egui_key
+                            {
                                 events_buf.push(egui::Event::Key {
                                     key: egui_key,
                                     physical_key: Some(egui_key),
@@ -683,30 +766,46 @@ fn run_webos_inner(
                             .iter()
                             .position(|&b| b == 0)
                             .unwrap_or(txt.text.len());
-                        let s = String::from_utf8_lossy(&txt.text[..nul]);
-                        log_server::push_log(
-                            "REMOTE",
-                            &format!("TEXT_INPUT text={s:?} bytes={:02x?}", &txt.text[..nul]),
-                        );
+                        if log_input_enabled() {
+                            let s = String::from_utf8_lossy(&txt.text[..nul]);
+                            log_server::push_log(
+                                "REMOTE",
+                                &format!("TEXT_INPUT text={s:?} bytes={:02x?}", &txt.text[..nul]),
+                            );
+                        }
+                        if let Ok(s) = std::str::from_utf8(&txt.text[..nul])
+                            && !s.is_empty()
+                        {
+                            if tv_ui.handle_text_input(s) {
+                                got_input_or_wake = true;
+                            } else if egui_ctx.wants_keyboard_input() {
+                                events_buf.push(egui::Event::Text(s.to_string()));
+                                got_input_or_wake = true;
+                            }
+                        }
                     }
                     SDL_MOUSEMOTION => {
                         let m = unsafe { ev.motion };
-                        let pos = map_pointer_to_egui(m.x, m.y, current_win_size, &current_metrics);
-                        events_buf.push(egui::Event::PointerMoved(pos));
-                        tv_ui.note_user_activity();
-                        got_input_or_wake = true;
+                        latest_pointer_pos = Some(map_pointer_to_egui(
+                            m.x,
+                            m.y,
+                            current_win_size,
+                            &current_metrics,
+                        ));
                     }
                     SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
                         let b = unsafe { ev.button };
                         let pressed = unsafe { ev.r#type } == SDL_MOUSEBUTTONDOWN;
-                        let kind = if pressed { "MOUSE_DOWN" } else { "MOUSE_UP" };
-                        log_server::push_log(
-                            "REMOTE",
-                            &format!(
-                                "{kind} button={} clicks={} pos=({}, {})",
-                                b.button, b.clicks, b.x, b.y
-                            ),
-                        );
+                        if log_input_enabled() {
+                            let kind = if pressed { "MOUSE_DOWN" } else { "MOUSE_UP" };
+                            log_server::push_log(
+                                "REMOTE",
+                                &format!(
+                                    "{kind} button={} clicks={} pos=({}, {})",
+                                    b.button, b.clicks, b.x, b.y
+                                ),
+                            );
+                        }
                         if b.button == 1 {
                             let pos =
                                 map_pointer_to_egui(b.x, b.y, current_win_size, &current_metrics);
@@ -722,10 +821,15 @@ fn run_webos_inner(
                     }
                     SDL_MOUSEWHEEL => {
                         let w = unsafe { ev.wheel };
-                        log_server::push_log(
-                            "REMOTE",
-                            &format!("MOUSE_WHEEL x={} y={} direction={}", w.x, w.y, w.direction),
-                        );
+                        if log_input_enabled() {
+                            log_server::push_log(
+                                "REMOTE",
+                                &format!(
+                                    "MOUSE_WHEEL x={} y={} direction={}",
+                                    w.x, w.y, w.direction
+                                ),
+                            );
+                        }
                         events_buf.push(egui::Event::MouseWheel {
                             unit: egui::MouseWheelUnit::Line,
                             delta: egui::vec2(w.x as f32, w.y as f32),
@@ -744,22 +848,45 @@ fn run_webos_inner(
                         pacer.mark_dirty();
                     }
                     other => {
-                        let raw = unsafe { ev.padding };
-                        let w0 = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                        let w1 = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
-                        let w2 = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
-                        let w3 = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
-                        let w4 = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
-                        log_server::push_log(
-                            "REMOTE",
-                            &format!(
-                                "SDL_EVENT type=0x{other:x} ({other}) words=[0x{w0:08x}, 0x{w1:08x}, 0x{w2:08x}, 0x{w3:08x}, 0x{w4:08x}]"
-                            ),
-                        );
+                        if log_input_enabled() {
+                            let raw = unsafe { ev.padding };
+                            let w0 = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                            let w1 = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                            let w2 = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                            let w3 = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
+                            let w4 = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+                            log_server::push_log(
+                                "REMOTE",
+                                &format!(
+                                    "SDL_EVENT type=0x{other:x} ({other}) words=[0x{w0:08x}, 0x{w1:08x}, 0x{w2:08x}, 0x{w3:08x}, 0x{w4:08x}]"
+                                ),
+                            );
+                        }
                     }
                 }
                 if unsafe { (window.sdl().poll_event)(&mut ev) } == 0 {
                     break;
+                }
+            }
+            if let Some(pos) = latest_pointer_pos {
+                let moved_enough = match last_accepted_pointer_pos {
+                    Some(prev) => {
+                        let dx = pos.x - prev.x;
+                        let dy = pos.y - prev.y;
+                        dx * dx + dy * dy >= 9.0
+                    }
+                    None => true,
+                };
+                if moved_enough {
+                    last_accepted_pointer_pos = Some(pos);
+                    events_buf.push(egui::Event::PointerMoved(pos));
+                    tv_ui.note_user_activity();
+                    if egui_ctx.wants_pointer_input()
+                        || tv_ui.page == TvPage::Settings
+                        || tv_ui.lyrics_open
+                    {
+                        got_input_or_wake = true;
+                    }
                 }
             }
         }
@@ -779,6 +906,7 @@ fn run_webos_inner(
                 egui_ctx: &egui_ctx,
                 palette: &mut palette,
                 texture_guard: &mut texture_guard,
+                tv_ui: &mut tv_ui,
                 power: &power,
                 lifecycle: &mut lifecycle,
                 pacer: &mut pacer,
@@ -801,7 +929,9 @@ fn run_webos_inner(
         if !pacer.should_render_now(render_now, in_bg, got_input_or_wake) {
             telemetry.record_idle_wakeup_skipped();
             if last_telemetry_publish.elapsed() >= Duration::from_secs(1) {
-                telemetry.sample_process_cpu(render_now);
+                if cpu_telemetry_enabled {
+                    telemetry.sample_process_cpu(render_now);
+                }
                 let snap = telemetry.snapshot(render_now);
                 log_server::set_telemetry_json(snap.to_json_fragment());
                 last_telemetry_publish = render_now;
@@ -845,63 +975,64 @@ fn run_webos_inner(
         };
 
         let bridge_sync_start = Instant::now();
-        if let Some(ref auth) = auth_companion
-            && (frame_idx == 0
-                || got_input_or_wake
-                || last_auth_poll.elapsed() >= Duration::from_millis(500))
-        {
-            last_auth_poll = Instant::now();
-            let was_signed_in = tv_ui.auth_snapshot.can_sign_out();
-            tv_ui.auth_snapshot = auth.snapshot();
-            let now_signed_in = tv_ui.auth_snapshot.can_sign_out();
-            if !was_signed_in && now_signed_in {
-                log_server::push_log("INFO", "Spotify sign-in succeeded; switching to Home");
-                tv_ui.page = crate::platform::webos::tv_ui::TvPage::Home;
-                tv_ui.focus = crate::platform::webos::tv_ui::TvFocusId::GridCard(0);
-                if let Some(ref bridge) = live_bridge {
-                    bridge.send(LiveCommand::RefreshAll {
-                        account_id: tv_ui.auth_snapshot.account_id.clone(),
-                        display_name: tv_ui.auth_snapshot.display_name.clone(),
-                    });
+        if let Some(ref auth) = auth_companion {
+            let auth_ver = auth.version();
+            if auth_ver != last_auth_version {
+                last_auth_version = auth_ver;
+                let was_signed_in = tv_ui.auth_snapshot.can_sign_out();
+                tv_ui.auth_snapshot = auth.snapshot();
+                let now_signed_in = tv_ui.auth_snapshot.can_sign_out();
+                if !initial_auth_routed && !tv_ui.auth_snapshot.initializing {
+                    initial_auth_routed = true;
+                    if !ui_state_explicit && !now_signed_in {
+                        tv_ui.page = TvPage::Settings;
+                        tv_ui.settings_category = 3;
+                        tv_ui.focus = TvFocusId::GridCard(3);
+                        log_server::push_log(
+                            "INFO",
+                            "No saved Spotify session: opening initial TV Sign-In (QR/LAN) screen",
+                        );
+                    }
                 }
-            } else if was_signed_in
-                && !now_signed_in
-                && let Some(ref bridge) = live_bridge
-            {
-                bridge.send(LiveCommand::ClearSession);
+                if !was_signed_in && now_signed_in {
+                    log_server::push_log("INFO", "Spotify sign-in succeeded; switching to Home");
+                    tv_ui.page = TvPage::Home;
+                    tv_ui.focus = TvFocusId::GridCard(0);
+                    if let Some(ref bridge) = live_bridge {
+                        bridge.send(LiveCommand::RefreshAll {
+                            account_id: tv_ui.auth_snapshot.account_id.clone(),
+                            display_name: tv_ui.auth_snapshot.display_name.clone(),
+                        });
+                    }
+                } else if was_signed_in
+                    && !now_signed_in
+                    && let Some(ref bridge) = live_bridge
+                {
+                    bridge.send(LiveCommand::ClearSession);
+                }
             }
         }
         if let Some(ref bridge) = live_bridge {
-            for item in bridge.drain_decoded_covers() {
+            for item in bridge.take_decoded_covers_with_colors() {
                 pending_cover_uploads.push_back(item);
             }
-            // Budget GL texture uploads to at most 2 per frame so cover batches never stall 60fps.
+            // Budget GL texture uploads to 1 per frame so cover batches never stall 60fps.
             const MAX_COVER_UPLOADS_PER_FRAME: usize = 1;
             for _ in 0..MAX_COVER_UPLOADS_PER_FRAME {
-                let Some((url, img)) = pending_cover_uploads.pop_front() else {
+                let Some((url, img, colors)) = pending_cover_uploads.pop_front() else {
                     break;
                 };
-                if tv_ui.live_covers.len() >= 96
-                    && !tv_ui.live_covers.contains_key(&url)
-                    && let Some(oldest_key) = tv_ui.live_covers.keys().next().cloned()
-                {
-                    tv_ui.live_covers.remove(&oldest_key);
-                    tv_ui.live_cover_colors.remove(&oldest_key);
-                    tv_ui.requested_covers.remove(&oldest_key);
-                    tv_ui.requested_hq_covers.remove(&oldest_key);
+                if tv_ui.live_covers.len() >= 48 && !tv_ui.live_covers.contains_key(&url) {
+                    tv_ui.evict_lru_covers(47);
                 }
-                let colors = crate::platform::webos::tv_ui::extract_cover_gradient_colors(&img);
                 cover_tex_seq = cover_tex_seq.wrapping_add(1);
                 let handle = egui_ctx.load_texture(
                     format!("webos-live-cover-{cover_tex_seq}"),
                     img,
-                    crate::images::COVER_TEXTURE,
+                    WEBOS_COVER_TEXTURE,
                 );
                 tv_ui.live_cover_colors.insert(url.clone(), colors);
                 tv_ui.live_covers.insert(url, handle);
-            }
-            if !pending_cover_uploads.is_empty() {
-                pacer.mark_dirty();
             }
             let ver = bridge.version();
             if ver != last_live_version {
@@ -926,9 +1057,11 @@ fn run_webos_inner(
             .min(u128::from(u32::MAX)) as u32;
 
         let ui_build_start = Instant::now();
+        IN_UI_RUN.with(|flag| flag.set(true));
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
             render_tv_ui(ui, &palette, &showcase_info, &mut tv_ui);
         });
+        IN_UI_RUN.with(|flag| flag.set(false));
         if let Some(ref bridge) = live_bridge {
             for cmd in tv_ui.pending_live_commands.drain(..) {
                 bridge.send(cmd);
@@ -949,18 +1082,22 @@ fn run_webos_inner(
                 TvAuthCommand::CancelSignIn => auth.cancel_sign_in(),
             }
         }
-        if tv_ui.is_animating() {
-            egui_ctx.request_repaint();
-            pacer.mark_dirty();
-        }
-
         let repaint_delay = full_output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .map(|vp| vp.repaint_delay)
             .unwrap_or(Duration::MAX);
+        let effective_delay = if tv_ui.is_animating() || !pending_cover_uploads.is_empty() {
+            Duration::ZERO
+        } else {
+            repaint_delay
+        };
 
-        let _tex_report = texture_guard.sanitize_textures_delta(&mut full_output.textures_delta);
+        let tex_report = texture_guard.sanitize_textures_delta(&mut full_output.textures_delta);
+        if tex_report.over_budget {
+            let target = (tv_ui.live_covers.len() / 2).max(8);
+            tv_ui.evict_lru_covers(target);
+        }
         let delta_tex_uploads = full_output.textures_delta.set.len() as u32;
         vram_tracker.set_tracked_textures(texture_guard.live_texture_count() as u32);
         let ui_build_us = ui_build_start
@@ -975,10 +1112,7 @@ fn run_webos_inner(
             clipped_primitives = split_primitives_for_u16_indices(clipped_primitives);
         }
         let (draw_calls, vertices, triangles) = count_mesh_stats(&clipped_primitives);
-        let tessellate_us = tess_start
-            .elapsed()
-            .as_micros()
-            .min(u128::from(u32::MAX)) as u32;
+        let tessellate_us = tess_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
         let egui_cpu_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
 
         let _ = take_frame_gpu_counters();
@@ -1002,16 +1136,13 @@ fn run_webos_inner(
             &clipped_primitives,
             &mut full_output.textures_delta,
         );
-        let gpu_draw_us = gpu_start
-            .elapsed()
-            .as_micros()
-            .min(u128::from(u32::MAX)) as u32;
+        let gpu_draw_us = gpu_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
         let gpu_counters = take_frame_gpu_counters();
 
         frame_idx = frame_idx.saturating_add(1);
-        // Calling glGetError() every frame forces a full CPU-GPU pipeline stall on Mali-400.
-        // Only sample it during startup verification and every 300 frames.
-        let gl_errs = if frame_idx <= 3 || frame_idx.is_multiple_of(300) {
+        // Calling glGetError() forces a full CPU-GPU pipeline stall on Mali-400.
+        // Only sample it during startup verification (frames 1..=3) or when SPOTIFAST_GL_DEBUG=1.
+        let gl_errs = if frame_idx <= 3 || gl_debug {
             check_gl_errors(&gfx.gl_ctx.gl)
         } else {
             Vec::new()
@@ -1036,6 +1167,7 @@ fn run_webos_inner(
                 egui_ctx: &egui_ctx,
                 palette: &mut palette,
                 texture_guard: &mut texture_guard,
+                tv_ui: &mut tv_ui,
                 power: &power,
                 lifecycle: &mut lifecycle,
                 pacer: &mut pacer,
@@ -1060,21 +1192,15 @@ fn run_webos_inner(
 
         let swap_start = Instant::now();
         window.swap_buffers();
-        let swap_us = swap_start
-            .elapsed()
-            .as_micros()
-            .min(u128::from(u32::MAX)) as u32;
+        let swap_us = swap_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
         let gpu_swap_ms = gpu_start.elapsed().as_secs_f32() * 1000.0;
         let frame_total_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-        let total_us = frame_start
-            .elapsed()
-            .as_micros()
-            .min(u128::from(u32::MAX)) as u32;
+        let total_us = frame_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
 
         let frame_end = Instant::now();
         lifecycle.mark_stable_frame();
-        pacer.record_repaint_delay(frame_end, repaint_delay);
-        telemetry.record_repaint_delay(frame_end, repaint_delay);
+        pacer.record_repaint_delay(frame_end, effective_delay);
+        telemetry.record_repaint_delay(frame_end, effective_delay);
         telemetry.update_vram_stats(
             texture_guard.live_texture_count() as u32,
             texture_guard.live_vram_bytes() as u64,
@@ -1113,7 +1239,9 @@ fn run_webos_inner(
             triangles: effective_triangles,
         });
         if frame_idx <= 5 || last_telemetry_publish.elapsed() >= Duration::from_secs(1) {
-            telemetry.sample_process_cpu(frame_end);
+            if cpu_telemetry_enabled || frame_idx <= 3 {
+                telemetry.sample_process_cpu(frame_end);
+            }
             let snap = telemetry.snapshot(frame_end);
             log_server::set_telemetry_json(snap.to_json_fragment());
             last_telemetry_publish = frame_end;
@@ -1137,6 +1265,7 @@ fn run_webos_inner(
                 egui_ctx: &egui_ctx,
                 palette: &mut palette,
                 texture_guard: &mut texture_guard,
+                tv_ui: &mut tv_ui,
                 power: &power,
                 lifecycle: &mut lifecycle,
                 pacer: &mut pacer,

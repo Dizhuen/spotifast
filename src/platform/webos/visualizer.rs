@@ -7,6 +7,7 @@
 //! crossfades between 8 hand-crafted artistic presets.
 
 use std::f32::consts::{PI, TAU};
+use std::sync::OnceLock;
 
 use egui::Color32;
 
@@ -18,8 +19,93 @@ pub const VIS_H: usize = 135;
 /// Total number of hand-crafted pixel-art presets.
 pub const PRESET_COUNT: usize = 28;
 
-/// Ordered 4x4 Bayer threshold matrix normalized to `0..16`.
-const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+/// Pre-normalized 4x4 Bayer threshold matrix in `(0, 1)`.
+const BAYER4_F32: [[f32; 4]; 4] = [
+    [0.5 / 16.0, 8.5 / 16.0, 2.5 / 16.0, 10.5 / 16.0],
+    [12.5 / 16.0, 4.5 / 16.0, 14.5 / 16.0, 6.5 / 16.0],
+    [3.5 / 16.0, 11.5 / 16.0, 1.5 / 16.0, 9.5 / 16.0],
+    [15.5 / 16.0, 7.5 / 16.0, 13.5 / 16.0, 5.5 / 16.0],
+];
+
+/// L1-resident 1024-entry sine lookup table (4 KB) for fast per-pixel trig.
+const SIN_LUT_SIZE: usize = 1024;
+const SIN_LUT_MASK: usize = SIN_LUT_SIZE - 1;
+const RAD_TO_LUT: f32 = SIN_LUT_SIZE as f32 / TAU;
+
+static SIN_LUT: OnceLock<[f32; SIN_LUT_SIZE]> = OnceLock::new();
+static FIRE_PALETTE: OnceLock<[Color32; 256]> = OnceLock::new();
+
+#[inline(always)]
+fn sin_lut() -> &'static [f32; SIN_LUT_SIZE] {
+    SIN_LUT.get_or_init(|| {
+        let mut table = [0.0_f32; SIN_LUT_SIZE];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = (i as f32 * (TAU / SIN_LUT_SIZE as f32)).sin();
+        }
+        table
+    })
+}
+
+#[inline(always)]
+fn fast_sin_lut(lut: &[f32; SIN_LUT_SIZE], x: f32) -> f32 {
+    let idx = ((x * RAD_TO_LUT).floor() as i32 as usize) & SIN_LUT_MASK;
+    lut[idx]
+}
+
+#[inline(always)]
+fn fast_cos_lut(lut: &[f32; SIN_LUT_SIZE], x: f32) -> f32 {
+    let idx = (((x * RAD_TO_LUT).floor() as i32).wrapping_add((SIN_LUT_SIZE / 4) as i32) as usize)
+        & SIN_LUT_MASK;
+    lut[idx]
+}
+
+#[inline(always)]
+fn fast_sin(x: f32) -> f32 {
+    fast_sin_lut(sin_lut(), x)
+}
+
+#[inline(always)]
+fn fast_cos(x: f32) -> f32 {
+    fast_cos_lut(sin_lut(), x)
+}
+
+#[inline(always)]
+fn fire_palette() -> &'static [Color32; 256] {
+    FIRE_PALETTE.get_or_init(|| {
+        let mut pal = [Color32::BLACK; 256];
+        for (v, slot) in pal.iter_mut().enumerate() {
+            let val = v as u8;
+            *slot = if val < 42 {
+                Color32::from_rgb(val * 2, 0, 0)
+            } else if val < 120 {
+                let f = (val - 42) as f32 / 78.0;
+                lerp_color(
+                    Color32::from_rgb(84, 0, 0),
+                    Color32::from_rgb(235, 72, 10),
+                    f,
+                )
+            } else if val < 200 {
+                let f = (val - 120) as f32 / 80.0;
+                lerp_color(
+                    Color32::from_rgb(235, 72, 10),
+                    Color32::from_rgb(255, 224, 60),
+                    f,
+                )
+            } else {
+                let f = (val - 200) as f32 / 55.0;
+                lerp_color(Color32::from_rgb(255, 224, 60), Color32::WHITE, f)
+            };
+        }
+        pal
+    })
+}
+
+/// Precomputed polar coordinates relative to the framebuffer center.
+#[derive(Clone, Copy, Debug)]
+struct PolarEntry {
+    r: f32,
+    angle: f32,
+}
 
 /// Metadata for a pixel-art visualizer preset.
 #[derive(Clone, Copy, Debug)]
@@ -189,6 +275,8 @@ pub struct AudioAnalysis {
     fft_re: [f32; 256],
     fft_im: [f32; 256],
     hann: [f32; 256],
+    twiddle_re: [f32; 128],
+    twiddle_im: [f32; 128],
 }
 
 impl Default for AudioAnalysis {
@@ -196,6 +284,14 @@ impl Default for AudioAnalysis {
         let mut hann = [0.0_f32; 256];
         for (i, slot) in hann.iter_mut().enumerate() {
             *slot = 0.5 * (1.0 - (TAU * i as f32 / 255.0).cos());
+        }
+        let mut twiddle_re = [0.0_f32; 128];
+        let mut twiddle_im = [0.0_f32; 128];
+        for k in 0..128 {
+            let angle = -TAU * k as f32 / 256.0;
+            let (s, c) = angle.sin_cos();
+            twiddle_re[k] = c;
+            twiddle_im[k] = s;
         }
         Self {
             bands: [0.0; 16],
@@ -211,6 +307,8 @@ impl Default for AudioAnalysis {
             fft_re: [0.0; 256],
             fft_im: [0.0; 256],
             hann,
+            twiddle_re,
+            twiddle_im,
         }
     }
 }
@@ -253,7 +351,12 @@ impl AudioAnalysis {
         let has_signal = rms > 0.002 && is_playing;
 
         if has_signal {
-            radix2_fft(&mut self.fft_re, &mut self.fft_im);
+            radix2_fft(
+                &mut self.fft_re,
+                &mut self.fft_im,
+                &self.twiddle_re,
+                &self.twiddle_im,
+            );
         }
 
         // Map 128 positive FFT bins to 16 logarithmic musical bands.
@@ -325,8 +428,13 @@ impl AudioAnalysis {
     }
 }
 
-/// In-place 256-point radix-2 Cooley-Tukey FFT.
-fn radix2_fft(re: &mut [f32; 256], im: &mut [f32; 256]) {
+/// In-place 256-point radix-2 Cooley-Tukey FFT using precomputed twiddle factors.
+fn radix2_fft(
+    re: &mut [f32; 256],
+    im: &mut [f32; 256],
+    twiddle_re: &[f32; 128],
+    twiddle_im: &[f32; 128],
+) {
     let n = 256usize;
     let mut j = 0usize;
     for i in 1..n {
@@ -342,16 +450,16 @@ fn radix2_fft(re: &mut [f32; 256], im: &mut [f32; 256]) {
         }
     }
     let mut len = 2usize;
+    let mut step = n >> 1;
     while len <= n {
         let half = len >> 1;
-        let angle_step = -TAU / len as f32;
-        let wlen_re = angle_step.cos();
-        let wlen_im = angle_step.sin();
         let mut i = 0usize;
         while i < n {
-            let mut w_re = 1.0_f32;
-            let mut w_im = 0.0_f32;
+            let mut tw_idx = 0usize;
             for k in 0..half {
+                let w_re = twiddle_re[tw_idx];
+                let w_im = twiddle_im[tw_idx];
+                tw_idx += step;
                 let u_re = re[i + k];
                 let u_im = im[i + k];
                 let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
@@ -360,14 +468,11 @@ fn radix2_fft(re: &mut [f32; 256], im: &mut [f32; 256]) {
                 im[i + k] = u_im + v_im;
                 re[i + k + half] = u_re - v_re;
                 im[i + k + half] = u_im - v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                let next_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-                w_im = next_im;
             }
             i += len;
         }
         len <<= 1;
+        step >>= 1;
     }
 }
 
@@ -427,25 +532,41 @@ impl PixelCanvas {
 
     /// MilkDrop-style radial zoom + persistence decay (used by Hyper Tunnel & CRT Lab).
     fn decay_and_zoom(&mut self, scratch: &mut Vec<Color32>, decay: f32, zoom: f32) {
-        scratch.clear();
-        scratch.extend_from_slice(&self.pixels);
+        if scratch.len() != self.pixels.len() {
+            scratch.resize(self.pixels.len(), Color32::BLACK);
+        }
+        scratch.copy_from_slice(&self.pixels);
+        let d = (decay.clamp(0.0, 1.0) * 256.0) as u16;
         let cx = VIS_W as f32 * 0.5;
         let cy = VIS_H as f32 * 0.5;
         let inv_zoom = 1.0 / zoom.max(0.5);
+        const FP_ONE: f32 = 65536.0;
+        const FP_HALF: i32 = 1 << 15;
+        let step_fp = (inv_zoom * FP_ONE) as i32;
+        let x0_fp = (((-cx) * inv_zoom + cx) * FP_ONE) as i32 + FP_HALF;
+        let mut sy_fp = (((-cy) * inv_zoom + cy) * FP_ONE) as i32 + FP_HALF;
         for y in 0..VIS_H {
-            let sy = ((y as f32 - cy) * inv_zoom + cy).round() as i32;
+            let sy = sy_fp >> 16;
+            sy_fp += step_fp;
+            let dst_row = y * VIS_W;
+            if sy < 0 || (sy as usize) >= VIS_H {
+                self.pixels[dst_row..dst_row + VIS_W].fill(Color32::BLACK);
+                continue;
+            }
+            let src_row = sy as usize * VIS_W;
+            let mut sx_fp = x0_fp;
             for x in 0..VIS_W {
-                let sx = ((x as f32 - cx) * inv_zoom + cx).round() as i32;
-                let dst = y * VIS_W + x;
-                if sx >= 0 && sy >= 0 && (sx as usize) < VIS_W && (sy as usize) < VIS_H {
-                    let src = scratch[sy as usize * VIS_W + sx as usize];
-                    self.pixels[dst] = Color32::from_rgb(
-                        (f32::from(src.r()) * decay) as u8,
-                        (f32::from(src.g()) * decay) as u8,
-                        (f32::from(src.b()) * decay) as u8,
+                let sx = sx_fp >> 16;
+                sx_fp += step_fp;
+                if sx >= 0 && (sx as usize) < VIS_W {
+                    let src = scratch[src_row + sx as usize];
+                    self.pixels[dst_row + x] = Color32::from_rgb(
+                        ((u16::from(src.r()) * d) >> 8) as u8,
+                        ((u16::from(src.g()) * d) >> 8) as u8,
+                        ((u16::from(src.b()) * d) >> 8) as u8,
                     );
                 } else {
-                    self.pixels[dst] = Color32::BLACK;
+                    self.pixels[dst_row + x] = Color32::BLACK;
                 }
             }
         }
@@ -453,28 +574,45 @@ impl PixelCanvas {
 
     /// MilkDrop-style swirl + radial zoom persistence feedback.
     fn decay_and_swirl(&mut self, scratch: &mut Vec<Color32>, decay: f32, zoom: f32, rot: f32) {
-        scratch.clear();
-        scratch.extend_from_slice(&self.pixels);
+        if scratch.len() != self.pixels.len() {
+            scratch.resize(self.pixels.len(), Color32::BLACK);
+        }
+        scratch.copy_from_slice(&self.pixels);
+        let d = (decay.clamp(0.0, 1.0) * 256.0) as u16;
         let cx = VIS_W as f32 * 0.5;
         let cy = VIS_H as f32 * 0.5;
         let inv_zoom = 1.0 / zoom.max(0.5);
         let (sr, cr) = rot.sin_cos();
+        const FP_ONE: f32 = 65536.0;
+        const FP_HALF: i32 = 1 << 15;
+        let du_dx = (inv_zoom * cr * FP_ONE) as i32;
+        let dv_dx = (inv_zoom * sr * FP_ONE) as i32;
+        let du_dy = (-inv_zoom * sr * FP_ONE) as i32;
+        let dv_dy = (inv_zoom * cr * FP_ONE) as i32;
+        let mut row_u =
+            (((-cx) * (inv_zoom * cr) - (-cy) * (inv_zoom * sr) + cx) * FP_ONE) as i32 + FP_HALF;
+        let mut row_v =
+            (((-cx) * (inv_zoom * sr) + (-cy) * (inv_zoom * cr) + cy) * FP_ONE) as i32 + FP_HALF;
         for y in 0..VIS_H {
-            let dy = (y as f32 - cy) * inv_zoom;
+            let mut u = row_u;
+            let mut v = row_v;
+            row_u += du_dy;
+            row_v += dv_dy;
+            let dst_row = y * VIS_W;
             for x in 0..VIS_W {
-                let dx = (x as f32 - cx) * inv_zoom;
-                let sx = (dx * cr - dy * sr + cx).round() as i32;
-                let sy = (dx * sr + dy * cr + cy).round() as i32;
-                let dst = y * VIS_W + x;
+                let sx = u >> 16;
+                let sy = v >> 16;
+                u += du_dx;
+                v += dv_dx;
                 if sx >= 0 && sy >= 0 && (sx as usize) < VIS_W && (sy as usize) < VIS_H {
                     let src = scratch[sy as usize * VIS_W + sx as usize];
-                    self.pixels[dst] = Color32::from_rgb(
-                        (f32::from(src.r()) * decay) as u8,
-                        (f32::from(src.g()) * decay) as u8,
-                        (f32::from(src.b()) * decay) as u8,
+                    self.pixels[dst_row + x] = Color32::from_rgb(
+                        ((u16::from(src.r()) * d) >> 8) as u8,
+                        ((u16::from(src.g()) * d) >> 8) as u8,
+                        ((u16::from(src.b()) * d) >> 8) as u8,
                     );
                 } else {
-                    self.pixels[dst] = Color32::BLACK;
+                    self.pixels[dst_row + x] = Color32::BLACK;
                 }
             }
         }
@@ -482,11 +620,12 @@ impl PixelCanvas {
 
     /// Decay persistence buffer in place without zooming.
     fn decay_in_place(&mut self, decay: f32) {
+        let d = (decay.clamp(0.0, 1.0) * 256.0) as u16;
         for p in &mut self.pixels {
             *p = Color32::from_rgb(
-                (f32::from(p.r()) * decay) as u8,
-                (f32::from(p.g()) * decay) as u8,
-                (f32::from(p.b()) * decay) as u8,
+                ((u16::from(p.r()) * d) >> 8) as u8,
+                ((u16::from(p.g()) * d) >> 8) as u8,
+                ((u16::from(p.b()) * d) >> 8) as u8,
             );
         }
     }
@@ -540,10 +679,9 @@ impl PixelCanvas {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn bayer_pick(x: usize, y: usize, t: f32, a: Color32, b: Color32) -> Color32 {
-    let thresh = (f32::from(BAYER4[y & 3][x & 3]) + 0.5) / 16.0;
-    if t.clamp(0.0, 1.0) > thresh { b } else { a }
+    if t > BAYER4_F32[y & 3][x & 3] { b } else { a }
 }
 
 #[inline]
@@ -617,6 +755,7 @@ pub struct PixelMilkdropVisualizer {
     out_pixels: Vec<Color32>,
     zoom_scratch: Vec<Color32>,
     fire_heat: Vec<u8>,
+    polar_lut: Vec<PolarEntry>,
 }
 
 impl Default for PixelMilkdropVisualizer {
@@ -627,6 +766,19 @@ impl Default for PixelMilkdropVisualizer {
 
 impl PixelMilkdropVisualizer {
     pub fn new() -> Self {
+        let mut polar_lut = Vec::with_capacity(VIS_W * VIS_H);
+        let cx = VIS_W as f32 * 0.5;
+        let cy = VIS_H as f32 * 0.5;
+        for y in 0..VIS_H {
+            let dy = y as f32 - cy;
+            for x in 0..VIS_W {
+                let dx = x as f32 - cx;
+                polar_lut.push(PolarEntry {
+                    r: dx.hypot(dy),
+                    angle: dy.atan2(dx),
+                });
+            }
+        }
         Self {
             preset_index: 0,
             auto_cycle: true,
@@ -644,8 +796,9 @@ impl PixelMilkdropVisualizer {
             curr_canvas: PixelCanvas::new(),
             prev_canvas: PixelCanvas::new(),
             out_pixels: vec![Color32::BLACK; VIS_W * VIS_H],
-            zoom_scratch: Vec::with_capacity(VIS_W * VIS_H),
+            zoom_scratch: vec![Color32::BLACK; VIS_W * VIS_H],
             fire_heat: vec![0u8; VIS_W * VIS_H],
+            polar_lut,
         }
     }
 
@@ -668,7 +821,11 @@ impl PixelMilkdropVisualizer {
         }
         self.prev_preset_index = self.preset_index;
         self.preset_index = next;
-        self.prev_canvas.pixels.copy_from_slice(&self.out_pixels);
+        if self.crossfade_t >= 1.0 {
+            std::mem::swap(&mut self.prev_canvas, &mut self.curr_canvas);
+        } else if self.crossfade_t > 0.0 {
+            self.prev_canvas.pixels.copy_from_slice(&self.out_pixels);
+        }
         self.curr_canvas.clear(Color32::BLACK);
         self.crossfade_t = 0.0;
         self.preset_elapsed = 0.0;
@@ -719,21 +876,22 @@ impl PixelMilkdropVisualizer {
         // Smooth 1.6s ordered-Bayer pixel dissolve between outgoing & incoming preset.
         if self.crossfade_t < 1.0 {
             self.crossfade_t = (self.crossfade_t + dt / 1.6).min(1.0);
-            let t = self.crossfade_t;
-            for y in 0..VIS_H {
-                let row = y * VIS_W;
-                for x in 0..VIS_W {
-                    let idx = row + x;
-                    let a = self.prev_canvas.pixels[idx];
-                    let b = self.curr_canvas.pixels[idx];
-                    self.out_pixels[idx] = bayer_pick(x, y, t, a, b);
+            if self.crossfade_t < 1.0 {
+                let t = self.crossfade_t;
+                for y in 0..VIS_H {
+                    let row = y * VIS_W;
+                    for x in 0..VIS_W {
+                        let idx = row + x;
+                        let a = self.prev_canvas.pixels[idx];
+                        let b = self.curr_canvas.pixels[idx];
+                        self.out_pixels[idx] = bayer_pick(x, y, t, a, b);
+                    }
                 }
+                return &self.out_pixels;
             }
-        } else {
-            self.out_pixels.copy_from_slice(&self.curr_canvas.pixels);
         }
 
-        &self.out_pixels
+        &self.curr_canvas.pixels
     }
 
     fn render_preset(&mut self, idx: usize, cover_colors: [[u8; 3]; 2]) {
@@ -1297,12 +1455,14 @@ impl PixelMilkdropVisualizer {
             }
         }
 
+        let lut = sin_lut();
+
         // Crisp arctic starfield.
         for i in 0..48u32 {
             let h = hash_u32(i * 157 + 19);
             let sx = (h % VIS_W as u32) as i32;
             let sy = ((h >> 8) % 68) as i32;
-            let tw = 0.5 + 0.5 * (self.time * 1.9 + i as f32).sin();
+            let tw = 0.5 + 0.5 * fast_sin_lut(lut, self.time * 1.9 + i as f32);
             if tw > 0.3 {
                 let v = (140.0 + 115.0 * tw) as u8;
                 self.curr_canvas.put(sx, sy, Color32::from_rgb(v, v, 255));
@@ -1313,27 +1473,30 @@ impl PixelMilkdropVisualizer {
         let aur_low = Color32::from_rgb(38, 245, 146);
         let aur_mid = Color32::from_rgb(28, 198, 224);
         let aur_high = Color32::from_rgb(154, 72, 232);
+        let inv_w = 1.0 / VIS_W as f32;
         for x in 0..VIS_W {
-            let fx = x as f32 / VIS_W as f32;
+            let fx = x as f32 * inv_w;
             let band = self.analysis.bands[(fx * 15.9) as usize];
-            let wave1 = (fx * 5.2 + self.time * 0.55).sin() * 14.0
-                + (fx * 11.4 - self.time * 0.35).cos() * 6.0;
+            let wave1 = fast_sin_lut(lut, fx * 5.2 + self.time * 0.55) * 14.0
+                + fast_cos_lut(lut, fx * 11.4 - self.time * 0.35) * 6.0;
             let base_y = (56.0 + wave1 - self.analysis.bass * 6.0).clamp(24.0, 74.0);
             let curtain_h = (22.0
-                + (fx * 7.8 - self.time * 0.8).sin().abs() * 18.0
+                + fast_sin_lut(lut, fx * 7.8 - self.time * 0.8).abs() * 18.0
                 + band * 26.0
                 + self.analysis.beat * 10.0)
                 .clamp(14.0, 58.0);
-            let shimmer = 0.55 + 0.45 * (fx * 28.0 + self.time * 1.9 + wave1 * 0.1).sin().abs();
+            let shimmer =
+                0.55 + 0.45 * fast_sin_lut(lut, fx * 28.0 + self.time * 1.9 + wave1 * 0.1).abs();
             let top_y = (base_y - curtain_h).max(2.0) as usize;
             let bot_y = (base_y as usize).min(lake_y - 1);
+            let inv_span = 1.0 / (bot_y - top_y).max(1) as f32;
             for y in top_y..=bot_y {
-                let h_frac = (bot_y - y) as f32 / (bot_y - top_y).max(1) as f32;
+                let h_frac = (bot_y - y) as f32 * inv_span;
                 let intensity = (1.0 - (h_frac - 0.22).abs() * 1.25).clamp(0.0, 1.0) * shimmer;
                 let col = if h_frac < 0.52 {
-                    lerp_color(aur_low, aur_mid, h_frac / 0.52)
+                    lerp_color(aur_low, aur_mid, h_frac * (1.0 / 0.52))
                 } else {
-                    lerp_color(aur_mid, aur_high, (h_frac - 0.52) / 0.48)
+                    lerp_color(aur_mid, aur_high, (h_frac - 0.52) * (1.0 / 0.48))
                 };
                 let bg = self.curr_canvas.pixels[y * VIS_W + x];
                 self.curr_canvas.pixels[y * VIS_W + x] = bayer_pick(x, y, intensity, bg, col);
@@ -1344,11 +1507,11 @@ impl PixelMilkdropVisualizer {
         let mtn_dark = Color32::from_rgb(9, 14, 24);
         let mtn_rim = Color32::from_rgb(138, 242, 206);
         for x in 0..VIS_W {
-            let fx = x as f32 / VIS_W as f32;
+            let fx = x as f32 * inv_w;
             let h = 10.0
-                + (fx * 8.5 + 0.4).sin().abs() * 19.0
-                + (fx * 19.0 + 1.1).cos().abs() * 8.0
-                + (fx * 37.0).sin().abs() * 3.0;
+                + fast_sin_lut(lut, fx * 8.5 + 0.4).abs() * 19.0
+                + fast_cos_lut(lut, fx * 19.0 + 1.1).abs() * 8.0
+                + fast_sin_lut(lut, fx * 37.0).abs() * 3.0;
             let top = (lake_y as i32 - h as i32).max(56);
             self.curr_canvas.put(x as i32, top, mtn_rim);
             for y in (top + 1)..lake_y as i32 {
@@ -1360,16 +1523,16 @@ impl PixelMilkdropVisualizer {
         for y in lake_y..VIS_H {
             let d = (y - lake_y) as f32;
             let src_y = (lake_y as i32 - 1 - (d * 1.4) as i32).clamp(0, lake_y as i32 - 1) as usize;
-            let shift = ((d * 0.9 + self.time * 2.5).sin() * 1.3).round() as i32;
+            let shift = (fast_sin_lut(lut, d * 0.9 + self.time * 2.5) * 1.3).round() as i32;
             let row = y * VIS_W;
             let srow = src_y * VIS_W;
             for x in 0..VIS_W {
                 let sx = (x as i32 + shift).clamp(0, VIS_W as i32 - 1) as usize;
                 let c = self.curr_canvas.pixels[srow + sx];
                 self.curr_canvas.pixels[row + x] = Color32::from_rgb(
-                    (f32::from(c.r()) * 0.45) as u8,
-                    (f32::from(c.g()) * 0.58) as u8,
-                    (f32::from(c.b()) * 0.68) as u8,
+                    ((u16::from(c.r()) * 115) >> 8) as u8,
+                    ((u16::from(c.g()) * 148) >> 8) as u8,
+                    ((u16::from(c.b()) * 174) >> 8) as u8,
                 );
             }
         }
@@ -1378,11 +1541,17 @@ impl PixelMilkdropVisualizer {
     /// Preset 5: Prism Lattice — Clean 8-fold symmetrical stained-glass crystal
     /// geometry with quantized cover-harmonized palette and crisp beat-lit facets.
     fn draw_prism_lattice(&mut self, cover_colors: [[u8; 3]; 2]) {
-        let cx = VIS_W as f32 * 0.5;
-        let cy = VIS_H as f32 * 0.5;
         let rot1 = self.time * 0.28;
         let rot2 = -self.time * 0.19;
         let pulse = 1.0 + self.analysis.bass * 0.22 + self.analysis.beat * 0.16;
+        let inv_scale = 1.0 / (68.0 * pulse);
+        let sector = PI * 0.25;
+        let inv_sector = 4.0 / PI;
+        let half_sector = sector * 0.5;
+        let t_shift1 = self.time * 0.35;
+        let t_shift2 = self.time * 0.22;
+        let edge_thresh = 0.032 + self.analysis.beat * 0.02;
+        let lut = sin_lut();
 
         let pal: [Color32; 5] = [
             Color32::from_rgb(10, 10, 22),
@@ -1391,41 +1560,41 @@ impl PixelMilkdropVisualizer {
             brighten(cover_colors[0], 1.65),
             Color32::from_rgb(235, 250, 255),
         ];
+        let edge_col = lerp_color(pal[3], pal[4], 0.5 + self.analysis.beat * 0.5);
 
         for y in 0..VIS_H {
-            let dy = (y as f32 - cy) / 68.0;
             let row = y * VIS_W;
             for x in 0..VIS_W {
-                let dx = (x as f32 - cx) / 68.0;
-                let r = dx.hypot(dy) / pulse;
-                let a = dy.atan2(dx);
+                let polar = self.polar_lut[row + x];
+                let r = polar.r * inv_scale;
+                let a = polar.angle;
 
                 // Fold into 8-fold kaleidoscopic wedge (PI/4 symmetry).
-                let sector = PI / 4.0;
-                let a1 = (a + rot1).rem_euclid(sector);
-                let sym1 = (a1 - sector * 0.5).abs();
-                let a2 = (a + rot2).rem_euclid(sector);
-                let sym2 = (a2 - sector * 0.5).abs();
+                let q1 = (a + rot1) * inv_sector;
+                let sym1 = ((q1 - q1.floor()) * sector - half_sector).abs();
+                let q2 = (a + rot2) * inv_sector;
+                let sym2 = ((q2 - q2.floor()) * sector - half_sector).abs();
 
                 // Clean diamond/chevron facet distance functions (zero noisy blobs).
-                let u1 = r * sym1.cos();
-                let v1 = r * sym1.sin();
-                let u2 = r * sym2.cos();
-                let v2 = r * sym2.sin();
+                let u1 = r * fast_cos_lut(lut, sym1);
+                let v1 = r * fast_sin_lut(lut, sym1);
+                let u2 = r * fast_cos_lut(lut, sym2);
+                let v2 = r * fast_sin_lut(lut, sym2);
 
-                let cell1 = ((u1 * 4.5 + self.time * 0.35).rem_euclid(1.0) - 0.5).abs()
-                    + ((v1 * 4.5).rem_euclid(1.0) - 0.5).abs();
-                let cell2 = ((u2 * 3.0 - self.time * 0.22).rem_euclid(1.0) - 0.5).abs()
-                    + ((v2 * 3.0).rem_euclid(1.0) - 0.5).abs();
+                let c1u = u1 * 4.5 + t_shift1;
+                let c1v = v1 * 4.5;
+                let cell1 = (c1u - c1u.floor() - 0.5).abs() + (c1v - c1v.floor() - 0.5).abs();
+                let c2u = u2 * 3.0 - t_shift2;
+                let c2v = v2 * 3.0;
+                let cell2 = (c2u - c2u.floor() - 0.5).abs() + (c2v - c2v.floor() - 0.5).abs();
 
                 let band_idx = ((r * 8.0) as usize).min(15);
                 let band_v = self.analysis.bands[band_idx];
                 let facet = ((cell1 * 0.65 + cell2 * 0.35) * 1.15 + band_v * 0.38).clamp(0.0, 1.0);
 
                 // Crisp bright stained-glass edge highlight on facet borders.
-                let is_edge = (cell1 - 0.48).abs() < 0.032 + self.analysis.beat * 0.02;
-                let col = if is_edge {
-                    lerp_color(pal[3], pal[4], 0.5 + self.analysis.beat * 0.5)
+                let col = if (cell1 - 0.48).abs() < edge_thresh {
+                    edge_col
                 } else {
                     let scaled = facet * 3.0;
                     let idx = (scaled as usize).min(2);
@@ -1589,21 +1758,25 @@ impl PixelMilkdropVisualizer {
         }
 
         // 3. Crisp pixel-art rotating vinyl record with grooves, sheen & cover-colored label.
+        let lut = sin_lut();
         let disc_r = 44.0 + self.analysis.bass * 2.5;
         let label_r = 16.0;
+        let inv_label_r = 1.0 / label_r;
+        let gloss_scale = (32.0 + self.analysis.treble * 28.0) * (1.0 / 0.24);
         let ri = disc_r.ceil() as i32;
-        for dy in -ri..=ri {
-            for dx in -ri..=ri {
-                let d = ((dx * dx + dy * dy) as f32).sqrt();
+        let y_min = (cy as i32 - ri).max(0) as usize;
+        let y_max = (cy as i32 + ri).min(VIS_H as i32 - 1) as usize;
+        let x_min = (cx as i32 - ri).max(0) as usize;
+        let x_max = (cx as i32 + ri).min(VIS_W as i32 - 1) as usize;
+        for py in y_min..=y_max {
+            let row = py * VIS_W;
+            for px in x_min..=x_max {
+                let polar = self.polar_lut[row + px];
+                let d = polar.r;
                 if d > disc_r {
                     continue;
                 }
-                let px = cx as i32 + dx;
-                let py = cy as i32 + dy;
-                if px < 0 || py < 0 || (px as usize) >= VIS_W || (py as usize) >= VIS_H {
-                    continue;
-                }
-                let ang = (dy as f32).atan2(dx as f32);
+                let ang = polar.angle;
                 let col = if d < 2.4 {
                     // Center spindle hole.
                     Color32::from_rgb(16, 16, 22)
@@ -1613,24 +1786,24 @@ impl PixelMilkdropVisualizer {
                     if rot_a < 0.28 || (rot_a - PI).abs() < 0.14 {
                         Color32::WHITE
                     } else {
-                        bayer_pick(px as usize, py as usize, d / label_r, accent_hi, accent)
+                        bayer_pick(px, py, d * inv_label_r, accent_hi, accent)
                     }
                 } else if d > disc_r - 1.5 {
                     accent
                 } else {
                     // Concentric vinyl grooves + diagonal specular sheen.
                     let groove = ((d * 1.35) as i32 & 1) == 0;
-                    let sheen = ((ang + 0.78).sin()).abs();
+                    let sheen = fast_sin_lut(lut, ang + 0.78).abs();
                     let base = if groove { 22.0 } else { 14.0 };
                     let gloss = if sheen < 0.24 {
-                        (1.0 - sheen / 0.24) * (32.0 + self.analysis.treble * 28.0)
+                        (0.24 - sheen) * gloss_scale
                     } else {
                         0.0
                     };
                     let v = (base + gloss).min(110.0) as u8;
                     Color32::from_rgb(v, v, v.saturating_add(6))
                 };
-                self.curr_canvas.put(px, py, col);
+                self.curr_canvas.pixels[row + px] = col;
             }
         }
     }
@@ -1716,30 +1889,31 @@ impl PixelMilkdropVisualizer {
             *slot = (bx, by, br * br);
         }
 
+        let inv_h = 1.0 / VIS_H as f32;
         for y in 0..VIS_H {
             let fy = y as f32;
-            let bg = bayer_pick(0, y, fy / VIS_H as f32, c_bg_top, c_bg_bot);
+            let y_frac = fy * inv_h;
+            let bg = bayer_pick(0, y, y_frac, c_bg_top, c_bg_bot);
+            let mut blob_row = [(0.0_f32, 0.0_f32, 0.0_f32); 6];
+            for i in 0..6 {
+                let (bx, by, r2) = blobs[i];
+                let dy = fy - by;
+                blob_row[i] = (bx, dy * dy + 18.0, r2);
+            }
             let row = y * VIS_W;
             for x in 0..VIS_W {
                 let fx = x as f32;
                 let mut field = 0.0_f32;
-                for &(bx, by, r2) in &blobs {
+                for &(bx, dy2, r2) in &blob_row {
                     let dx = fx - bx;
-                    let dy = fy - by;
-                    field += r2 / (dx * dx + dy * dy + 18.0);
+                    field += r2 / (dx * dx + dy2);
                 }
                 let col = if field > 1.55 {
-                    bayer_pick(
-                        x,
-                        y,
-                        ((field - 1.55) * 0.9).min(1.0),
-                        c_wax_outer,
-                        c_wax_inner,
-                    )
+                    bayer_pick(x, y, (field - 1.55) * 0.9, c_wax_outer, c_wax_inner)
                 } else if field > 0.95 {
-                    bayer_pick(x, y, (field - 0.95) / 0.60, bg, c_wax_outer)
+                    bayer_pick(x, y, (field - 0.95) * (1.0 / 0.60), bg, c_wax_outer)
                 } else {
-                    bayer_pick(x, y, fy / VIS_H as f32, c_bg_top, c_bg_bot)
+                    bayer_pick(x, y, y_frac, c_bg_top, c_bg_bot)
                 };
                 self.curr_canvas.pixels[row + x] = col;
             }
@@ -1756,46 +1930,73 @@ impl PixelMilkdropVisualizer {
         let mid_c = Color32::from_rgb(255, 118, 36);
         let cool = brighten(cover_colors[0], 1.1);
 
+        let lut = sin_lut();
+
         // Background lensed stars.
+        let star_v = (140.0 + self.analysis.treble * 115.0).min(255.0) as u8;
+        let star_col = Color32::from_rgb(star_v, star_v, 255);
         for i in 0..70u32 {
             let h = hash_u32(i * 157 + 9);
             let ang =
-                (h & 1023) as f32 / 1024.0 * TAU + self.time * (0.04 + (h % 5) as f32 * 0.015);
+                (h & 1023) as f32 * (TAU / 1024.0) + self.time * (0.04 + (h % 5) as f32 * 0.015);
             let rad = 32.0 + ((h >> 10) % 95) as f32;
-            let sx = (cx + ang.cos() * rad * 1.35) as i32;
-            let sy = (cy + ang.sin() * rad * 0.85) as i32;
-            let v = (140.0 + self.analysis.treble * 115.0).min(255.0) as u8;
-            self.curr_canvas.put(sx, sy, Color32::from_rgb(v, v, 255));
+            let sx = (cx + fast_cos_lut(lut, ang) * rad * 1.35) as i32;
+            let sy = (cy + fast_sin_lut(lut, ang) * rad * 0.85) as i32;
+            self.curr_canvas.put(sx, sy, star_col);
         }
 
         // Photon ring + warped vertical halo (gravitational lensing).
+        let eh_r2 = eh_r * eh_r;
+        let ring_w = 3.5 + self.analysis.beat * 2.0;
+        let inv_ring_w = 1.0 / ring_w;
+        let ring_outer = eh_r + ring_w;
+        let ring_outer2 = ring_outer * ring_outer;
+        let disk_min = eh_r * 1.05;
+        let disk_min2 = disk_min * disk_min;
+        let disk_max = 84.0 + self.analysis.bass * 18.0;
+        let disk_max2 = disk_max * disk_max;
+        let spin_t = self.time * (2.0 + self.analysis.mid * 2.5);
+
         for y in 0..VIS_H {
             let dy = y as f32 - cy;
+            let dy2 = dy * dy;
+            let dy_disk = dy * 3.4;
             let row = y * VIS_W;
             for x in 0..VIS_W {
                 let dx = x as f32 - cx;
-                let dist = (dx * dx + dy * dy).sqrt();
-                // Thin tilted equatorial accretion disk.
-                let disk_y = dy * 3.4 - dx * 0.35;
-                let disk_r = (dx * dx + disk_y * disk_y).sqrt();
-                let disk_ang = disk_y.atan2(dx) + self.time * (2.0 + self.analysis.mid * 2.5);
-                let doppler = 0.65 + 0.35 * (dx / (dist + 8.0));
-                if dist < eh_r {
+                let dist2 = dx * dx + dy2;
+                if dist2 < eh_r2 {
                     self.curr_canvas.pixels[row + x] = Color32::BLACK;
-                } else if (dist - eh_r).abs() < 3.5 + self.analysis.beat * 2.0 {
-                    let t = 1.0 - (dist - eh_r).abs() / (3.5 + self.analysis.beat * 2.0);
-                    self.curr_canvas.pixels[row + x] = bayer_pick(x, y, t, mid_c, hot);
-                } else if disk_r > eh_r * 1.05 && disk_r < 84.0 + self.analysis.bass * 18.0 {
-                    let swirl = 0.5 + 0.5 * (disk_ang * 3.0 - disk_r * 0.16).sin();
-                    let band_i = ((disk_r - eh_r) * 0.25) as usize % 16;
-                    let energy = ((1.0 - (disk_r - eh_r) / 86.0) * (0.55 + swirl * 0.45) * doppler
-                        + self.analysis.bands[band_i] * 0.35)
-                        .clamp(0.0, 1.0);
+                    continue;
+                }
+                if dist2 < ring_outer2 {
+                    let dist = self.polar_lut[row + x].r;
+                    let diff = (dist - eh_r).abs();
+                    if diff < ring_w {
+                        let t = 1.0 - diff * inv_ring_w;
+                        self.curr_canvas.pixels[row + x] = bayer_pick(x, y, t, mid_c, hot);
+                        continue;
+                    }
+                }
+                // Thin tilted equatorial accretion disk (early-out via squared distance).
+                let disk_y = dy_disk - dx * 0.35;
+                let disk_r2 = dx * dx + disk_y * disk_y;
+                if disk_r2 > disk_min2 && disk_r2 < disk_max2 {
+                    let dist = self.polar_lut[row + x].r;
+                    let disk_r = disk_r2.sqrt();
+                    let disk_ang = disk_y.atan2(dx) + spin_t;
+                    let doppler = 0.65 + 0.35 * (dx / (dist + 8.0));
+                    let swirl = 0.5 + 0.5 * fast_sin_lut(lut, disk_ang * 3.0 - disk_r * 0.16);
+                    let band_i = ((disk_r - eh_r) * 0.25) as usize & 15;
+                    let energy =
+                        ((1.0 - (disk_r - eh_r) * (1.0 / 86.0)) * (0.55 + swirl * 0.45) * doppler
+                            + self.analysis.bands[band_i] * 0.35)
+                            .clamp(0.0, 1.0);
                     if energy > 0.16 {
                         let c = if energy > 0.68 {
-                            bayer_pick(x, y, (energy - 0.68) / 0.32, mid_c, hot)
+                            bayer_pick(x, y, (energy - 0.68) * (1.0 / 0.32), mid_c, hot)
                         } else {
-                            bayer_pick(x, y, energy / 0.68, cool, mid_c)
+                            bayer_pick(x, y, energy * (1.0 / 0.68), cool, mid_c)
                         };
                         self.curr_canvas.pixels[row + x] = c;
                     }
@@ -1807,9 +2008,9 @@ impl PixelMilkdropVisualizer {
             if pr >= 0.0 {
                 let rad = eh_r + pr * 78.0;
                 for s in 0..64 {
-                    let a = s as f32 / 64.0 * TAU;
-                    let px = (cx + a.cos() * rad) as i32;
-                    let py = (cy + a.sin() * rad) as i32;
+                    let a = s as f32 * (TAU / 64.0);
+                    let px = (cx + fast_cos_lut(lut, a) * rad) as i32;
+                    let py = (cy + fast_sin_lut(lut, a) * rad) as i32;
                     self.curr_canvas.add_px(px, py, 90, 50, 110);
                 }
             }
@@ -1828,18 +2029,19 @@ impl PixelMilkdropVisualizer {
         let c1 = brighten(cover_colors[0], 1.35);
         let c2 = hsv_to_rgb((self.time * 0.12) % 1.0, 0.9, 1.0);
 
+        let lut = sin_lut();
         for arm in 0..4 {
             let base_a = self.time * 2.2 + arm as f32 * (TAU / 4.0);
+            let col = if arm % 2 == 0 { c1 } else { c2 };
             let mut prev: Option<(i32, i32)> = None;
             for step in 0..24 {
-                let f = step as f32 / 24.0;
-                let w = self.analysis.wave[(step * 2 + arm * 8) % 64];
+                let f = step as f32 * (1.0 / 24.0);
+                let w = self.analysis.wave[(step * 2 + arm * 8) & 63];
                 let r = 8.0 + f * (50.0 + self.analysis.bass * 18.0) + w * 14.0;
                 let a = base_a + f * 3.4;
-                let px = (cx + a.cos() * r) as i32;
-                let py = (cy + a.sin() * r * 0.82) as i32;
+                let px = (cx + fast_cos_lut(lut, a) * r) as i32;
+                let py = (cy + fast_sin_lut(lut, a) * r * 0.82) as i32;
                 if let Some((ox, oy)) = prev {
-                    let col = if arm % 2 == 0 { c1 } else { c2 };
                     self.curr_canvas.line(ox, oy, px, py, col, true);
                 }
                 prev = Some((px, py));
@@ -2077,21 +2279,46 @@ impl PixelMilkdropVisualizer {
     /// Preset 15: Julia Fractal — Animated escape-time Julia set dancing to bass & mid.
     fn draw_julia_fractal(&mut self, cover_colors: [[u8; 3]; 2]) {
         let t = self.time * 0.55;
-        let cr = -0.74 + 0.16 * t.cos() + self.analysis.bass * 0.08;
-        let ci = 0.18 + 0.16 * (t * 1.3).sin() + self.analysis.mid * 0.07;
+        let cr = -0.74 + 0.16 * fast_cos(t) + self.analysis.bass * 0.08;
+        let ci = 0.18 + 0.16 * fast_sin(t * 1.3) + self.analysis.mid * 0.07;
         let zoom = 1.35 + self.analysis.beat * 0.18;
         let accent = brighten(cover_colors[0], 1.2);
-        let max_iter = 18u32;
+        const MAX_ITER: usize = 18;
+        let interior = Color32::from_rgb(6, 4, 14);
 
-        for y in 0..VIS_H {
-            let zy0 = (y as f32 / VIS_H as f32 - 0.5) * 2.1 / zoom;
+        // Precompute 20-entry iteration palette once per frame (zero per-pixel hsv_to_rgb).
+        let mut pal_c = [interior; 20];
+        let mut pal_mix = [interior; 20];
+        let mut pal_f = [0.0_f32; 20];
+        let hue_base = self.time * 0.08 + self.analysis.treble * 0.15;
+        for it in 0..MAX_ITER {
+            let f = it as f32 / MAX_ITER as f32;
+            let hue = (f * 0.85 + hue_base) % 1.0;
+            let c = hsv_to_rgb(hue, 0.88, (0.35 + f * 0.75).min(1.0));
+            pal_c[it] = c;
+            pal_mix[it] = lerp_color(c, accent, 0.25);
+            pal_f[it] = f;
+        }
+
+        let scale_x = 3.7 / (VIS_W as f32 * zoom);
+        let scale_y = 2.1 / (VIS_H as f32 * zoom);
+        let half_w_f = VIS_W as f32 * 0.5;
+        let half_h_f = VIS_H as f32 * 0.5;
+
+        // Exploit exact 180-degree central symmetry f(-z) = f(z): compute top half + half middle row.
+        let half_h = VIS_H / 2;
+        for y in 0..=half_h {
+            let zy0 = (y as f32 + 0.5 - half_h_f) * scale_y;
+            let my = VIS_H - 1 - y;
             let row = y * VIS_W;
-            for x in 0..VIS_W {
-                let zx0 = (x as f32 / VIS_W as f32 - 0.5) * 3.7 / zoom;
+            let mrow = my * VIS_W;
+            let x_end = if y == my { VIS_W / 2 } else { VIS_W };
+            for x in 0..x_end {
+                let zx0 = (x as f32 + 0.5 - half_w_f) * scale_x;
                 let mut zx = zx0;
                 let mut zy = zy0;
-                let mut it = 0u32;
-                while it < max_iter {
+                let mut it = 0usize;
+                while it < MAX_ITER {
                     let x2 = zx * zx;
                     let y2 = zy * zy;
                     if x2 + y2 > 4.0 {
@@ -2101,15 +2328,17 @@ impl PixelMilkdropVisualizer {
                     zx = x2 - y2 + cr;
                     it += 1;
                 }
-                let col = if it == max_iter {
-                    Color32::from_rgb(6, 4, 14)
+                let mx = VIS_W - 1 - x;
+                if it == MAX_ITER {
+                    self.curr_canvas.pixels[row + x] = interior;
+                    self.curr_canvas.pixels[mrow + mx] = interior;
                 } else {
-                    let f = it as f32 / max_iter as f32;
-                    let hue = (f * 0.85 + self.time * 0.08 + self.analysis.treble * 0.15) % 1.0;
-                    let c = hsv_to_rgb(hue, 0.88, (0.35 + f * 0.75).min(1.0));
-                    bayer_pick(x, y, f, lerp_color(c, accent, 0.25), c)
-                };
-                self.curr_canvas.pixels[row + x] = col;
+                    let f = pal_f[it];
+                    let a = pal_mix[it];
+                    let b = pal_c[it];
+                    self.curr_canvas.pixels[row + x] = bayer_pick(x, y, f, a, b);
+                    self.curr_canvas.pixels[mrow + mx] = bayer_pick(mx, my, f, a, b);
+                }
             }
         }
     }
@@ -2257,28 +2486,39 @@ impl PixelMilkdropVisualizer {
     fn draw_magma_rift(&mut self) {
         let t = self.time;
         let heat_boost = self.analysis.bass * 0.55 + self.analysis.beat * 0.45;
+        let threshold = 0.28 + heat_boost * 0.26;
+        let inv_threshold = 1.0 / threshold;
         let rock = Color32::from_rgb(16, 12, 16);
         let red = Color32::from_rgb(190, 28, 12);
         let orange = Color32::from_rgb(255, 132, 24);
         let gold = Color32::from_rgb(255, 244, 175);
+        let lut = sin_lut();
+
+        let t1 = t * 0.35;
+        let t2 = t * 0.25;
+        let mut cos_fx = [0.0_f32; VIS_W];
+        for (x, slot) in cos_fx.iter_mut().enumerate() {
+            *slot = fast_cos_lut(lut, x as f32 * (0.045 * 1.3));
+        }
 
         for y in 0..VIS_H {
             let fy = y as f32 * 0.055;
+            let base_v1 = t1 + fast_sin_lut(lut, fy * 1.4);
+            let base_v2 = fy - t2;
             let row = y * VIS_W;
             for x in 0..VIS_W {
                 let fx = x as f32 * 0.045;
-                let v1 = (fx + t * 0.35 + (fy * 1.4).sin()).sin();
-                let v2 = (fy - t * 0.25 + (fx * 1.3).cos()).cos();
+                let v1 = fast_sin_lut(lut, fx + base_v1);
+                let v2 = fast_cos_lut(lut, base_v2 + cos_fx[x]);
                 let crack = (v1 + v2).abs();
-                let threshold = 0.28 + heat_boost * 0.26;
                 let col = if crack < threshold {
-                    let glow = (1.0 - crack / threshold).clamp(0.0, 1.0);
+                    let glow = (1.0 - crack * inv_threshold).clamp(0.0, 1.0);
                     if glow > 0.72 {
-                        bayer_pick(x, y, (glow - 0.72) / 0.28, orange, gold)
+                        bayer_pick(x, y, (glow - 0.72) * (1.0 / 0.28), orange, gold)
                     } else if glow > 0.35 {
-                        bayer_pick(x, y, (glow - 0.35) / 0.37, red, orange)
+                        bayer_pick(x, y, (glow - 0.35) * (1.0 / 0.37), red, orange)
                     } else {
-                        bayer_pick(x, y, glow / 0.35, rock, red)
+                        bayer_pick(x, y, glow * (1.0 / 0.35), rock, red)
                     }
                 } else {
                     rock
@@ -2289,7 +2529,8 @@ impl PixelMilkdropVisualizer {
         // Rising glowing embers.
         for i in 0..28u32 {
             let h = hash_u32(i * 193 + 11);
-            let ex = ((h % VIS_W as u32) as f32 + (t * 2.5 + i as f32).sin() * 6.0) as i32;
+            let ex =
+                ((h % VIS_W as u32) as f32 + fast_sin_lut(lut, t * 2.5 + i as f32) * 6.0) as i32;
             let ey = (VIS_H as i32 - 1)
                 - (((h >> 9) % VIS_H as u32) as i32
                     + (t * (28.0 + self.analysis.treble * 36.0)) as i32)
@@ -2495,6 +2736,7 @@ impl PixelMilkdropVisualizer {
             self.fire_heat[base_row + x] = heat;
         }
         // Propagate fire upward with wind turbulence & cooling.
+        let pal = fire_palette();
         for y in 0..(VIS_H - 1) {
             let row = y * VIS_W;
             let below = (y + 1) * VIS_W;
@@ -2502,30 +2744,10 @@ impl PixelMilkdropVisualizer {
                 let h = hash_u32(tick.wrapping_mul(31) ^ (y as u32 * 197) ^ (x as u32 * 73));
                 let drift = ((h & 3) as i32) - 1;
                 let sx = (x as i32 + drift).clamp(0, VIS_W as i32 - 1) as usize;
-                let cool = (1 + (h >> 4) % 4) as u8;
+                let cool = (1 + ((h >> 4) & 3)) as u8;
                 let val = self.fire_heat[below + sx].saturating_sub(cool);
                 self.fire_heat[row + x] = val;
-                let col = if val < 42 {
-                    Color32::from_rgb(val * 2, 0, 0)
-                } else if val < 120 {
-                    let f = (val - 42) as f32 / 78.0;
-                    lerp_color(
-                        Color32::from_rgb(84, 0, 0),
-                        Color32::from_rgb(235, 72, 10),
-                        f,
-                    )
-                } else if val < 200 {
-                    let f = (val - 120) as f32 / 80.0;
-                    lerp_color(
-                        Color32::from_rgb(235, 72, 10),
-                        Color32::from_rgb(255, 224, 60),
-                        f,
-                    )
-                } else {
-                    let f = (val - 200) as f32 / 55.0;
-                    lerp_color(Color32::from_rgb(255, 224, 60), Color32::WHITE, f)
-                };
-                self.curr_canvas.pixels[row + x] = col;
+                self.curr_canvas.pixels[row + x] = pal[val as usize];
             }
         }
     }
@@ -2645,11 +2867,14 @@ impl PixelMilkdropVisualizer {
         let c1 = hsv_to_rgb((self.time * 0.09) % 1.0, 0.92, 1.0);
         let c2 = brighten(cover_colors[0], 1.3);
 
+        let lut = sin_lut();
+        let diff_r = big_r - small_r;
         let mut prev: Option<(i32, i32)> = None;
         for i in 0..160 {
             let th = self.time * 1.4 + i as f32 * 0.12;
-            let x = (big_r - small_r) * th.cos() + d * (ratio * th).cos();
-            let y = (big_r - small_r) * th.sin() - d * (ratio * th).sin();
+            let rth = ratio * th;
+            let x = diff_r * fast_cos_lut(lut, th) + d * fast_cos_lut(lut, rth);
+            let y = diff_r * fast_sin_lut(lut, th) - d * fast_sin_lut(lut, rth);
             let px = (cx + x) as i32;
             let py = (cy + y * 0.85) as i32;
             if let Some((ox, oy)) = prev {
@@ -2753,14 +2978,12 @@ mod tests {
         for p in 0..PRESET_COUNT {
             vis.switch_to(p);
             // Advance past the 1.6s Bayer crossfade so we inspect each pure preset.
-            let mut last_len = 0;
-            for _ in 0..120 {
-                let fb = vis.render_frame(1.0 / 60.0, &samples, cover, true);
-                last_len = fb.len();
+            for _ in 0..119 {
+                let _ = vis.render_frame(1.0 / 60.0, &samples, cover, true);
             }
-            assert_eq!(last_len, VIS_W * VIS_H);
-            let non_black = vis
-                .out_pixels
+            let fb = vis.render_frame(1.0 / 60.0, &samples, cover, true);
+            assert_eq!(fb.len(), VIS_W * VIS_H);
+            let non_black = fb
                 .iter()
                 .filter(|c| c.r() > 12 || c.g() > 12 || c.b() > 12)
                 .count();
@@ -2770,8 +2993,7 @@ mod tests {
                 p,
                 PRESETS[p].name
             );
-            let checksum: u64 = vis
-                .out_pixels
+            let checksum: u64 = fb
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
@@ -2834,6 +3056,7 @@ mod tests {
 
             // Run 150 frames (~2.5s) with dynamic rhythmic kick + chord + hi-hat audio
             // so persistence trails, shockwaves, peaks, and stars are all alive!
+            let mut last_fb = Vec::new();
             for f in 0..150 {
                 let t0 = f as f32 / 60.0;
                 let beat_env = (-(t0 % 0.5) * 14.0).exp();
@@ -2848,7 +3071,10 @@ mod tests {
                         (kick + chord + hat).clamp(-1.0, 1.0)
                     })
                     .collect();
-                let _ = vis.render_frame(1.0 / 60.0, &pcm, palettes[p], true);
+                let fb = vis.render_frame(1.0 / 60.0, &pcm, palettes[p], true);
+                if f == 149 {
+                    last_fb = fb.to_vec();
+                }
             }
 
             let mut img = image::RgbaImage::new(sw, sh);
@@ -2856,7 +3082,7 @@ mod tests {
             let gy = (p / 2) as u32 * sh;
             for y in 0..VIS_H {
                 for x in 0..VIS_W {
-                    let c = vis.out_pixels[y * VIS_W + x];
+                    let c = last_fb[y * VIS_W + x];
                     let px = image::Rgba([c.r(), c.g(), c.b(), 255]);
                     for sy in 0..scale {
                         for sx in 0..scale {

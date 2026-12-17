@@ -33,6 +33,10 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#ifndef AT_HWCAP2
+#define AT_HWCAP2 26
+#endif
+
 #ifndef SYS_getrandom
 #if defined(__arm__)
 #define WEBOS_SYS_getrandom 384
@@ -72,12 +76,52 @@ extern long __real_syscall(long number, ...);
 #define WEBOS_RAW_SYSCALL syscall
 #endif
 
+static pthread_mutex_t g_auxv_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_auxv_cached = 0;
+static int g_has_hwcap = 0;
+static unsigned long g_hwcap = 0;
+static int g_has_hwcap2 = 0;
+static unsigned long g_hwcap2 = 0;
+static int g_has_pagesz = 0;
+static unsigned long g_pagesz = 0;
+static unsigned long g_fallback_pagesz = 0;
+
 unsigned long getauxval(unsigned long type) {
+    if (type == AT_HWCAP || type == AT_HWCAP2 || type == AT_PAGESZ) {
+        pthread_mutex_lock(&g_auxv_mutex);
+        if (g_auxv_cached) {
+            int has_val = 0;
+            unsigned long val = 0;
+            if (type == AT_HWCAP) {
+                has_val = g_has_hwcap;
+                val = g_hwcap;
+            } else if (type == AT_HWCAP2) {
+                has_val = g_has_hwcap2;
+                val = g_hwcap2;
+            } else if (type == AT_PAGESZ) {
+                has_val = g_has_pagesz;
+                val = g_pagesz;
+            }
+            pthread_mutex_unlock(&g_auxv_mutex);
+            if (has_val) {
+                return val;
+            }
+            errno = ENOENT;
+            return 0;
+        }
+        pthread_mutex_unlock(&g_auxv_mutex);
+    }
+
     int fd = open("/proc/self/auxv", O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (type == AT_PAGESZ) {
+            unsigned long cached = __atomic_load_n(&g_fallback_pagesz, __ATOMIC_ACQUIRE);
+            if (cached != 0) {
+                return cached;
+            }
             long pagesize = sysconf(_SC_PAGESIZE);
             if (pagesize > 0) {
+                __atomic_store_n(&g_fallback_pagesz, (unsigned long)pagesize, __ATOMIC_RELEASE);
                 return (unsigned long)pagesize;
             }
         }
@@ -85,37 +129,105 @@ unsigned long getauxval(unsigned long type) {
         return 0;
     }
 
-    Elf32_auxv_t entry;
-    for (;;) {
-        size_t total = 0;
-        char *dst = (char *)&entry;
-        while (total < sizeof(entry)) {
-            ssize_t n = read(fd, dst + total, sizeof(entry) - total);
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                close(fd);
-                errno = ENOENT;
-                return 0;
+    unsigned char buf[512];
+    size_t carry = 0;
+    int found = 0;
+    unsigned long found_val = 0;
+    int done = 0;
+    int read_error = 0;
+
+    int local_has_hwcap = 0;
+    unsigned long local_hwcap = 0;
+    int local_has_hwcap2 = 0;
+    unsigned long local_hwcap2 = 0;
+    int local_has_pagesz = 0;
+    unsigned long local_pagesz = 0;
+
+    while (!done) {
+        ssize_t n = read(fd, buf + carry, sizeof(buf) - carry);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
             }
-            if (n == 0) {
-                close(fd);
-                errno = ENOENT;
-                return 0;
-            }
-            total += (size_t)n;
-        }
-        if (entry.a_type == AT_NULL) {
+            read_error = 1;
             break;
         }
-        if (entry.a_type == type) {
-            close(fd);
-            return (unsigned long)entry.a_un.a_val;
+        if (n == 0) {
+            break;
+        }
+        size_t avail = carry + (size_t)n;
+        size_t offset = 0;
+        while (offset + sizeof(Elf32_auxv_t) <= avail) {
+            Elf32_auxv_t entry;
+            memcpy(&entry, buf + offset, sizeof(entry));
+            offset += sizeof(entry);
+            if (entry.a_type == AT_NULL) {
+                done = 1;
+                break;
+            }
+            if (entry.a_type == AT_HWCAP) {
+                local_has_hwcap = 1;
+                local_hwcap = (unsigned long)entry.a_un.a_val;
+            } else if (entry.a_type == AT_HWCAP2) {
+                local_has_hwcap2 = 1;
+                local_hwcap2 = (unsigned long)entry.a_un.a_val;
+            } else if (entry.a_type == AT_PAGESZ) {
+                local_has_pagesz = 1;
+                local_pagesz = (unsigned long)entry.a_un.a_val;
+            }
+            if (entry.a_type == type) {
+                found = 1;
+                found_val = (unsigned long)entry.a_un.a_val;
+            }
+        }
+        carry = avail - offset;
+        if (carry > 0 && offset > 0) {
+            memmove(buf, buf + offset, carry);
         }
     }
 
     close(fd);
+
+    if (!read_error) {
+        if (!local_has_pagesz) {
+            long pagesize = sysconf(_SC_PAGESIZE);
+            if (pagesize > 0) {
+                local_has_pagesz = 1;
+                local_pagesz = (unsigned long)pagesize;
+            }
+        }
+
+        pthread_mutex_lock(&g_auxv_mutex);
+        if (!g_auxv_cached) {
+            g_has_hwcap = local_has_hwcap;
+            g_hwcap = local_hwcap;
+            g_has_hwcap2 = local_has_hwcap2;
+            g_hwcap2 = local_hwcap2;
+            g_has_pagesz = local_has_pagesz;
+            g_pagesz = local_pagesz;
+            g_auxv_cached = 1;
+        }
+        pthread_mutex_unlock(&g_auxv_mutex);
+    }
+
+    if (found) {
+        return found_val;
+    }
+    if (type == AT_PAGESZ) {
+        if (local_has_pagesz) {
+            return local_pagesz;
+        }
+        unsigned long cached = __atomic_load_n(&g_fallback_pagesz, __ATOMIC_ACQUIRE);
+        if (cached != 0) {
+            return cached;
+        }
+        long pagesize = sysconf(_SC_PAGESIZE);
+        if (pagesize > 0) {
+            __atomic_store_n(&g_fallback_pagesz, (unsigned long)pagesize, __ATOMIC_RELEASE);
+            return (unsigned long)pagesize;
+        }
+    }
+
     errno = ENOENT;
     return 0;
 }
@@ -297,12 +409,7 @@ static void webos_fill_fallback_random(void *buf, size_t buflen) {
     pthread_mutex_unlock(&g_rng_mutex);
 }
 
-static ssize_t read_dev_random_path(const char *path, int extra_flags, void *buf, size_t buflen) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | extra_flags);
-    if (fd < 0) {
-        return -1;
-    }
-
+static ssize_t read_fd_full(int fd, void *buf, size_t buflen) {
     size_t total = 0;
     unsigned char *out = (unsigned char *)buf;
     while (total < buflen) {
@@ -311,9 +418,6 @@ static ssize_t read_dev_random_path(const char *path, int extra_flags, void *buf
             if (errno == EINTR) {
                 continue;
             }
-            int saved = errno;
-            close(fd);
-            errno = saved;
             return total > 0 ? (ssize_t)total : -1;
         }
         if (n == 0) {
@@ -321,9 +425,34 @@ static ssize_t read_dev_random_path(const char *path, int extra_flags, void *buf
         }
         total += (size_t)n;
     }
-
-    close(fd);
     return total == buflen ? (ssize_t)total : -1;
+}
+
+static ssize_t read_dev_random_path(const char *path, int extra_flags, void *buf, size_t buflen) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | extra_flags);
+    if (fd < 0) {
+        return -1;
+    }
+
+    ssize_t n = read_fd_full(fd, buf, buflen);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return n;
+}
+
+#ifdef WEBOS_SYS_getrandom
+static int has_sys_getrandom = 1;
+#endif
+static pthread_once_t g_urandom_once = PTHREAD_ONCE_INIT;
+static int urandom_fd = -1;
+static int g_dev_random_unavailable = 0;
+
+static void init_urandom_fd(void) {
+    int opened = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (opened >= 0) {
+        urandom_fd = opened;
+    }
 }
 
 __attribute__((visibility("default")))
@@ -337,25 +466,37 @@ ssize_t getrandom(void *buf, size_t buflen, unsigned int flags) {
     }
 
 #ifdef WEBOS_SYS_getrandom
-    long ret = WEBOS_RAW_SYSCALL(WEBOS_SYS_getrandom, buf, buflen, flags);
-    if (ret >= 0) {
-        return (ssize_t)ret;
-    }
-    if (errno != ENOSYS && errno != EPERM && errno != ENOENT) {
-        return (ssize_t)ret;
+    if (__atomic_load_n(&has_sys_getrandom, __ATOMIC_ACQUIRE)) {
+        long ret = WEBOS_RAW_SYSCALL(WEBOS_SYS_getrandom, buf, buflen, flags);
+        if (ret >= 0) {
+            return (ssize_t)ret;
+        }
+        if (errno == ENOSYS || errno == EPERM || errno == ENOENT) {
+            __atomic_store_n(&has_sys_getrandom, 0, __ATOMIC_RELEASE);
+        } else {
+            return (ssize_t)ret;
+        }
     }
 #else
     (void)flags;
 #endif
 
-    ssize_t n = read_dev_random_path("/dev/urandom", 0, buf, buflen);
-    if (n == (ssize_t)buflen) {
-        return n;
+    pthread_once(&g_urandom_once, init_urandom_fd);
+    if (urandom_fd >= 0) {
+        ssize_t n = read_fd_full(urandom_fd, buf, buflen);
+        if (n == (ssize_t)buflen) {
+            return n;
+        }
     }
 
-    n = read_dev_random_path("/dev/random", O_NONBLOCK, buf, buflen);
-    if (n == (ssize_t)buflen) {
-        return n;
+    if (!__atomic_load_n(&g_dev_random_unavailable, __ATOMIC_ACQUIRE)) {
+        ssize_t n = read_dev_random_path("/dev/random", O_NONBLOCK, buf, buflen);
+        if (n == (ssize_t)buflen) {
+            return n;
+        }
+        if (n < 0 && (errno == ENOENT || errno == EACCES || errno == EPERM)) {
+            __atomic_store_n(&g_dev_random_unavailable, 1, __ATOMIC_RELEASE);
+        }
     }
 
     /* LG webOS 3.5 jailer fallback when neither SYS_getrandom nor /dev/urandom exist. */

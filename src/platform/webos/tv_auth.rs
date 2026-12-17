@@ -7,10 +7,10 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
@@ -32,6 +32,8 @@ pub const AUTH_SERVER_PORT: u16 = 8788;
 const MAX_HTTP_REQUEST_BYTES: usize = 16 * 1024;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const QR_QUIET_ZONE_MODULES: usize = 2;
+const MAX_CONCURRENT_HTTP_CLIENTS: usize = 4;
+const CACHED_TOKEN_MIN_TTL: Duration = Duration::from_secs(60);
 
 /// QR code module matrix (`true` = dark module, `false` = light module).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +98,7 @@ pub enum TvAuthCommand {
 /// or `auth_data`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AuthUiSnapshot {
+    pub initializing: bool,
     pub web_status: String,
     pub playback_status: String,
     pub plan: String,
@@ -111,6 +114,7 @@ pub struct AuthUiSnapshot {
 impl Default for AuthUiSnapshot {
     fn default() -> Self {
         Self {
+            initializing: false,
             web_status: "signed_out".to_string(),
             playback_status: "unavailable".to_string(),
             plan: "unknown".to_string(),
@@ -182,6 +186,7 @@ impl AuthUiSnapshot {
         let has_client_id = session.has_web_token() || web_authorize_url.is_some();
 
         Self {
+            initializing: false,
             web_status,
             playback_status,
             plan,
@@ -325,11 +330,15 @@ enum WorkerCommand {
 }
 
 /// Running LAN Companion HTTP server + background `WebOsAuthSession` driver.
+type CachedToken = Arc<RwLock<Option<(String, Instant)>>>;
+
 pub struct TvAuthCompanion {
     local_addr: SocketAddr,
     companion_url: String,
     lan_token: String,
     snapshot: Arc<Mutex<AuthUiSnapshot>>,
+    version: Arc<AtomicU64>,
+    cached_token: CachedToken,
     cmd_tx: mpsc::Sender<WorkerCommand>,
     shutdown: Arc<AtomicBool>,
     http_thread: Option<JoinHandle<()>>,
@@ -371,11 +380,19 @@ impl TvAuthCompanion {
         };
         let companion_url = format!("http://{ip}:{}/?t={lan_token}", local_addr.port());
 
-        let snapshot = Arc::new(Mutex::new(AuthUiSnapshot::default()));
+        let initial_snap = AuthUiSnapshot {
+            initializing: true,
+            ..AuthUiSnapshot::default()
+        };
+        let snapshot = Arc::new(Mutex::new(initial_snap));
+        let version = Arc::new(AtomicU64::new(0));
+        let cached_token: CachedToken = Arc::new(RwLock::new(None));
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let worker_snap = Arc::clone(&snapshot);
+        let worker_version = Arc::clone(&version);
+        let worker_cached_token = Arc::clone(&cached_token);
         let worker_on_change = on_change.clone();
         let worker_thread = std::thread::Builder::new()
             .name("webos-auth-worker".to_string())
@@ -385,19 +402,29 @@ impl TvAuthCompanion {
                     http,
                     endpoints,
                     worker_snap,
+                    worker_version,
+                    worker_cached_token,
                     worker_on_change,
                     cmd_rx,
                 );
             })?;
 
         let http_snap = Arc::clone(&snapshot);
+        let http_cached_token = Arc::clone(&cached_token);
         let http_tx = cmd_tx.clone();
         let http_token = lan_token.clone();
         let http_shutdown = Arc::clone(&shutdown);
         let http_thread = std::thread::Builder::new()
             .name("webos-auth-http".to_string())
             .spawn(move || {
-                run_http_loop(listener, http_token, http_snap, http_tx, http_shutdown);
+                run_http_loop(
+                    listener,
+                    http_token,
+                    http_snap,
+                    http_cached_token,
+                    http_tx,
+                    http_shutdown,
+                );
             })?;
 
         log_server::push_log(
@@ -413,6 +440,8 @@ impl TvAuthCompanion {
             companion_url,
             lan_token,
             snapshot,
+            version,
+            cached_token,
             cmd_tx,
             shutdown,
             http_thread: Some(http_thread),
@@ -432,6 +461,10 @@ impl TvAuthCompanion {
         &self.lan_token
     }
 
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
     pub fn snapshot(&self) -> AuthUiSnapshot {
         self.snapshot
             .lock()
@@ -440,6 +473,7 @@ impl TvAuthCompanion {
     }
 
     pub fn sign_out(&self) {
+        *self.cached_token.write().unwrap_or_else(|e| e.into_inner()) = None;
         let (tx, _rx) = mpsc::channel();
         let _ = self.cmd_tx.send(WorkerCommand::SignOut { reply: tx });
     }
@@ -452,6 +486,14 @@ impl TvAuthCompanion {
     /// Returns a fresh Spotify Web API access token from the auth worker, refreshing
     /// transparently if needed.
     pub fn fresh_web_token(&self) -> std::result::Result<String, String> {
+        {
+            let guard = self.cached_token.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((ref tok, expires_at)) = *guard
+                && expires_at.saturating_duration_since(Instant::now()) > CACHED_TOKEN_MIN_TTL
+            {
+                return Ok(tok.clone());
+            }
+        }
         let (tx, rx) = mpsc::channel();
         self.cmd_tx
             .send(WorkerCommand::GetWebToken { reply: tx })
@@ -497,6 +539,8 @@ impl Drop for TvAuthCompanion {
 fn publish_snapshot(
     session: &WebOsAuthSession,
     snapshot: &Arc<Mutex<AuthUiSnapshot>>,
+    version: &Arc<AtomicU64>,
+    cached_token: &CachedToken,
     on_change: &Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let next = AuthUiSnapshot::from_session(session);
@@ -504,16 +548,26 @@ fn publish_snapshot(
         let mut guard = snapshot.lock().unwrap_or_else(|e| e.into_inner());
         *guard = next;
     }
+    {
+        let mut tok_guard = cached_token.write().unwrap_or_else(|e| e.into_inner());
+        *tok_guard = session
+            .cached_web_token_with_ttl()
+            .and_then(|(tok, ttl)| Instant::now().checked_add(ttl).map(|exp| (tok, exp)));
+    }
+    version.fetch_add(1, Ordering::Release);
     if let Some(cb) = on_change {
         cb();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_auth_worker(
     store: Arc<Store>,
     http: reqwest::Client,
     endpoints: Endpoints,
     snapshot: Arc<Mutex<AuthUiSnapshot>>,
+    version: Arc<AtomicU64>,
+    cached_token: CachedToken,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
 ) {
@@ -523,20 +577,32 @@ fn run_auth_worker(
     {
         Ok(rt) => rt,
         Err(e) => {
-            log_server::push_log("ERROR", &format!("Failed to build auth tokio runtime: {e}"));
+            let msg = format!("Failed to build auth tokio runtime: {e}");
+            log_server::push_log("ERROR", &msg);
+            {
+                let mut guard = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                guard.initializing = false;
+                guard.web_status = "failed".to_string();
+                guard.error_message = Some(msg);
+            }
+            *cached_token.write().unwrap_or_else(|e| e.into_inner()) = None;
+            version.fetch_add(1, Ordering::Release);
+            if let Some(cb) = on_change {
+                cb();
+            }
             return;
         }
     };
 
     let mut session = WebOsAuthSession::with_endpoints(store, http, endpoints);
     rt.block_on(session.restore());
-    publish_snapshot(&session, &snapshot, &on_change);
+    publish_snapshot(&session, &snapshot, &version, &cached_token, &on_change);
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::BeginWeb { client_id, reply } => {
                 let res = rt.block_on(session.begin_web_signin(&client_id));
-                publish_snapshot(&session, &snapshot, &on_change);
+                publish_snapshot(&session, &snapshot, &version, &cached_token, &on_change);
                 let mapped = res.map_err(|e| (400, e.to_string()));
                 let _ = reply.send(mapped);
             }
@@ -545,7 +611,7 @@ fn run_auth_worker(
                 reply,
             } => {
                 let res = rt.block_on(session.complete_web_callback(&callback_url));
-                publish_snapshot(&session, &snapshot, &on_change);
+                publish_snapshot(&session, &snapshot, &version, &cached_token, &on_change);
                 let mapped = match res {
                     Ok(()) => Ok(AuthUiSnapshot::from_session(&session)),
                     Err(e) => Err((400, e.to_string())),
@@ -554,7 +620,7 @@ fn run_auth_worker(
             }
             WorkerCommand::BeginPlayback { reply } => {
                 let res = rt.block_on(session.begin_playback_signin());
-                publish_snapshot(&session, &snapshot, &on_change);
+                publish_snapshot(&session, &snapshot, &version, &cached_token, &on_change);
                 let mapped = res.map_err(|e| {
                     let status = if session.plan() == AccountPlan::Free {
                         403
@@ -570,7 +636,7 @@ fn run_auth_worker(
                 reply,
             } => {
                 let res = rt.block_on(session.complete_playback_callback(&callback_url));
-                publish_snapshot(&session, &snapshot, &on_change);
+                publish_snapshot(&session, &snapshot, &version, &cached_token, &on_change);
                 let mapped = match res {
                     Ok(_) => Ok(AuthUiSnapshot::from_session(&session)),
                     Err(e) => {
@@ -586,19 +652,19 @@ fn run_auth_worker(
             }
             WorkerCommand::Cancel { reply } => {
                 session.cancel_active_signin();
-                publish_snapshot(&session, &snapshot, &on_change);
+                publish_snapshot(&session, &snapshot, &version, &cached_token, &on_change);
                 let _ = reply.send(AuthUiSnapshot::from_session(&session));
             }
             WorkerCommand::SignOut { reply } => {
                 rt.block_on(session.sign_out());
-                publish_snapshot(&session, &snapshot, &on_change);
+                publish_snapshot(&session, &snapshot, &version, &cached_token, &on_change);
                 let _ = reply.send(AuthUiSnapshot::from_session(&session));
             }
             WorkerCommand::GetWebToken { reply } => {
                 let res = rt
                     .block_on(session.ensure_fresh_web_token())
                     .map_err(|e| format!("{e:?}"));
-                publish_snapshot(&session, &snapshot, &on_change);
+                publish_snapshot(&session, &snapshot, &version, &cached_token, &on_change);
                 let _ = reply.send(res);
             }
             WorkerCommand::GetPlaybackCreds { reply } => {
@@ -611,10 +677,18 @@ fn run_auth_worker(
                     "INFO",
                     "[AUTH] Persisted reusable librespot playback credentials to Slot::Playback",
                 );
-                publish_snapshot(&session, &snapshot, &on_change);
+                publish_snapshot(&session, &snapshot, &version, &cached_token, &on_change);
             }
             WorkerCommand::Shutdown => break,
         }
+    }
+}
+
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -622,19 +696,41 @@ fn run_http_loop(
     listener: TcpListener,
     lan_token: String,
     snapshot: Arc<Mutex<AuthUiSnapshot>>,
+    cached_token: CachedToken,
     cmd_tx: mpsc::Sender<WorkerCommand>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let active_clients = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(stream) = stream else {
+        let Ok(mut stream) = stream else {
             continue;
         };
-        let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
-        handle_http_client(stream, &lan_token, &snapshot, &cmd_tx);
+        let acquired = active_clients
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < MAX_CONCURRENT_HTTP_CLIENTS).then_some(cur + 1)
+            })
+            .is_ok();
+        if !acquired {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            send_json_error(&mut stream, 503, "Too many concurrent requests");
+            continue;
+        }
+        let guard = ActiveClientGuard(Arc::clone(&active_clients));
+        let token = lan_token.clone();
+        let snap = Arc::clone(&snapshot);
+        let cached_tok = Arc::clone(&cached_token);
+        let tx = cmd_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("webos-auth-conn".to_string())
+            .spawn(move || {
+                let _guard = guard;
+                let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
+                handle_http_client(stream, &token, &snap, &cached_tok, &tx);
+            });
     }
 }
 
@@ -779,6 +875,7 @@ fn send_http_response(stream: &mut TcpStream, status: u16, content_type: &str, b
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let resp = format!(
@@ -808,6 +905,7 @@ fn handle_http_client(
     mut stream: TcpStream,
     lan_token: &str,
     snapshot: &Arc<Mutex<AuthUiSnapshot>>,
+    cached_token: &CachedToken,
     cmd_tx: &mpsc::Sender<WorkerCommand>,
 ) {
     let req = match read_http_request(&mut stream) {
@@ -949,6 +1047,7 @@ fn handle_http_client(
             send_http_response(&mut stream, 200, "application/json; charset=utf-8", &json);
         }
         ("POST", "/api/signout") => {
+            *cached_token.write().unwrap_or_else(|e| e.into_inner()) = None;
             let (tx, rx) = mpsc::channel();
             let _ = cmd_tx.send(WorkerCommand::SignOut { reply: tx });
             let snap = rx

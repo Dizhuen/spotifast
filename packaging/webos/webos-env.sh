@@ -46,8 +46,8 @@ export CC_armv7_unknown_linux_gnueabi="${WEBOS_SDK}/bin/arm-webos-linux-gnueabi-
 export CXX_armv7_unknown_linux_gnueabi="${WEBOS_SDK}/bin/arm-webos-linux-gnueabi-g++"
 export AR_armv7_unknown_linux_gnueabi="${WEBOS_SDK}/bin/arm-webos-linux-gnueabi-ar"
 
-export CFLAGS_armv7_unknown_linux_gnueabi="-march=armv7-a -mfpu=neon-vfpv3 -mfloat-abi=softfp"
-export CXXFLAGS_armv7_unknown_linux_gnueabi="-march=armv7-a -mfpu=neon-vfpv3 -mfloat-abi=softfp"
+export CFLAGS_armv7_unknown_linux_gnueabi="-O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon-vfpv3 -mfloat-abi=softfp -ffunction-sections -fdata-sections"
+export CXXFLAGS_armv7_unknown_linux_gnueabi="-O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon-vfpv3 -mfloat-abi=softfp -ffunction-sections -fdata-sections"
 
 export PKG_CONFIG_ALLOW_CROSS=1
 export PKG_CONFIG_SYSROOT_DIR="${WEBOS_SYSROOT}"

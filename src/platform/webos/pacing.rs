@@ -238,7 +238,6 @@ pub struct FrameSample {
     pub triangles: u32,
 }
 
-
 /// Fixed capacity of the zero-allocation [`FramePhaseProfiler`] ring buffer.
 pub const FRAME_PHASE_RING_CAPACITY: usize = TELEMETRY_WINDOW_FRAMES;
 
@@ -948,7 +947,13 @@ mod tests {
         assert_eq!(profiler.effective_fps_p95(), 0.0);
 
         for i in 0..140_u32 {
-            let total_us = if i < 130 { 8_000 } else if i < 138 { 12_000 } else { 20_000 };
+            let total_us = if i < 130 {
+                8_000
+            } else if i < 138 {
+                12_000
+            } else {
+                20_000
+            };
             profiler.record(FramePhaseSample {
                 input_us: 200,
                 bridge_sync_us: 300,

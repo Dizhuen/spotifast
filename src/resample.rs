@@ -12,10 +12,6 @@ use std::f64::consts::PI;
 /// Input samples each output sample is made from. Sixty-four give a
 /// passband flat to about 19 kHz and images under the window's floor.
 const TAPS: usize = 64;
-/// Frames each step of the stereo dot product takes, each with its own
-/// running sum per channel, so the sums do not wait on one another and
-/// the compiler can keep them in vector registers on any target.
-const LANES: usize = 8;
 
 pub struct Resampler {
     up: usize,
@@ -84,9 +80,12 @@ impl Resampler {
                     out.push(sum);
                 }
             }
-            let position = self.phase + self.down;
-            self.next += position / self.up;
-            self.phase = position % self.up;
+            let mut phase = self.phase + self.down;
+            while phase >= self.up {
+                phase -= self.up;
+                self.next += 1;
+            }
+            self.phase = phase;
         }
         // Keep only the frames the next output still reaches back to.
         let keep_from = (self.next + 1 - half).min(frames);
@@ -114,32 +113,34 @@ impl Resampler {
 }
 
 /// Both channels of one output frame: `TAPS` interleaved stereo frames
-/// against one phase's taps. The sums run in `LANES` parts per channel and
-/// are added at the end, which is a rounding's difference (about 1e-7 of
-/// full scale, under -130 dB) from adding the taps one after another.
+/// against one phase's taps. Four independent accumulators per channel map
+/// cleanly onto 128-bit SIMD / ARMv7 NEON `vld2` + `vmla` vector lanes and
+/// stay within ~1e-7 of the sequential sum.
 #[inline]
 fn stereo_dot(reach: &[f32], taps: &[f32]) -> [f32; 2] {
-    let mut left = [0.0f32; LANES];
-    let mut right = [0.0f32; LANES];
-    let (frames, _) = reach.as_chunks::<2>();
-    let (frames, _) = frames.as_chunks::<LANES>();
-    let (taps, _) = taps.as_chunks::<LANES>();
-    for (frames, taps) in frames.iter().zip(taps) {
-        for (((to_left, to_right), frame), tap) in
-            left.iter_mut().zip(&mut right).zip(frames).zip(taps)
-        {
-            *to_left += frame[0] * tap;
-            *to_right += frame[1] * tap;
-        }
+    debug_assert_eq!(reach.len(), TAPS * 2);
+    debug_assert_eq!(taps.len(), TAPS);
+    let mut l0 = 0.0_f32;
+    let mut l1 = 0.0_f32;
+    let mut l2 = 0.0_f32;
+    let mut l3 = 0.0_f32;
+    let mut r0 = 0.0_f32;
+    let mut r1 = 0.0_f32;
+    let mut r2 = 0.0_f32;
+    let mut r3 = 0.0_f32;
+    let (frames, _) = reach.as_chunks::<8>();
+    let (taps, _) = taps.as_chunks::<4>();
+    for (f, t) in frames.iter().zip(taps) {
+        l0 += f[0] * t[0];
+        r0 += f[1] * t[0];
+        l1 += f[2] * t[1];
+        r1 += f[3] * t[1];
+        l2 += f[4] * t[2];
+        r2 += f[5] * t[2];
+        l3 += f[6] * t[3];
+        r3 += f[7] * t[3];
     }
-    [sum_lanes(left), sum_lanes(right)]
-}
-
-/// A pairwise sum, the same on every target.
-#[inline]
-fn sum_lanes(lanes: [f32; LANES]) -> f32 {
-    ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6]))
-        + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]))
+    [(l0 + l2) + (l1 + l3), (r0 + r2) + (r1 + r3)]
 }
 
 /// The taps for every phase: a sinc cut just under the lower of the two
