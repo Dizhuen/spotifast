@@ -643,6 +643,63 @@ async fn fetch_track_metadata_via_session(
     })
 }
 
+pub(crate) const TRACK_LOADING_PLACEHOLDER: &str = "Загрузка трека…";
+const QUEUE_PLAYBACK_HOLD: Duration = Duration::from_secs(5);
+const MAX_RESOLVED_TRACK_CACHE: usize = 2000;
+const MAX_BATCH_METADATA_FETCH: usize = 32;
+
+/// Returns `true` when `title` is empty or still holds a raw Spotify URI
+/// (`spotify:track:...` / `spotify:episode:...`) instead of a human title.
+#[must_use]
+pub(crate) fn is_unresolved_track_title(title: &str, uri: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || (!uri.is_empty() && t == uri)
+        || t.starts_with("spotify:track:")
+        || t.starts_with("spotify:episode:")
+        || t == TRACK_LOADING_PLACEHOLDER
+}
+
+/// Mirror of original Spotifast `QueueShufflePending` (`src/app.rs`): remembers
+/// the upcoming context URI order right before a shuffle toggle so lagging
+/// `watch_queue_list()` snapshots matching the old order are ignored.
+#[derive(Clone, Debug)]
+struct QueueShufflePending {
+    current_uri: Option<String>,
+    context_uris: Vec<String>,
+    at: Instant,
+}
+
+impl QueueShufflePending {
+    fn is_stale_response(&self, current_uri: Option<&str>, next_uris: &[String]) -> bool {
+        if self.at.elapsed() >= QUEUE_PLAYBACK_HOLD {
+            return false;
+        }
+        if current_uri != self.current_uri.as_deref() {
+            return false;
+        }
+        next_uris.len() == self.context_uris.len()
+            && next_uris
+                .iter()
+                .map(String::as_str)
+                .eq(self.context_uris.iter().map(String::as_str))
+    }
+}
+
+fn cache_resolved_track(cache: &Mutex<HashMap<String, LiveTrackItem>>, item: LiveTrackItem) {
+    if item.uri.is_empty() || is_unresolved_track_title(&item.title, &item.uri) {
+        return;
+    }
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= MAX_RESOLVED_TRACK_CACHE && !g.contains_key(&item.uri) {
+        let to_remove: Vec<String> = g.keys().take(256).cloned().collect();
+        for k in to_remove {
+            g.remove(&k);
+        }
+    }
+    g.insert(item.uri.clone(), item);
+}
+
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
     headers
         .get(reqwest::header::RETRY_AFTER)
@@ -1547,7 +1604,13 @@ fn run_live_worker(
     let mut last_published_playing: bool = false;
     let mut last_published_duration_ms: u32 = 0;
     let mut last_published_shuffle: bool = playback_settings.shuffle;
-    let mut preserve_shuffle_on_reload: bool = false;
+    let mut shuffle_wanted: bool = playback_settings.shuffle;
+    let mut shuffle_set_at: Option<Instant> = None;
+    let mut queue_shuffle_pending: Option<QueueShufflePending> = None;
+    let resolved_track_cache: Arc<Mutex<HashMap<String, LiveTrackItem>>> =
+        Arc::new(Mutex::new(HashMap::with_capacity(256)));
+    let fetching_metadata_uris: Arc<Mutex<HashSet<String>>> =
+        Arc::new(Mutex::new(HashSet::with_capacity(64)));
 
     let spawn_check_liked = |uri: String,
                              checked: &mut HashSet<String>,
@@ -1620,60 +1683,94 @@ fn run_live_worker(
                     let resolved_new_track = if let Some(ref engine_uri) = st.track_uri
                         && current_np_uri.as_deref() != Some(engine_uri.as_str())
                     {
-                        let local_hit = {
+                        let cached_hit = resolved_track_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(engine_uri)
+                            .cloned();
+                        let local_hit = cached_hit.or_else(|| {
                             let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                            let is_good = |t: &&LiveTrackItem| {
+                                t.uri == *engine_uri && !is_unresolved_track_title(&t.title, &t.uri)
+                            };
                             g.queue_tracks
                                 .iter()
-                                .find(|t| t.uri == *engine_uri)
-                                .or_else(|| {
-                                    g.queue_original_tracks
-                                        .iter()
-                                        .find(|t| t.uri == *engine_uri)
-                                })
-                                .or_else(|| g.active_tracks.iter().find(|t| t.uri == *engine_uri))
-                                .or_else(|| g.saved_tracks.iter().find(|t| t.uri == *engine_uri))
+                                .find(is_good)
+                                .or_else(|| g.queue_original_tracks.iter().find(is_good))
+                                .or_else(|| g.active_tracks.iter().find(is_good))
+                                .or_else(|| g.saved_tracks.iter().find(is_good))
                                 .cloned()
-                        };
-                        if local_hit.is_some() {
-                            local_hit
+                        });
+                        if let Some(hit) = local_hit {
+                            cache_resolved_track(&resolved_track_cache, hit.clone());
+                            Some(hit)
                         } else {
                             if let Some(session) = engine.session().cloned() {
-                                let uri_bg = engine_uri.clone();
-                                let snap_bg = Arc::clone(&snapshot);
-                                let cb_bg = on_change.clone();
-                                rt.spawn(async move {
-                                    if let Some(tr) =
-                                        fetch_track_metadata_via_session(&session, &uri_bg).await
-                                    {
-                                        update_snapshot(&snap_bg, &cb_bg, |s| {
-                                            if s.now_playing
-                                                .as_ref()
-                                                .and_then(|np| np.uri.as_deref())
-                                                == Some(uri_bg.as_str())
-                                                && let Some(ref mut np) = s.now_playing
-                                            {
-                                                np.title = tr.title;
-                                                np.artist = tr.artist;
-                                                np.album = tr.album;
-                                                if tr.duration_ms > 0 {
-                                                    np.duration_ms =
-                                                        np.duration_ms.max(tr.duration_ms);
+                                let should_fetch = fetching_metadata_uris
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(engine_uri.clone());
+                                if should_fetch {
+                                    let uri_bg = engine_uri.clone();
+                                    let snap_bg = Arc::clone(&snapshot);
+                                    let cb_bg = on_change.clone();
+                                    let cache_bg = Arc::clone(&resolved_track_cache);
+                                    let fetching_bg = Arc::clone(&fetching_metadata_uris);
+                                    rt.spawn(async move {
+                                        let fetched =
+                                            fetch_track_metadata_via_session(&session, &uri_bg)
+                                                .await;
+                                        fetching_bg
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .remove(&uri_bg);
+                                        if let Some(tr) = fetched {
+                                            cache_resolved_track(&cache_bg, tr.clone());
+                                            update_snapshot(&snap_bg, &cb_bg, |s| {
+                                                if s.now_playing
+                                                    .as_ref()
+                                                    .and_then(|np| np.uri.as_deref())
+                                                    == Some(uri_bg.as_str())
+                                                    && let Some(ref mut np) = s.now_playing
+                                                {
+                                                    np.title = tr.title.clone();
+                                                    np.artist = tr.artist.clone();
+                                                    np.album = tr.album.clone();
+                                                    if tr.duration_ms > 0 {
+                                                        np.duration_ms =
+                                                            np.duration_ms.max(tr.duration_ms);
+                                                    }
+                                                    if tr.image_url.is_some() {
+                                                        np.image_url = tr.image_url.clone();
+                                                    }
                                                 }
-                                                if tr.image_url.is_some() {
-                                                    np.image_url = tr.image_url;
+                                                if s.queue_tracks.iter().any(|q| {
+                                                    q.uri == uri_bg
+                                                        && is_unresolved_track_title(
+                                                            &q.title, &q.uri,
+                                                        )
+                                                }) {
+                                                    let q = Arc::make_mut(&mut s.queue_tracks);
+                                                    for item in q.iter_mut() {
+                                                        if item.uri == uri_bg {
+                                                            *item = tr.clone();
+                                                        }
+                                                    }
                                                 }
-                                            }
-                                        });
-                                    }
-                                });
+                                            });
+                                        }
+                                    });
+                                }
                             }
-                            Some(LiveTrackItem {
-                                uri: engine_uri.clone(),
-                                title: if st.track_name.is_empty() {
-                                    engine_uri.clone()
+                            let safe_title =
+                                if is_unresolved_track_title(&st.track_name, engine_uri) {
+                                    TRACK_LOADING_PLACEHOLDER.to_string()
                                 } else {
                                     st.track_name.clone()
-                                },
+                                };
+                            Some(LiveTrackItem {
+                                uri: engine_uri.clone(),
+                                title: safe_title,
                                 artist: st.artist_names.join(", "),
                                 album: st.album_name.clone(),
                                 duration_ms: st.duration_ms,
@@ -1688,11 +1785,23 @@ fn run_live_worker(
                         crossfade_capture_state.is_some() || crossfade_handoff_pending.is_some();
                     let crossfade_busy =
                         in_crossfade_transition || super::audio::is_crossfade_active();
-                    let queue_updated = st.queue_sequence != last_synced_queue_seq
+                    let raw_queue_updated = st.queue_sequence != last_synced_queue_seq
                         && (st.queue_current_uri.is_some() || !st.queue_next_uris.is_empty());
-                    if queue_updated {
-                        last_synced_queue_seq = st.queue_sequence;
-                    }
+                    let queue_updated = if raw_queue_updated {
+                        let cur_u = st.queue_current_uri.as_deref().or(st.track_uri.as_deref());
+                        if let Some(ref pending) = queue_shuffle_pending
+                            && pending.is_stale_response(cur_u, &st.queue_next_uris)
+                        {
+                            // Exact original Spotifast rule: skip lagging pre-shuffle queue order.
+                            false
+                        } else {
+                            queue_shuffle_pending = None;
+                            last_synced_queue_seq = st.queue_sequence;
+                            true
+                        }
+                    } else {
+                        false
+                    };
                     // `st.queue_prev_uris` / `st.queue_next_uris` are kept live in-process
                     // via `spirc.watch_queue_list()` (covering both shuffle=true and false).
                     let apply_set_queue = queue_updated;
@@ -1711,12 +1820,17 @@ fn run_live_worker(
                         if st.duration_ms > 0 {
                             last_published_duration_ms = st.duration_ms;
                         }
-                        let effective_shuffle = if preserve_shuffle_on_reload && !st.shuffle {
-                            true
-                        } else {
-                            if st.shuffle {
-                                preserve_shuffle_on_reload = false;
+                        // Exact original Spotifast `shuffle_set_at` echo guard: ignore engine
+                        // echoes right after a local toggle, then accept remote Connect changes.
+                        let effective_shuffle = if st.shuffle != shuffle_wanted {
+                            if shuffle_set_at.is_some_and(|at| at.elapsed() < QUEUE_PLAYBACK_HOLD) {
+                                shuffle_wanted
+                            } else {
+                                shuffle_wanted = st.shuffle;
+                                st.shuffle
                             }
+                        } else {
+                            shuffle_set_at = None;
                             st.shuffle
                         };
                         last_published_shuffle = effective_shuffle;
@@ -1728,6 +1842,7 @@ fn run_live_worker(
                                 save_persisted_playback_settings(&dir_bg, &prefs_bg);
                             });
                         }
+                        let mut missing_queue_uris: Vec<String> = Vec::new();
                         let prebuilt_queue: Option<(Arc<Vec<LiveTrackItem>>, usize)> =
                             if apply_set_queue {
                                 let (orig, cur_q, active, saved, np_uri) = {
@@ -1740,10 +1855,17 @@ fn run_live_worker(
                                         g.now_playing.as_ref().and_then(|np| np.uri.clone()),
                                     )
                                 };
+                                let cache_snap = resolved_track_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
                                 // Build URI -> &LiveTrackItem map outside `snapshot.lock()` in O(N).
-                                // Iterate highest-priority-first with `or_insert` for exact first-match semantics.
-                                let total_cap =
-                                    orig.len() + cur_q.len() + active.len() + saved.len();
+                                // Skip unresolved URI placeholders so real metadata always wins.
+                                let total_cap = cache_snap.len()
+                                    + orig.len()
+                                    + cur_q.len()
+                                    + active.len()
+                                    + saved.len();
                                 let mut by_uri: HashMap<&str, &LiveTrackItem> =
                                     HashMap::with_capacity(total_cap);
                                 for list in [
@@ -1753,20 +1875,31 @@ fn run_live_worker(
                                     saved.as_slice(),
                                 ] {
                                     for t in list {
-                                        by_uri.entry(t.uri.as_str()).or_insert(t);
+                                        if !is_unresolved_track_title(&t.title, &t.uri) {
+                                            by_uri.entry(t.uri.as_str()).or_insert(t);
+                                        }
                                     }
                                 }
-                                let resolve_uri = |uri: &str| -> LiveTrackItem {
-                                    by_uri.get(uri).copied().cloned().unwrap_or_else(|| {
-                                        LiveTrackItem {
-                                            uri: uri.to_string(),
-                                            title: uri.to_string(),
-                                            artist: String::new(),
-                                            album: String::new(),
-                                            duration_ms: 0,
-                                            image_url: None,
-                                        }
-                                    })
+                                let mut resolve_uri = |uri: &str| -> LiveTrackItem {
+                                    if let Some(t) = cache_snap.get(uri) {
+                                        return t.clone();
+                                    }
+                                    if let Some(t) = by_uri.get(uri) {
+                                        return (*t).clone();
+                                    }
+                                    if uri.starts_with("spotify:track:")
+                                        || uri.starts_with("spotify:episode:")
+                                    {
+                                        missing_queue_uris.push(uri.to_string());
+                                    }
+                                    LiveTrackItem {
+                                        uri: uri.to_string(),
+                                        title: TRACK_LOADING_PLACEHOLDER.to_string(),
+                                        artist: String::new(),
+                                        album: String::new(),
+                                        duration_ms: 0,
+                                        image_url: None,
+                                    }
                                 };
                                 let mut rebuilt = Vec::with_capacity(
                                     st.queue_prev_uris.len()
@@ -1797,6 +1930,92 @@ fn run_live_worker(
                             } else {
                                 None
                             };
+                        if !missing_queue_uris.is_empty()
+                            && let Some(session) = engine.session().cloned()
+                        {
+                            let mut batch: Vec<String> =
+                                Vec::with_capacity(MAX_BATCH_METADATA_FETCH);
+                            {
+                                let mut inflight = fetching_metadata_uris
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                for u in missing_queue_uris {
+                                    if batch.len() >= MAX_BATCH_METADATA_FETCH {
+                                        break;
+                                    }
+                                    if inflight.insert(u.clone()) {
+                                        batch.push(u);
+                                    }
+                                }
+                            }
+                            if !batch.is_empty() {
+                                let snap_bg = Arc::clone(&snapshot);
+                                let cb_bg = on_change.clone();
+                                let cache_bg = Arc::clone(&resolved_track_cache);
+                                let fetching_bg = Arc::clone(&fetching_metadata_uris);
+                                rt.spawn(async move {
+                                    let mut resolved: HashMap<String, LiveTrackItem> =
+                                        HashMap::with_capacity(batch.len());
+                                    for chunk in batch.chunks(6) {
+                                        let mut handles = Vec::with_capacity(chunk.len());
+                                        for uri in chunk {
+                                            let s_c = session.clone();
+                                            let u_c = uri.clone();
+                                            handles.push(tokio::spawn(async move {
+                                                let item =
+                                                    fetch_track_metadata_via_session(&s_c, &u_c)
+                                                        .await;
+                                                (u_c, item)
+                                            }));
+                                        }
+                                        for h in handles {
+                                            if let Ok((u, maybe_item)) = h.await {
+                                                fetching_bg
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .remove(&u);
+                                                if let Some(item) = maybe_item {
+                                                    cache_resolved_track(&cache_bg, item.clone());
+                                                    resolved.insert(u, item);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !resolved.is_empty() {
+                                        update_snapshot(&snap_bg, &cb_bg, |s| {
+                                            if s.queue_tracks.iter().any(|q| {
+                                                resolved.contains_key(&q.uri)
+                                                    && is_unresolved_track_title(&q.title, &q.uri)
+                                            }) {
+                                                let q = Arc::make_mut(&mut s.queue_tracks);
+                                                for item in q.iter_mut() {
+                                                    if let Some(r) = resolved.get(&item.uri) {
+                                                        *item = r.clone();
+                                                    }
+                                                }
+                                            }
+                                            if let Some(ref mut np) = s.now_playing
+                                                && let Some(ref np_u) = np.uri
+                                                && is_unresolved_track_title(&np.title, np_u)
+                                                && let Some(r) = resolved.get(np_u)
+                                            {
+                                                np.title = r.title.clone();
+                                                np.artist = r.artist.clone();
+                                                np.album = r.album.clone();
+                                                if r.duration_ms > 0 {
+                                                    np.duration_ms =
+                                                        np.duration_ms.max(r.duration_ms);
+                                                }
+                                                if r.image_url.is_some() {
+                                                    np.image_url = r.image_url.clone();
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                        }
+                        let had_prebuilt_queue = prebuilt_queue.is_some();
                         update_snapshot(&snapshot, &on_change, |s| {
                             if let Some((rebuilt_arc, cur_idx)) = prebuilt_queue {
                                 s.queue_tracks = rebuilt_arc;
@@ -1806,8 +2025,12 @@ fn run_live_worker(
                                 s.shuffle = effective_shuffle;
                             }
                             if let Some(tr) = resolved_new_track {
-                                if let Some(q_idx) =
-                                    s.queue_tracks.iter().position(|q| q.uri == tr.uri)
+                                // Only search by URI when we did not just install the
+                                // authoritative `cur_idx = queue_prev_uris.len()` snapshot,
+                                // preventing duplicate-URI playlists from snapping to index 0.
+                                if !had_prebuilt_queue
+                                    && let Some(q_idx) =
+                                        s.queue_tracks.iter().position(|q| q.uri == tr.uri)
                                 {
                                     s.queue_index = q_idx;
                                 }
@@ -2059,7 +2282,16 @@ fn run_live_worker(
                 loaded_albums = false;
                 loaded_artists = false;
                 last_track_switch = None;
-                preserve_shuffle_on_reload = false;
+                queue_shuffle_pending = None;
+                shuffle_set_at = None;
+                resolved_track_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                fetching_metadata_uris
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 liked_next_offset = None;
                 liked_refreshed_at = 0;
                 liked_saved_through = 0;
@@ -2737,7 +2969,9 @@ fn run_live_worker(
                     active_tracks_vec.iter().map(|t| t.uri.clone()).collect()
                 };
 
-                preserve_shuffle_on_reload = false;
+                shuffle_wanted = shuffle;
+                shuffle_set_at = Some(Instant::now());
+                queue_shuffle_pending = None;
                 if playback_settings.shuffle != shuffle {
                     playback_settings.shuffle = shuffle;
                     save_persisted_playback_settings(&eq_config_dir, &playback_settings);
@@ -2878,12 +3112,35 @@ fn run_live_worker(
                 crossfade_capture_state = None;
                 crossfade_completed_uri = None;
                 last_published_pos_ms = u32::MAX;
+                let engine_cur_uri = local_engine
+                    .as_ref()
+                    .and_then(|e| e.state_snapshot().track_uri);
                 let (skip_uris, reload_uris, reload_idx, cur_shuffle, chosen) = {
                     let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     if idx < snap.queue_tracks.len() {
-                        let prev_idx = snap.queue_index;
+                        let prev_idx = snap.queue_index.min(snap.queue_tracks.len() - 1);
+                        if idx == prev_idx {
+                            if let Some(ref mut np) = snap.now_playing {
+                                np.position_ms = 0;
+                            }
+                            if let Some(ref mut engine) = local_engine
+                                && engine.has_live_player()
+                            {
+                                let _ = engine.execute_command(PlaybackCommand::Seek(0));
+                            }
+                            SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                            if let Some(ref cb) = on_change {
+                                cb();
+                            }
+                            continue;
+                        }
                         let chosen = snap.queue_tracks[idx].clone();
-                        let skip_uris = if idx > prev_idx {
+                        // Exact Spotifast `play_queue_item` precondition: only issue
+                        // `remove_next_track(0, ...)` skips when our queue's current row
+                        // matches the engine's live playing track.
+                        let queue_in_sync = engine_cur_uri.as_deref()
+                            == Some(snap.queue_tracks[prev_idx].uri.as_str());
+                        let skip_uris = if idx > prev_idx && queue_in_sync {
                             Some(
                                 snap.queue_tracks[prev_idx + 1..idx]
                                     .iter()
@@ -2894,32 +3151,20 @@ fn run_live_worker(
                             None
                         };
                         let cur_shuffle = snap.shuffle;
-                        let (reload_uris, reload_idx, cur_shuffle) =
-                            if cur_shuffle && idx <= prev_idx {
-                                // Jumping backward while shuffled: reload from current `queue_tracks`
-                                // at `idx` without re-shuffling `queue_original_tracks`, and ignore
-                                // the transient `st.shuffle == false` from the reload.
-                                preserve_shuffle_on_reload = true;
-                                (
-                                    snap.queue_tracks
-                                        .iter()
-                                        .map(|t| t.uri.clone())
-                                        .collect::<Vec<_>>(),
-                                    idx,
-                                    false,
-                                )
+                        let (reload_uris, reload_idx, cur_shuffle) = {
+                            queue_shuffle_pending = None;
+                            shuffle_wanted = cur_shuffle;
+                            shuffle_set_at = Some(Instant::now());
+                            let base_list = if !snap.queue_original_tracks.is_empty() {
+                                &snap.queue_original_tracks
                             } else {
-                                preserve_shuffle_on_reload = false;
-                                let base_list = if !snap.queue_original_tracks.is_empty() {
-                                    &snap.queue_original_tracks
-                                } else {
-                                    &snap.queue_tracks
-                                };
-                                let uris: Vec<String> =
-                                    base_list.iter().map(|t| t.uri.clone()).collect();
-                                let r_idx = uris.iter().position(|u| u == &chosen.uri).unwrap_or(0);
-                                (uris, r_idx, cur_shuffle)
+                                &snap.queue_tracks
                             };
+                            let uris: Vec<String> =
+                                base_list.iter().map(|t| t.uri.clone()).collect();
+                            let r_idx = uris.iter().position(|u| u == &chosen.uri).unwrap_or(0);
+                            (uris, r_idx, cur_shuffle)
+                        };
                         snap.queue_index = idx;
                         snap.now_playing = Some(LiveNowPlaying {
                             uri: Some(chosen.uri.clone()),
@@ -3249,7 +3494,32 @@ fn run_live_worker(
                 });
             }
             LiveCommand::SetShuffle(enabled) => {
-                preserve_shuffle_on_reload = false;
+                shuffle_wanted = enabled;
+                shuffle_set_at = Some(Instant::now());
+                queue_shuffle_pending = {
+                    let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur_uri = g.now_playing.as_ref().and_then(|np| np.uri.clone());
+                    let cur_idx = cur_uri
+                        .as_deref()
+                        .and_then(|u| g.queue_tracks.iter().position(|t| t.uri == u))
+                        .unwrap_or(g.queue_index);
+                    let context_uris: Vec<String> = g
+                        .queue_tracks
+                        .iter()
+                        .skip(cur_idx.saturating_add(1))
+                        .map(|t| t.uri.clone())
+                        .collect();
+                    if context_uris.len() > 1 && context_uris.iter().any(|u| u != &context_uris[0])
+                    {
+                        Some(QueueShufflePending {
+                            current_uri: cur_uri,
+                            context_uris,
+                            at: Instant::now(),
+                        })
+                    } else {
+                        None
+                    }
+                };
                 playback_settings.shuffle = enabled;
                 if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
@@ -5608,5 +5878,89 @@ mod tests {
         assert!(Arc::ptr_eq(&snap.playlists, &cloned.playlists));
         assert!(Arc::ptr_eq(&snap.search, &cloned.search));
         assert!(Arc::ptr_eq(&snap.lyrics.lines, &cloned.lyrics.lines));
+    }
+    #[test]
+    fn unresolved_track_title_rejects_raw_spotify_uris_and_placeholders() {
+        assert!(is_unresolved_track_title("", "spotify:track:abc"));
+        assert!(is_unresolved_track_title(
+            "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+            "spotify:track:4cOdK2wGLETKBW3PvgPWqT"
+        ));
+        assert!(is_unresolved_track_title(
+            "spotify:episode:123456",
+            "spotify:episode:123456"
+        ));
+        assert!(is_unresolved_track_title(
+            TRACK_LOADING_PLACEHOLDER,
+            "spotify:track:abc"
+        ));
+        assert!(!is_unresolved_track_title("Rosewood", "spotify:track:abc"));
+    }
+
+    #[test]
+    fn queue_shuffle_pending_ignores_lagging_pre_toggle_order_only() {
+        let pending = QueueShufflePending {
+            current_uri: Some("spotify:track:0".to_string()),
+            context_uris: vec![
+                "spotify:track:1".to_string(),
+                "spotify:track:2".to_string(),
+                "spotify:track:3".to_string(),
+            ],
+            at: Instant::now(),
+        };
+        assert!(pending.is_stale_response(
+            Some("spotify:track:0"),
+            &[
+                "spotify:track:1".to_string(),
+                "spotify:track:2".to_string(),
+                "spotify:track:3".to_string(),
+            ]
+        ));
+        assert!(!pending.is_stale_response(
+            Some("spotify:track:0"),
+            &[
+                "spotify:track:3".to_string(),
+                "spotify:track:1".to_string(),
+                "spotify:track:2".to_string(),
+            ]
+        ));
+        assert!(!pending.is_stale_response(
+            Some("spotify:track:9"),
+            &[
+                "spotify:track:1".to_string(),
+                "spotify:track:2".to_string(),
+                "spotify:track:3".to_string(),
+            ]
+        ));
+    }
+
+    #[test]
+    fn cache_resolved_track_never_stores_placeholders() {
+        let cache = Mutex::new(HashMap::new());
+        cache_resolved_track(
+            &cache,
+            LiveTrackItem {
+                uri: "spotify:track:a".to_string(),
+                title: "spotify:track:a".to_string(),
+                artist: String::new(),
+                album: String::new(),
+                duration_ms: 0,
+                image_url: None,
+            },
+        );
+        assert!(cache.lock().unwrap().is_empty());
+
+        cache_resolved_track(
+            &cache,
+            LiveTrackItem {
+                uri: "spotify:track:a".to_string(),
+                title: "Rosewood".to_string(),
+                artist: "Bonobo".to_string(),
+                album: "Fragments".to_string(),
+                duration_ms: 180_000,
+                image_url: None,
+            },
+        );
+        assert_eq!(cache.lock().unwrap()["spotify:track:a"].title, "Rosewood");
     }
 }

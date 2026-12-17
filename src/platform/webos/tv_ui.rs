@@ -3949,6 +3949,16 @@ pub fn render_tv_ui(
     }
 }
 
+/// Defense-in-depth guard ensuring raw Spotify URIs are never painted as titles.
+fn clean_track_title(title: &str) -> &str {
+    let t = title.trim();
+    if t.is_empty() || t.starts_with("spotify:track:") || t.starts_with("spotify:episode:") {
+        crate::platform::webos::live_bridge::TRACK_LOADING_PLACEHOLDER
+    } else {
+        title
+    }
+}
+
 fn truncate_chars<'a>(text: &'a str, max_chars: usize) -> Cow<'a, str> {
     let mut iter = text.char_indices();
     if iter.nth(max_chars).is_none() {
@@ -4469,7 +4479,7 @@ fn render_player_droplet_tab(
     let (title_text, artist_text): (Cow<'_, str>, Cow<'_, str>) =
         if let Some(ref np) = state.live.now_playing {
             (
-                truncate_chars(&np.title, 22),
+                truncate_chars(clean_track_title(&np.title), 22),
                 truncate_chars(&np.artist, 24),
             )
         } else if state.is_live_active() {
@@ -7371,7 +7381,7 @@ fn render_player_queue_panel(
             ui.painter().text(
                 Pos2::new(text_x, draw_rect.center().y - 9.0),
                 Align2::LEFT_CENTER,
-                truncate_chars(&tr.title, 32),
+                truncate_chars(clean_track_title(&tr.title), 32),
                 theme::semibold(15.0),
                 if is_playing {
                     TV_FOCUS_GREEN
@@ -8615,7 +8625,7 @@ fn paint_up_next_droplet(
     child.painter().text(
         Pos2::new(text_x, droplet_rect.center().y + 8.5),
         Align2::LEFT_CENTER,
-        truncate_chars(&next_track.title, 19),
+        truncate_chars(clean_track_title(&next_track.title), 19),
         theme::semibold(15.0),
         Color32::WHITE,
     );

@@ -1041,7 +1041,18 @@ impl GaplessQueueController {
         self.preloaded_uri = uri;
     }
 
-    fn rebuild_shuffle_order(&mut self) {
+    fn fresh_shuffle_seed() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0xD1B5_4A32_D192_ED03);
+        let seq = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+        nanos ^ seq.rotate_left(17)
+    }
+
+    pub fn rebuild_shuffle_order_with_seed(&mut self, seed: u64) {
         let len = self.queue.len();
         self.shuffle_order.clear();
         if len == 0 {
@@ -1051,32 +1062,34 @@ impl GaplessQueueController {
             self.shuffle_order.extend(0..len);
             return;
         }
-        // O(N) deterministic rotation/interleave anchored on current_index so shuffle
-        // order is reproducible in tests while visiting every track once.
         let current = self.current_index.unwrap_or(0).min(len - 1);
         self.shuffle_order.reserve(len);
-        let mut visited = vec![false; len];
         self.shuffle_order.push(current);
-        visited[current] = true;
-        let mut step = 1usize;
-        let mut next_fallback = 0usize;
-        while self.shuffle_order.len() < len {
-            let candidate = (current + step * 3) % len;
-            if !visited[candidate] {
-                visited[candidate] = true;
-                self.shuffle_order.push(candidate);
-            } else {
-                while next_fallback < len && visited[next_fallback] {
-                    next_fallback += 1;
-                }
-                if next_fallback < len {
-                    visited[next_fallback] = true;
-                    self.shuffle_order.push(next_fallback);
-                    next_fallback += 1;
-                }
+        for idx in 0..len {
+            if idx != current {
+                self.shuffle_order.push(idx);
             }
-            step += 1;
         }
+        // True Fisher-Yates shuffle on tail [1..len] using splitmix64 PRNG so every
+        // permutation is uniform, current stays anchored at slot 0, and every track
+        // is visited exactly once.
+        let mut state = seed;
+        let tail_len = self.shuffle_order.len();
+        for i in (2..tail_len).rev() {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            // Choose j uniformly in 1..=i
+            let j = 1 + (z as usize % i);
+            self.shuffle_order.swap(i, j);
+        }
+    }
+
+    fn rebuild_shuffle_order(&mut self) {
+        let seed = Self::fresh_shuffle_seed();
+        self.rebuild_shuffle_order_with_seed(seed);
     }
 
     fn order(&self) -> Vec<usize> {
@@ -3670,6 +3683,9 @@ impl WebOsPlaybackEngine {
                     state.loading = true;
                     state.loading_uri = Some(uri.clone());
                     state.track_uri = Some(uri.clone());
+                    state.track_name.clear();
+                    state.artist_names.clear();
+                    state.album_name.clear();
                     state.is_local_track = uri.starts_with("spotify:local:");
                     state.position_ms = start_ms;
                     state.position_updated_at = None;
@@ -3737,6 +3753,9 @@ impl WebOsPlaybackEngine {
                     state.shuffle = shuffle;
                     state.loading_uri = offset_uri.clone();
                     state.track_uri = offset_uri;
+                    state.track_name.clear();
+                    state.artist_names.clear();
+                    state.album_name.clear();
                     state.is_local_track = false;
                     state.position_ms = start_ms;
                     state.position_updated_at = None;
@@ -3776,7 +3795,7 @@ impl WebOsPlaybackEngine {
                             seek_to: start_ms,
                             playing_track: Some(PlayingTrack::Uri(chosen_uri.clone())),
                             context_options: Some(LoadContextOptions::Options(Options {
-                                shuffle: false,
+                                shuffle,
                                 repeat: repeat == RepeatMode::Context,
                                 repeat_track: repeat == RepeatMode::Track,
                             })),
@@ -3800,14 +3819,6 @@ impl WebOsPlaybackEngine {
                             self.sink_bridge.stopped();
                             return Err(err);
                         }
-                        if shuffle {
-                            record_spirc_result(
-                                &self.state,
-                                &self.notify,
-                                "shuffle",
-                                spirc.shuffle(true),
-                            )?;
-                        }
                     } else if let Ok(parsed) = SpotifyUri::from_uri(&chosen_uri) {
                         runtime.player.load(parsed, true, start_ms);
                     }
@@ -3819,6 +3830,9 @@ impl WebOsPlaybackEngine {
                     state.shuffle = shuffle;
                     state.loading_uri = Some(chosen_uri.clone());
                     state.track_uri = Some(chosen_uri.clone());
+                    state.track_name.clear();
+                    state.artist_names.clear();
+                    state.album_name.clear();
                     state.is_local_track = chosen_uri.starts_with("spotify:local:");
                     state.position_ms = start_ms;
                     state.position_updated_at = None;
@@ -5028,6 +5042,32 @@ mod tests {
         assert_eq!(
             state.queue_next_uris,
             vec!["spotify:track:3", "spotify:track:4"]
+        );
+    }
+    #[test]
+    fn fisher_yates_shuffle_anchors_current_visits_all_and_varies_by_seed() {
+        let uris: Vec<String> = (0..12).map(|i| format!("spotify:track:{i:02}")).collect();
+        let mut q = GaplessQueueController::default();
+        q.set_queue(uris.clone(), 4);
+        q.set_shuffle(true);
+
+        q.rebuild_shuffle_order_with_seed(1111);
+        let o1 = q.order();
+        assert_eq!(o1[0], 4, "current track must stay anchored at slot 0");
+        let mut s1 = o1.clone();
+        s1.sort_unstable();
+        assert_eq!(
+            s1,
+            (0..12).collect::<Vec<_>>(),
+            "must visit every track once"
+        );
+
+        q.rebuild_shuffle_order_with_seed(2222);
+        let o2 = q.order();
+        assert_eq!(o2[0], 4);
+        assert_ne!(
+            o1, o2,
+            "different seeds must produce distinct Fisher-Yates orders"
         );
     }
 }
