@@ -411,7 +411,7 @@ enum DropletFadePhase {
     FadingIn,
 }
 
-#[derive(Clone, Default, Clone, Default)]
+#[derive(Clone, Default)]
 struct QrTexSlot(Option<(String, TextureHandle)>);
 
 impl std::fmt::Debug for QrTexSlot {
@@ -422,6 +422,7 @@ impl std::fmt::Debug for QrTexSlot {
     }
 }
 
+#[derive(Clone, Default)]
 struct VisualizerTexSlot(Option<TextureHandle>);
 
 impl std::fmt::Debug for VisualizerTexSlot {
