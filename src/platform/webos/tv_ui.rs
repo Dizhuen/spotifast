@@ -4233,14 +4233,34 @@ fn paint_liked_songs_tile(
     theme::paint_icon(ui, Icon::HeartFilled, rect, heart_size, Color32::WHITE);
 }
 
-#[derive(Default)]
 struct FluidFocusState {
     current: Option<Rect>,
     target: Option<Rect>,
+    target_clip: Rect,
     cur_radius: [f32; 4],
     tgt_radius: [f32; 4],
-    alpha: f32,
     animating: bool,
+    seen_this_frame: bool,
+    last_page: Option<TvPage>,
+    last_player_open: bool,
+    pending_dt: f32,
+}
+
+impl Default for FluidFocusState {
+    fn default() -> Self {
+        Self {
+            current: None,
+            target: None,
+            target_clip: Rect::EVERYTHING,
+            cur_radius: [0.0; 4],
+            tgt_radius: [0.0; 4],
+            animating: false,
+            seen_this_frame: false,
+            last_page: None,
+            last_player_open: false,
+            pending_dt: 0.0,
+        }
+    }
 }
 
 thread_local! {
@@ -4251,51 +4271,22 @@ thread_local! {
 fn tick_fluid_focus(dt: f32) {
     FLUID_FOCUS.with(|cell| {
         let mut st = cell.borrow_mut();
-        let Some(tgt) = st.target else {
+        // Accumulate real dt so `paint_fluid_focus_overlay` steps immediately on the
+        // same frame that `paint_focus_ring` registers the new target (zero 1-frame lag).
+        st.pending_dt = (st.pending_dt + dt.max(0.0)).min(0.05);
+    });
+}
+
+fn begin_fluid_focus_frame(page: TvPage, player_open: bool) {
+    FLUID_FOCUS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.seen_this_frame = false;
+        if st.last_page != Some(page) || st.last_player_open != player_open {
+            st.last_page = Some(page);
+            st.last_player_open = player_open;
+            st.current = None;
+            st.target = None;
             st.animating = false;
-            return;
-        };
-        let cur = match st.current {
-            Some(c) => c,
-            None => {
-                st.current = Some(tgt);
-                st.cur_radius = st.tgt_radius;
-                st.alpha = 1.0;
-                st.animating = false;
-                return;
-            }
-        };
-        let dist = (cur.center() - tgt.center()).length();
-        if dist > 680.0 {
-            st.current = Some(tgt);
-            st.cur_radius = st.tgt_radius;
-            st.alpha = 0.20;
-            st.animating = true;
-            return;
-        }
-        let k = (1.0 - (-dt * 22.0).exp()).clamp(0.0, 1.0);
-        let lerp = |a: f32, b: f32| a + (b - a) * k;
-        let next = Rect::from_min_max(
-            Pos2::new(lerp(cur.min.x, tgt.min.x), lerp(cur.min.y, tgt.min.y)),
-            Pos2::new(lerp(cur.max.x, tgt.max.x), lerp(cur.max.y, tgt.max.y)),
-        );
-        for i in 0..4 {
-            st.cur_radius[i] = lerp(st.cur_radius[i], st.tgt_radius[i]);
-        }
-        st.alpha = (st.alpha + (1.0 - st.alpha) * (1.0 - (-dt * 18.0).exp())).min(1.0);
-        let max_delta = (next.min.x - tgt.min.x)
-            .abs()
-            .max((next.min.y - tgt.min.y).abs())
-            .max((next.max.x - tgt.max.x).abs())
-            .max((next.max.y - tgt.max.y).abs());
-        if max_delta < 0.35 && (1.0 - st.alpha) < 0.01 {
-            st.current = Some(tgt);
-            st.cur_radius = st.tgt_radius;
-            st.alpha = 1.0;
-            st.animating = false;
-        } else {
-            st.current = Some(next);
-            st.animating = true;
         }
     });
 }
@@ -4304,6 +4295,9 @@ fn fluid_focus_is_animating() -> bool {
     FLUID_FOCUS.with(|cell| cell.borrow().animating)
 }
 
+/// Registers the focused element's bounds for the top-most foreground focus overlay.
+/// Actual drawing happens at the end of `render_tv_ui` on `Order::Foreground` so the
+/// focus ring is NEVER occluded behind album covers, sibling cards, or scroll panels.
 fn paint_focus_ring(
     painter: &egui::Painter,
     rect: Rect,
@@ -4321,45 +4315,109 @@ fn paint_focus_ring(
         f32::from(corner_radius.sw),
         f32::from(corner_radius.se),
     ];
-    let (draw_rect, draw_r, alpha) = FLUID_FOCUS.with(|cell| {
+    FLUID_FOCUS.with(|cell| {
         let mut st = cell.borrow_mut();
         st.target = Some(rect);
+        st.target_clip = painter.clip_rect();
         st.tgt_radius = tgt_r;
+        st.seen_this_frame = true;
+        if let Some(cur) = st.current {
+            let max_delta = (cur.min.x - rect.min.x)
+                .abs()
+                .max((cur.min.y - rect.min.y).abs())
+                .max((cur.max.x - rect.max.x).abs())
+                .max((cur.max.y - rect.max.y).abs());
+            if max_delta >= 0.45 {
+                st.animating = true;
+            }
+        }
+    });
+}
+
+/// Advances and paints the single fluid focus ring strictly ABOVE all covers, cards,
+/// sidebars, and panels on `egui::Order::Foreground`.
+fn paint_fluid_focus_overlay(ctx: &egui::Context, screen: Rect) {
+    let fallback_dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.05);
+    let draw_data = FLUID_FOCUS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let dt = if st.pending_dt > 0.0 {
+            let d = st.pending_dt;
+            st.pending_dt = 0.0;
+            d.clamp(1.0 / 240.0, 0.05)
+        } else {
+            fallback_dt
+        };
+        if !st.seen_this_frame {
+            st.animating = false;
+            return None;
+        }
+        let tgt = st.target?;
         let cur = match st.current {
-            Some(c) if (c.center() - rect.center()).length() <= 680.0 => c,
+            Some(c) if (c.center() - tgt.center()).length() <= 900.0 => c,
             _ => {
-                st.current = Some(rect);
-                st.cur_radius = tgt_r;
-                st.alpha = 1.0;
-                rect
+                st.current = Some(tgt);
+                st.cur_radius = st.tgt_radius;
+                st.animating = false;
+                tgt
             }
         };
-        let r = CornerRadius {
+        // Snappy exponential glide (~83 ms to 95%): fluid yet always keeps up with rapid D-pad navigation.
+        let k = (1.0 - (-dt * 36.0).exp()).clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * k;
+        let next = Rect::from_min_max(
+            Pos2::new(lerp(cur.min.x, tgt.min.x), lerp(cur.min.y, tgt.min.y)),
+            Pos2::new(lerp(cur.max.x, tgt.max.x), lerp(cur.max.y, tgt.max.y)),
+        );
+        for i in 0..4 {
+            st.cur_radius[i] = lerp(st.cur_radius[i], st.tgt_radius[i]);
+        }
+        let max_delta = (next.min.x - tgt.min.x)
+            .abs()
+            .max((next.min.y - tgt.min.y).abs())
+            .max((next.max.x - tgt.max.x).abs())
+            .max((next.max.y - tgt.max.y).abs());
+        let (final_rect, animating) = if max_delta < 0.45 {
+            st.current = Some(tgt);
+            st.cur_radius = st.tgt_radius;
+            st.animating = false;
+            (tgt, false)
+        } else {
+            st.current = Some(next);
+            st.animating = true;
+            (next, true)
+        };
+        let draw_r = CornerRadius {
             nw: st.cur_radius[0].round().clamp(0.0, 255.0) as u8,
             ne: st.cur_radius[1].round().clamp(0.0, 255.0) as u8,
             sw: st.cur_radius[2].round().clamp(0.0, 255.0) as u8,
             se: st.cur_radius[3].round().clamp(0.0, 255.0) as u8,
         };
-        (cur, r, st.alpha.clamp(0.0, 1.0))
+        let clip = if animating {
+            screen
+        } else {
+            st.target_clip.expand(6.0).intersect(screen)
+        };
+        Some((final_rect, draw_r, clip))
     });
-    let ring_alpha = (255.0 * alpha) as u8;
-    let glow_alpha = (64.0 * alpha) as u8;
+
+    let Some((draw_rect, draw_r, clip_rect)) = draw_data else {
+        return;
+    };
+    let layer_id = egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("tv_fluid_focus_overlay"),
+    );
+    let painter = ctx.layer_painter(layer_id).with_clip_rect(clip_rect);
     painter.rect_stroke(
         draw_rect.expand(3.2),
         draw_r,
-        Stroke::new(
-            4.0,
-            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, glow_alpha),
-        ),
+        Stroke::new(4.0, Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 68)),
         egui::StrokeKind::Outside,
     );
     painter.rect_stroke(
         draw_rect.expand(1.6),
         draw_r,
-        Stroke::new(
-            2.8,
-            Color32::from_rgba_unmultiplied(0x1E, 0xD7, 0x60, ring_alpha),
-        ),
+        Stroke::new(2.8, Color32::from_rgba_unmultiplied(0x1E, 0xD7, 0x60, 255)),
         egui::StrokeKind::Outside,
     );
 }
@@ -4675,6 +4733,7 @@ pub fn render_tv_ui(
         return;
     }
 
+    begin_fluid_focus_frame(state.page, state.player_open);
     let covers = tv_cover_textures(ui.ctx(), state.is_live_active());
     let current_track = state.current_track();
     let current_cover = covers[state.current_track_idx % covers.len()].clone();
@@ -4766,6 +4825,9 @@ pub fn render_tv_ui(
             26.0,
         );
     }
+
+    // 4. Top-most Foreground Fluid Focus Ring (strictly above all covers, cards & panels).
+    paint_fluid_focus_overlay(ui.ctx(), screen);
 }
 
 /// Defense-in-depth guard ensuring raw Spotify URIs are never painted as titles.
