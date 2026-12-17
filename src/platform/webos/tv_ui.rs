@@ -8386,7 +8386,7 @@ mod tests {
         assert_eq!(proof.total_elements, 38);
         assert_eq!(proof.browse_elements, 26);
         assert_eq!(proof.player_elements, 12);
-        assert_eq!(proof.reachable_elements, 37);
+        assert_eq!(proof.reachable_elements, 38);
         assert!(proof.strongly_connected);
         assert_eq!(proof.dead_ends, 0);
         assert!(proof.max_hops_player_from_play <= 3);
