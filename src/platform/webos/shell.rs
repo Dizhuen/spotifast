@@ -875,6 +875,7 @@ fn run_webos_inner(
                 tv_ui.live_covers.insert(url, handle);
             }
             tv_ui.live = bridge.snapshot();
+            tv_ui.sync_playback_prefs_from_live();
             if let Some(ref np) = tv_ui.live.now_playing {
                 tv_ui.is_playing = np.is_playing;
                 tv_ui.progress_secs = np.position_ms / 1000;

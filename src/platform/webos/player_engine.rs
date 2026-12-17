@@ -1231,6 +1231,10 @@ pub enum PlaybackCommand {
         start_ms: u32,
         shuffle: bool,
     },
+    ReplaceQueue {
+        uris: Vec<String>,
+        current_index: usize,
+    },
     PreloadNext(String),
     UpdateBitrate(u16),
     SetNormalisation(bool),
@@ -3488,6 +3492,18 @@ impl WebOsPlaybackEngine {
                     requires_player_reload: false,
                     reconnect_required: false,
                 })
+            }
+            PlaybackCommand::ReplaceQueue {
+                uris,
+                current_index,
+            } => {
+                if !uris.is_empty() {
+                    let clamped = current_index.min(uris.len().saturating_sub(1));
+                    let mut gapless = lock_unpoisoned(&self.gapless);
+                    gapless.set_queue(uris, clamped);
+                    gapless.set_shuffle(false);
+                }
+                Ok(CommandOutcome::none())
             }
             PlaybackCommand::PreloadNext(uri) => {
                 let parsed = SpotifyUri::from_uri(&uri)

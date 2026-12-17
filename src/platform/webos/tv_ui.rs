@@ -15,6 +15,7 @@ use crate::platform::webos::live_bridge::{
     LiveCardItem, LiveCatalogSnapshot, LiveCommand, LiveItemKind, LiveLibrarySection,
     LiveTrackItem, SleepSettings,
 };
+use crate::platform::webos::player_engine::RepeatMode;
 use crate::platform::webos::tv_auth::{
     AUTH_SERVER_PORT, AuthUiSnapshot, QrMatrix, TvAuthCommand, detect_lan_ip_or_loopback,
     paint_qr_code,
@@ -403,6 +404,8 @@ pub struct TvUiState {
     pub library_chip: LibraryChip,
     pub active_lib_item: usize,
     pub settings_category: usize,
+    pub settings_playback_focused: bool,
+    pub playback_focus_idx: usize,
     pub settings_eq_focused: bool,
     pub settings_sleep_focused: bool,
     pub player_open: bool,
@@ -410,9 +413,16 @@ pub struct TvUiState {
     pub target_progress: f32,
     pub idle_secs: f32,
     pub idle_fade: f32,
+    pub press_pulse: f32,
+    pub backdrop_colors_current: [[f32; 3]; 2],
+    pub playback_pos_anchor_ms: u32,
+    pub playback_pos_anchor_time: f64,
+    pub playback_pos_anchor_uri: Option<String>,
+    pub playback_prefs_synced: bool,
     pub is_playing: bool,
     pub shuffle: bool,
-    pub repeat: bool,
+    pub repeat_mode: RepeatMode,
+    pub crossfade_ms: u32,
     pub liked: bool,
     pub queue_open: bool,
     pub lyrics_open: bool,
@@ -470,6 +480,8 @@ impl Default for TvUiState {
             library_chip: LibraryChip::Playlists,
             active_lib_item: 2, // "Late night focus" actively playing
             settings_category: 0,
+            settings_playback_focused: false,
+            playback_focus_idx: 0,
             settings_eq_focused: false,
             settings_sleep_focused: false,
             player_open: false,
@@ -477,9 +489,16 @@ impl Default for TvUiState {
             target_progress: 0.0,
             idle_secs: 0.0,
             idle_fade: 0.0,
+            press_pulse: 0.0,
+            backdrop_colors_current: [[24.0, 56.0, 42.0], [16.0, 22.0, 30.0]],
+            playback_pos_anchor_ms: 0,
+            playback_pos_anchor_time: 0.0,
+            playback_pos_anchor_uri: None,
+            playback_prefs_synced: false,
             is_playing: true,
             shuffle: false,
-            repeat: false,
+            repeat_mode: RepeatMode::Off,
+            crossfade_ms: crate::platform::webos::audio::DEFAULT_CROSSFADE_MS,
             liked: true,
             queue_open: false,
             lyrics_open: false,
@@ -653,6 +672,91 @@ impl TvUiState {
         self.idle_secs = 0.0;
     }
 
+    /// Syncs persisted playback preferences (shuffle, repeat mode, crossfade duration)
+    /// from the live bridge snapshot once available.
+    pub fn sync_playback_prefs_from_live(&mut self) {
+        if !self.playback_prefs_synced && (self.is_live_active() || self.live.crossfade_ms != 0) {
+            self.shuffle = self.live.shuffle;
+            self.repeat_mode = self.live.repeat_mode;
+            self.crossfade_ms = self.live.crossfade_ms;
+            self.playback_prefs_synced = true;
+        }
+    }
+
+    /// Returns the track that will play immediately after the current track, respecting
+    /// the canonical queue order and 3-state repeat mode.
+    #[must_use]
+    pub fn up_next_track(&self) -> Option<LiveTrackItem> {
+        if self.repeat_mode == RepeatMode::Track {
+            return None;
+        }
+        if self.is_live_active() {
+            let total = self.live.queue_tracks.len();
+            if total <= 1 {
+                return None;
+            }
+            let cur_idx = self
+                .live
+                .now_playing
+                .as_ref()
+                .and_then(|np| np.uri.as_deref())
+                .and_then(|u| self.live.queue_tracks.iter().position(|t| t.uri == u))
+                .unwrap_or_else(|| self.live.queue_index.min(total - 1));
+            let next_idx = if cur_idx + 1 < total {
+                Some(cur_idx + 1)
+            } else if self.repeat_mode == RepeatMode::Context {
+                Some(0)
+            } else {
+                None
+            }?;
+            self.live.queue_tracks.get(next_idx).cloned()
+        } else {
+            let total = SAMPLE_TRACKS.len();
+            let cur = self.current_track_idx % total;
+            let next_idx = if cur + 1 < total {
+                Some(cur + 1)
+            } else if self.repeat_mode == RepeatMode::Context {
+                Some(0)
+            } else {
+                None
+            }?;
+            let tr = &SAMPLE_TRACKS[next_idx];
+            Some(LiveTrackItem {
+                uri: format!("sample:track:{next_idx}"),
+                title: tr.title.to_string(),
+                artist: tr.artist.to_string(),
+                album: tr.album.to_string(),
+                duration_ms: tr.duration_secs * 1000,
+                image_url: None,
+            })
+        }
+    }
+
+    /// 60fps smooth millisecond playback position for the player timeline and Up-Next countdown.
+    fn interpolated_player_pos_ms(&mut self, now_time: f64) -> (u32, u32) {
+        if let Some(ref np) = self.live.now_playing {
+            let dur_ms = np.duration_ms.max(1_000);
+            let uri_changed = self.playback_pos_anchor_uri != np.uri;
+            let base_ms = np.position_ms;
+            if uri_changed || base_ms != self.playback_pos_anchor_ms {
+                self.playback_pos_anchor_uri = np.uri.clone();
+                self.playback_pos_anchor_ms = base_ms;
+                self.playback_pos_anchor_time = now_time;
+            }
+            let pos_ms = if np.is_playing {
+                let elapsed = ((now_time - self.playback_pos_anchor_time).max(0.0) * 1000.0) as u32;
+                base_ms.saturating_add(elapsed.min(1_500)).min(dur_ms)
+            } else {
+                base_ms.min(dur_ms)
+            };
+            (pos_ms, dur_ms)
+        } else {
+            let dur_ms = self.current_track().duration_secs.max(1) * 1000;
+            let pos_ms = self.progress_secs.saturating_mul(1000).min(dur_ms);
+            (pos_ms, dur_ms)
+        }
+    }
+
     pub fn start_sleep_mode(&mut self) {
         self.sleep_active = true;
         self.sleep_remaining_secs = (self.sleep_settings.timer_minutes as f32) * 60.0;
@@ -696,7 +800,10 @@ impl TvUiState {
         let sheet_moving = (self.player_sheet_progress - self.target_progress).abs() > 0.001;
         let idle_target = if self.should_idle_fade() { 1.0 } else { 0.0 };
         let idle_moving = (self.idle_fade - idle_target).abs() > 0.001;
-        sheet_moving || idle_moving || self.sleep_peak_preview_secs > 0.0
+        sheet_moving
+            || idle_moving
+            || self.press_pulse > 0.001
+            || self.sleep_peak_preview_secs > 0.0
     }
 
     #[must_use]
@@ -723,6 +830,11 @@ impl TvUiState {
                 self.player_sheet_progress =
                     (self.player_sheet_progress - step).max(self.target_progress);
             }
+        }
+
+        // Tactile press-bounce pulse decay for interactive TV controls.
+        if self.press_pulse > 0.0 {
+            self.press_pulse = (self.press_pulse - dt * 5.5).max(0.0);
         }
 
         // Smooth idle UI fade-out after 15 seconds of inactivity in the player / lyrics view.
@@ -947,6 +1059,7 @@ impl TvUiState {
                         track: tr,
                         is_liked_context: false,
                         shuffle: false,
+                        pick_random_first: false,
                     });
                 }
             }
@@ -973,6 +1086,7 @@ impl TvUiState {
                 track,
                 is_liked_context: is_liked,
                 shuffle: self.shuffle,
+                pick_random_first: false,
             });
             if self.lyrics_open {
                 self.last_lyrics_uri = None;
@@ -992,48 +1106,20 @@ impl TvUiState {
             if src_tracks.is_empty() {
                 return;
             }
-            if is_liked {
-                // Match upstream Spotifast: play `spotify:user:<id>:collection` with shuffle=true
-                // so librespot/Spirc shuffles the entire 800+ library natively with 0 Web API calls.
-                let uris: Vec<String> = src_tracks.iter().map(|t| t.uri.clone()).collect();
-                let first = src_tracks[0].clone();
-                self.current_track_idx = 0;
-                self.queue_cursor = 0;
-                self.progress_secs = 0;
-                self.is_playing = true;
-                self.pending_live_commands.push(LiveCommand::PlayTracks {
-                    uris,
-                    tracks: src_tracks,
-                    start_index: 0,
-                    track: first,
-                    is_liked_context: true,
-                    shuffle: true,
-                });
-                return;
-            }
-            let mut tracks = (*src_tracks).clone();
-            // Deterministic lightweight shuffle seeded by progress + length so no rand dep needed
-            let seed = (self.progress_secs as usize)
-                .wrapping_add(tracks.len() * 31)
-                .wrapping_add(17);
-            let n = tracks.len();
-            for i in (1..n).rev() {
-                let j = (seed.wrapping_mul(i + 7)) % (i + 1);
-                tracks.swap(i, j);
-            }
-            let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
-            let first = tracks[0].clone();
+            let uris: Vec<String> = src_tracks.iter().map(|t| t.uri.clone()).collect();
+            let first = src_tracks[0].clone();
             self.current_track_idx = 0;
             self.queue_cursor = 0;
             self.progress_secs = 0;
             self.is_playing = true;
             self.pending_live_commands.push(LiveCommand::PlayTracks {
                 uris,
-                tracks: std::sync::Arc::new(tracks),
+                tracks: src_tracks,
                 start_index: 0,
                 track: first,
-                is_liked_context: false,
+                is_liked_context: is_liked,
                 shuffle: true,
+                pick_random_first: true,
             });
         } else {
             self.current_track_idx = (self.current_track_idx + 3) % GRID_COUNT;
@@ -1044,13 +1130,20 @@ impl TvUiState {
 
     pub fn handle_action(&mut self, action: TvAction) {
         const PREVIOUS_RESTART_MS: u32 = 3_000;
-        self.note_user_activity();
         // If Sleep Mode has blanked the screen, the first remote press wakes the screen
         // cleanly without triggering unintended navigation.
         if self.sleep_screen_blanked {
+            self.note_user_activity();
             self.sleep_screen_blanked = false;
             crate::platform::webos::live_bridge::webos_turn_screen(true);
             return;
+        }
+        // Hardware Next / Previous remote buttons must NOT wake hidden idle player chrome.
+        if !matches!(action, TvAction::Next | TvAction::Previous) {
+            self.note_user_activity();
+        }
+        if matches!(action, TvAction::Select) {
+            self.press_pulse = 1.0;
         }
         match action {
             TvAction::Play => {
@@ -1416,6 +1509,13 @@ impl TvUiState {
             }
             return;
         }
+        if self.page == TvPage::Settings && self.settings_playback_focused {
+            if matches!(action, TvAction::Back) || !self.handle_playback_panel_action(action) {
+                self.settings_playback_focused = false;
+                self.focus = TvFocusId::GridCard(0);
+            }
+            return;
+        }
         if self.page == TvPage::Settings && self.settings_sleep_focused {
             if matches!(action, TvAction::Back) || !self.handle_sleep_panel_action(action) {
                 self.settings_sleep_focused = false;
@@ -1736,7 +1836,9 @@ impl TvUiState {
                 TvFocusId::ActionLike => self.focus = TvFocusId::TopPlayerDroplet,
                 TvFocusId::GridCard(idx) => match self.page {
                     TvPage::Settings => {
-                        if self.settings_category == 3 && idx <= 7 {
+                        if self.settings_category == 0 && idx == 0 {
+                            self.settings_playback_focused = true;
+                        } else if self.settings_category == 3 && idx <= 7 {
                             self.focus = TvFocusId::GridCard(8);
                         } else if self.settings_category == 6 && idx == 6 {
                             self.settings_eq_focused = true;
@@ -1845,7 +1947,9 @@ impl TvUiState {
                 TvFocusId::GridCard(idx) => {
                     if self.page == TvPage::Settings {
                         if idx <= 7 {
-                            if idx == 6 && self.settings_category == 6 {
+                            if idx == 0 && self.settings_category == 0 {
+                                self.settings_playback_focused = true;
+                            } else if idx == 6 && self.settings_category == 6 {
                                 self.settings_eq_focused = true;
                             } else if idx == 7 && self.settings_category == 7 {
                                 self.settings_sleep_focused = true;
@@ -2014,9 +2118,82 @@ impl TvUiState {
             track: tr,
             is_liked_context: false,
             shuffle: false,
+            pick_random_first: false,
         });
         self.is_playing = true;
         self.progress_secs = 0;
+    }
+
+    /// Interactive Settings → «Воспроизведение» panel handler (Shuffle, 3-state Repeat, Crossfade).
+    fn handle_playback_panel_action(&mut self, action: TvAction) -> bool {
+        const CROSSFADE_PRESETS_MS: [u32; 7] = [0, 2_000, 4_000, 6_000, 8_000, 10_000, 12_000];
+        match action {
+            TvAction::Up => {
+                self.playback_focus_idx = self.playback_focus_idx.saturating_sub(1);
+                true
+            }
+            TvAction::Down => {
+                if self.playback_focus_idx < 2 {
+                    self.playback_focus_idx += 1;
+                }
+                true
+            }
+            TvAction::Left => {
+                if self.playback_focus_idx == 2 {
+                    let cur = CROSSFADE_PRESETS_MS
+                        .iter()
+                        .position(|&ms| ms >= self.crossfade_ms)
+                        .unwrap_or(CROSSFADE_PRESETS_MS.len() - 1);
+                    if cur > 0 {
+                        self.crossfade_ms = CROSSFADE_PRESETS_MS[cur - 1];
+                        crate::platform::webos::audio::set_crossfade_ms(self.crossfade_ms);
+                        if self.is_live_active() {
+                            self.pending_live_commands
+                                .push(LiveCommand::SetCrossfadeMs(self.crossfade_ms));
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            TvAction::Right | TvAction::Select => {
+                match self.playback_focus_idx {
+                    0 => {
+                        self.shuffle = !self.shuffle;
+                        if self.is_live_active() {
+                            self.pending_live_commands
+                                .push(LiveCommand::SetShuffle(self.shuffle));
+                        }
+                    }
+                    1 => {
+                        self.repeat_mode = self.repeat_mode.next();
+                        if self.is_live_active() {
+                            self.pending_live_commands
+                                .push(LiveCommand::SetRepeat(self.repeat_mode));
+                        }
+                    }
+                    _ => {
+                        let cur = CROSSFADE_PRESETS_MS
+                            .iter()
+                            .position(|&ms| ms >= self.crossfade_ms)
+                            .unwrap_or(0);
+                        let next = if matches!(action, TvAction::Select) {
+                            (cur + 1) % CROSSFADE_PRESETS_MS.len()
+                        } else {
+                            (cur + 1).min(CROSSFADE_PRESETS_MS.len() - 1)
+                        };
+                        self.crossfade_ms = CROSSFADE_PRESETS_MS[next];
+                        crate::platform::webos::audio::set_crossfade_ms(self.crossfade_ms);
+                        if self.is_live_active() {
+                            self.pending_live_commands
+                                .push(LiveCommand::SetCrossfadeMs(self.crossfade_ms));
+                        }
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
     }
 
     fn any_player_panel_open(&self) -> bool {
@@ -2133,21 +2310,12 @@ impl TvUiState {
                 TvAction::Select => {
                     if self.queue_open {
                         if self.is_live_active() && !self.live.queue_tracks.is_empty() {
-                            let tracks = std::sync::Arc::clone(&self.live.queue_tracks);
-                            let idx = self.queue_cursor.min(tracks.len() - 1);
-                            let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
-                            let tr = tracks[idx].clone();
+                            let idx = self.queue_cursor.min(self.live.queue_tracks.len() - 1);
                             self.current_track_idx = idx;
                             self.progress_secs = 0;
                             self.is_playing = true;
-                            self.pending_live_commands.push(LiveCommand::PlayTracks {
-                                uris,
-                                tracks,
-                                start_index: idx,
-                                track: tr,
-                                is_liked_context: false,
-                                shuffle: self.shuffle,
-                            });
+                            self.pending_live_commands
+                                .push(LiveCommand::JumpToQueueIndex(idx));
                         } else {
                             self.current_track_idx = self.queue_cursor % GRID_COUNT;
                             self.progress_secs = 0;
@@ -2316,10 +2484,10 @@ impl TvUiState {
                     }
                 }
                 TvFocusId::PlayerRepeat => {
-                    self.repeat = !self.repeat;
+                    self.repeat_mode = self.repeat_mode.next();
                     if self.is_live_active() {
                         self.pending_live_commands
-                            .push(LiveCommand::SetRepeat(self.repeat));
+                            .push(LiveCommand::SetRepeat(self.repeat_mode));
                     }
                 }
                 TvFocusId::PlayerLike => {
@@ -2646,19 +2814,44 @@ fn paint_focus_ring(
     corner_radius: CornerRadius,
     focused: bool,
 ) {
-    if !focused {
+    let ctx = painter.ctx();
+    let id = egui::Id::unique((
+        "tv-focus-ring",
+        (rect.min.x * 2.0) as i32,
+        (rect.min.y * 2.0) as i32,
+        (rect.width() * 2.0) as i32,
+        (rect.height() * 2.0) as i32,
+    ));
+    let t = ctx.animate_bool_with_time(id, focused, 0.16);
+    if t <= 0.01 {
         return;
     }
+    let pulse = if focused {
+        let time = ctx.input(|i| i.time);
+        0.85 + 0.15 * (time * 3.0).sin() as f32
+    } else {
+        1.0
+    };
+    let expand_outer = 1.5 + 2.2 * t;
+    let expand_inner = 0.5 + 1.1 * t;
+    let glow_alpha = (76.0 * t * pulse) as u8;
+    let ring_alpha = (255.0 * t) as u8;
     painter.rect_stroke(
-        rect.expand(3.0),
+        rect.expand(expand_outer),
         corner_radius,
-        Stroke::new(5.0, Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 70)),
+        Stroke::new(
+            5.0,
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, glow_alpha),
+        ),
         egui::StrokeKind::Outside,
     );
     painter.rect_stroke(
-        rect.expand(1.5),
+        rect.expand(expand_inner),
         corner_radius,
-        Stroke::new(3.0, TV_FOCUS_GREEN),
+        Stroke::new(
+            3.0,
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, ring_alpha),
+        ),
         egui::StrokeKind::Outside,
     );
 }
@@ -3867,29 +4060,37 @@ fn render_context_action_pills(
 
     let shuf_rect = Rect::from_min_size(
         Pos2::new(play_rect.right() + 12.0, btn_y),
-        Vec2::new(124.0, 36.0),
+        Vec2::new(40.0, 36.0),
     );
     let shuf_focused = !state.player_open && state.focus == TvFocusId::ActionShuffle;
+    let shuf_t = ui.ctx().animate_bool_with_time(
+        egui::Id::unique("action-shuffle-focus"),
+        shuf_focused,
+        0.14,
+    );
+    let shuf_draw_rect = shuf_rect.expand(1.5 * shuf_t);
     ui.painter().rect_filled(
-        shuf_rect,
+        shuf_draw_rect,
         CornerRadius::same(18),
         if shuf_focused {
             palette.surface_active
+        } else if state.shuffle {
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 34)
         } else {
             palette.surface
         },
     );
     paint_focus_ring(
         ui.painter(),
-        shuf_rect,
+        shuf_draw_rect,
         CornerRadius::same(18),
         shuf_focused,
     );
-    ui.painter().text(
-        shuf_rect.center(),
-        Align2::CENTER_CENTER,
-        "Перемешать",
-        theme::medium(13.5),
+    theme::paint_icon(
+        ui,
+        Icon::Shuffle,
+        shuf_draw_rect,
+        17.0,
         if state.shuffle {
             TV_FOCUS_GREEN
         } else {
@@ -5591,14 +5792,16 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
     ui.painter()
         .rect_filled(detail_rect, CornerRadius::same(14), palette.surface);
 
-    let play_state = if state.is_playing {
-        "Воспроизведение"
-    } else {
-        "Пауза"
-    };
-    let shuffle_state = if state.shuffle { "Вкл" } else { "Выкл" };
-    let repeat_state = if state.repeat { "Вкл" } else { "Выкл" };
-
+    if state.settings_category == 0 {
+        render_settings_playback_panel(
+            ui,
+            palette,
+            state,
+            detail_rect,
+            !state.player_open && state.settings_playback_focused,
+        );
+        return;
+    }
     if state.settings_category == 3 {
         render_account_auth_panel(ui, palette, state, detail_rect);
         return;
@@ -5651,11 +5854,14 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
             ("Приложение", "Spotifast 0.18.0"),
             ("Платформа", "LG webOS 3.5"),
         ],
-        _ => vec![
-            ("Статус", play_state),
-            ("Перемешивание", shuffle_state),
-            ("Повтор", repeat_state),
-        ],
+        _ => vec![(
+            "Статус",
+            if state.is_playing {
+                "Воспроизведение"
+            } else {
+                "Пауза"
+            },
+        )],
     };
 
     for (idx, (k, v)) in rows.iter().enumerate() {
@@ -5918,120 +6124,231 @@ fn render_account_auth_panel(
     }
 }
 
-fn render_player_queue_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState, rect: Rect) {
+fn paint_playing_eq_bars(painter: &egui::Painter, center: Pos2, playing: bool, color: Color32) {
+    let time = painter.ctx().input(|i| i.time) as f32;
+    if playing {
+        painter.ctx().request_repaint();
+    }
+    let bar_w = 3.0;
+    let gap = 2.5;
+    let total_w = bar_w * 3.0 + gap * 2.0;
+    let left = center.x - total_w * 0.5;
+    let base_y = center.y + 7.0;
+    for b in 0..3 {
+        let h = if playing {
+            let phase = time * (5.2 + b as f32 * 1.4) + b as f32 * 2.1;
+            4.5 + 10.5 * (0.5 + 0.5 * phase.sin())
+        } else {
+            5.0 + (b % 2) as f32 * 3.0
+        };
+        let r = Rect::from_min_max(
+            Pos2::new(left + b as f32 * (bar_w + gap), base_y - h),
+            Pos2::new(left + b as f32 * (bar_w + gap) + bar_w, base_y),
+        );
+        painter.rect_filled(r, CornerRadius::same(1), color);
+    }
+}
+
+fn render_player_queue_panel(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &mut TvUiState,
+    fallback_cover: &TextureHandle,
+    rect: Rect,
+) {
     let focused_panel = state.focus == TvFocusId::PlayerPanel;
+    // Translucent glass card harmonizing with the shared cover-color backdrop.
     ui.painter().rect_filled(
         rect,
-        CornerRadius::same(16),
-        Color32::from_rgba_unmultiplied(18, 22, 28, 210),
+        CornerRadius::same(20),
+        Color32::from_rgba_unmultiplied(12, 16, 22, 178),
     );
-    paint_focus_ring(ui.painter(), rect, CornerRadius::same(16), focused_panel);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(20),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+        egui::StrokeKind::Inside,
+    );
+    paint_focus_ring(ui.painter(), rect, CornerRadius::same(20), focused_panel);
 
-    let inner = rect.shrink(20.0);
+    let inner = rect.shrink(22.0);
     ui.painter().text(
         inner.min,
         Align2::LEFT_TOP,
-        "Очередь воспроизведения",
-        theme::bold(20.0),
-        palette.text,
+        "Очередь",
+        theme::bold(24.0),
+        Color32::WHITE,
+    );
+
+    // Status pills (Shuffle / Repeat / Count) in top-right header.
+    let total_count = if state.is_live_active() {
+        state.live.queue_tracks.len()
+    } else {
+        SAMPLE_TRACKS.len()
+    };
+    let mut pill_right = inner.right();
+    let pill_y = inner.top() + 2.0;
+    let count_text = format!("{total_count} треков");
+    let count_w = 88.0;
+    let count_rect = Rect::from_min_size(
+        Pos2::new(pill_right - count_w, pill_y),
+        Vec2::new(count_w, 26.0),
+    );
+    ui.painter().rect_filled(
+        count_rect,
+        CornerRadius::same(13),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
     );
     ui.painter().text(
-        Pos2::new(inner.right(), inner.top() + 4.0),
-        Align2::RIGHT_TOP,
-        "↑↓ выбор · OK играть · Назад",
-        theme::regular(12.0),
-        palette.secondary,
+        count_rect.center(),
+        Align2::CENTER_CENTER,
+        count_text,
+        theme::medium(11.5),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 200),
     );
+    pill_right = count_rect.left() - 8.0;
 
-    let list_top = inner.top() + 40.0;
-    let row_h = 44.0;
-    let max_rows = ((inner.bottom() - list_top) / row_h).floor().max(1.0) as usize;
+    if state.repeat_mode != RepeatMode::Off {
+        let rep_label = match state.repeat_mode {
+            RepeatMode::Track => "Повтор 1",
+            RepeatMode::Context => "Повтор",
+            RepeatMode::Off => "",
+        };
+        let rep_w = 78.0;
+        let rep_rect = Rect::from_min_size(
+            Pos2::new(pill_right - rep_w, pill_y),
+            Vec2::new(rep_w, 26.0),
+        );
+        ui.painter().rect_filled(
+            rep_rect,
+            CornerRadius::same(13),
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 42),
+        );
+        ui.painter().text(
+            rep_rect.center(),
+            Align2::CENTER_CENTER,
+            rep_label,
+            theme::semibold(11.5),
+            TV_FOCUS_GREEN,
+        );
+        pill_right = rep_rect.left() - 8.0;
+    }
+    if state.shuffle {
+        let sh_w = 96.0;
+        let sh_rect =
+            Rect::from_min_size(Pos2::new(pill_right - sh_w, pill_y), Vec2::new(sh_w, 26.0));
+        ui.painter().rect_filled(
+            sh_rect,
+            CornerRadius::same(13),
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 42),
+        );
+        ui.painter().text(
+            sh_rect.center(),
+            Align2::CENTER_CENTER,
+            "Вперемешку",
+            theme::semibold(11.5),
+            TV_FOCUS_GREEN,
+        );
+    }
+
+    let list_top = inner.top() + 44.0;
+    let footer_h = 22.0;
+    let row_h = 56.0;
+    let max_rows = ((inner.bottom() - footer_h - list_top) / row_h)
+        .floor()
+        .max(1.0) as usize;
 
     if state.is_live_active() && !state.live.queue_tracks.is_empty() {
-        let total = state.live.queue_tracks.len();
+        let queue_tracks = std::sync::Arc::clone(&state.live.queue_tracks);
+        let total = queue_tracks.len();
         let cursor = state.queue_cursor.min(total - 1);
         let start = cursor
             .saturating_sub(max_rows / 2)
             .min(total.saturating_sub(max_rows));
-        let playing_uri = state
-            .live
-            .now_playing
-            .as_ref()
-            .and_then(|n| n.uri.as_deref());
-        for (i, tr) in state
-            .live
-            .queue_tracks
-            .iter()
-            .skip(start)
-            .take(max_rows)
-            .enumerate()
-        {
+        let playing_uri = state.live.now_playing.as_ref().and_then(|n| n.uri.clone());
+        let is_playing_now = state.is_playing;
+
+        for (i, tr) in queue_tracks.iter().skip(start).take(max_rows).enumerate() {
             let abs_idx = start + i;
             let row_rect = Rect::from_min_size(
                 Pos2::new(inner.left(), list_top + i as f32 * row_h),
-                Vec2::new(inner.width(), row_h - 4.0),
+                Vec2::new(inner.width(), row_h - 6.0),
             );
             let is_cur = focused_panel && abs_idx == cursor;
-            let is_playing = playing_uri.is_some_and(|u| u == tr.uri);
-            if is_cur || is_playing {
-                ui.painter().rect_filled(
-                    row_rect,
-                    CornerRadius::same(8),
-                    if is_cur {
-                        Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 48)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
-                    },
+            let is_playing = playing_uri.as_deref().is_some_and(|u| u == tr.uri);
+            let cur_t = ui.ctx().animate_bool_with_time(
+                egui::Id::unique(("queue-row", abs_idx)),
+                is_cur,
+                0.14,
+            );
+            let draw_rect = row_rect.expand(1.5 * cur_t);
+            if cur_t > 0.01 || is_playing {
+                let bg = if cur_t > 0.01 {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 + 26.0 * cur_t) as u8)
+                } else {
+                    Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 24)
+                };
+                ui.painter()
+                    .rect_filled(draw_rect, CornerRadius::same(12), bg);
+            }
+            paint_focus_ring(ui.painter(), draw_rect, CornerRadius::same(12), is_cur);
+
+            // Track number or animated playing equalizer bars
+            let idx_center = Pos2::new(draw_rect.left() + 18.0, draw_rect.center().y);
+            if is_playing {
+                paint_playing_eq_bars(ui.painter(), idx_center, is_playing_now, TV_FOCUS_GREEN);
+            } else {
+                ui.painter().text(
+                    idx_center,
+                    Align2::CENTER_CENTER,
+                    format!("{}", abs_idx + 1),
+                    theme::medium(13.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 130),
                 );
             }
-            paint_focus_ring(ui.painter(), row_rect, CornerRadius::same(8), is_cur);
+
+            // Cover thumbnail (36x36 rounded)
+            let thumb_rect = Rect::from_center_size(
+                Pos2::new(draw_rect.left() + 56.0, draw_rect.center().y),
+                Vec2::splat(36.0),
+            );
+            let tex_id = state.resolve_cover(tr.image_url.as_deref(), fallback_cover);
+            paint_rounded_cover(ui, thumb_rect, tex_id, 7.0);
+
+            // Title & artist
+            let text_x = thumb_rect.right() + 14.0;
             ui.painter().text(
-                Pos2::new(row_rect.left() + 12.0, row_rect.center().y),
+                Pos2::new(text_x, draw_rect.center().y - 9.0),
                 Align2::LEFT_CENTER,
-                if is_playing {
-                    "♫".to_string()
-                } else {
-                    format!("{}", abs_idx + 1)
-                },
-                theme::medium(13.0),
+                truncate_chars(&tr.title, 32),
+                theme::semibold(15.0),
                 if is_playing {
                     TV_FOCUS_GREEN
                 } else {
-                    palette.secondary
+                    Color32::WHITE
                 },
             );
             ui.painter().text(
-                Pos2::new(row_rect.left() + 44.0, row_rect.center().y - 7.0),
-                Align2::LEFT_CENTER,
-                truncate_chars(&tr.title, 34),
-                theme::semibold(14.0),
-                if is_playing {
-                    TV_FOCUS_GREEN
-                } else {
-                    palette.text
-                },
-            );
-            ui.painter().text(
-                Pos2::new(row_rect.left() + 44.0, row_rect.center().y + 9.0),
+                Pos2::new(text_x, draw_rect.center().y + 10.0),
                 Align2::LEFT_CENTER,
                 truncate_chars(&tr.artist, 34),
-                theme::regular(11.5),
-                palette.secondary,
+                theme::regular(12.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 165),
             );
             ui.painter().text(
-                Pos2::new(row_rect.right() - 12.0, row_rect.center().y),
+                Pos2::new(draw_rect.right() - 14.0, draw_rect.center().y),
                 Align2::RIGHT_CENTER,
                 tr.duration_label(),
                 theme::regular(12.5),
-                palette.secondary,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 150),
             );
         }
     } else if state.is_live_active() {
         ui.painter().text(
-            Pos2::new(inner.left(), list_top + 16.0),
+            Pos2::new(inner.left(), list_top + 18.0),
             Align2::LEFT_TOP,
             "Очередь пуста. Выберите трек из плейлиста или медиатеки.",
-            theme::regular(14.5),
+            theme::regular(15.0),
             palette.secondary,
         );
     } else {
@@ -6039,38 +6356,56 @@ fn render_player_queue_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiS
         for (i, tr) in SAMPLE_TRACKS.iter().take(max_rows).enumerate() {
             let row_rect = Rect::from_min_size(
                 Pos2::new(inner.left(), list_top + i as f32 * row_h),
-                Vec2::new(inner.width(), row_h - 4.0),
+                Vec2::new(inner.width(), row_h - 6.0),
             );
             let is_cur = focused_panel && i == cursor;
             let is_playing = i == state.current_track_idx % SAMPLE_TRACKS.len();
             if is_cur || is_playing {
                 ui.painter().rect_filled(
                     row_rect,
-                    CornerRadius::same(8),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                    CornerRadius::same(12),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if is_cur { 34 } else { 18 }),
                 );
             }
-            paint_focus_ring(ui.painter(), row_rect, CornerRadius::same(8), is_cur);
-            ui.painter().text(
-                Pos2::new(row_rect.left() + 12.0, row_rect.center().y),
-                Align2::LEFT_CENTER,
-                format!("{}", i + 1),
-                theme::medium(13.0),
-                palette.secondary,
+            paint_focus_ring(ui.painter(), row_rect, CornerRadius::same(12), is_cur);
+            let idx_center = Pos2::new(row_rect.left() + 18.0, row_rect.center().y);
+            if is_playing {
+                paint_playing_eq_bars(ui.painter(), idx_center, state.is_playing, TV_FOCUS_GREEN);
+            } else {
+                ui.painter().text(
+                    idx_center,
+                    Align2::CENTER_CENTER,
+                    format!("{}", i + 1),
+                    theme::medium(13.0),
+                    palette.secondary,
+                );
+            }
+            let thumb_rect = Rect::from_center_size(
+                Pos2::new(row_rect.left() + 56.0, row_rect.center().y),
+                Vec2::splat(36.0),
             );
+            paint_rounded_cover(ui, thumb_rect, fallback_cover.id(), 7.0);
+            let text_x = thumb_rect.right() + 14.0;
             ui.painter().text(
-                Pos2::new(row_rect.left() + 44.0, row_rect.center().y),
+                Pos2::new(text_x, row_rect.center().y - 9.0),
                 Align2::LEFT_CENTER,
-                format!("{} — {}", tr.title, tr.artist),
-                theme::semibold(14.0),
+                tr.title,
+                theme::semibold(15.0),
                 if is_playing {
                     TV_FOCUS_GREEN
                 } else {
-                    palette.text
+                    Color32::WHITE
                 },
             );
             ui.painter().text(
-                Pos2::new(row_rect.right() - 12.0, row_rect.center().y),
+                Pos2::new(text_x, row_rect.center().y + 10.0),
+                Align2::LEFT_CENTER,
+                tr.artist,
+                theme::regular(12.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 165),
+            );
+            ui.painter().text(
+                Pos2::new(row_rect.right() - 14.0, row_rect.center().y),
                 Align2::RIGHT_CENTER,
                 format_mm_ss(tr.duration_secs),
                 theme::regular(12.5),
@@ -6078,6 +6413,14 @@ fn render_player_queue_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiS
             );
         }
     }
+
+    ui.painter().text(
+        Pos2::new(inner.left(), inner.bottom() - 2.0),
+        Align2::LEFT_BOTTOM,
+        "↑↓ выбор  ·  OK воспроизвести  ·  Назад",
+        theme::regular(12.0),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 125),
+    );
 }
 
 /// Exact upstream Spotifast fullscreen lyrics constants (`src/ui/lyrics.rs`).
@@ -6468,15 +6811,18 @@ fn render_fullscreen_spotifast_lyrics(
     let lines = state.live.lyrics.lines.clone();
     let mut seek_to_ms: Option<u32> = None;
 
-    // Smooth lag-free auto-scroll for unsynced lyrics: advance scroll offset directly
-    // instead of restarting egui's 450 ms scroll animation every frame.
+    // Byte-for-byte upstream Spotifast unsynced lyrics auto-scroll (upstream/src/ui/lyrics.rs:1130-1143):
+    // body_h = content_h - UNSYNCED_END_ROOM (60.0), y = body_h * fraction scrolled with Align::Center,
+    // which naturally produces the exact intro delay (while y < viewport.height()/2),
+    // exact linear reading speed (body_h / duration_ms), and exact end-stop.
     let unsynced_auto = following && !synced && dur_ms > 0;
     if unsynced_auto {
+        let body_h = (state.lyrics_unsynced_content_h - LYRICS_UNSYNCED_END_ROOM).max(0.0);
         let max_scroll = (state.lyrics_unsynced_content_h - viewport.height()).max(0.0);
         let fraction = (f64::from(pos_ms) / f64::from(dur_ms)).clamp(0.0, 1.0) as f32;
-        let target_y = max_scroll * fraction;
+        let target_y = (body_h * fraction - viewport.height() * 0.5).clamp(0.0, max_scroll);
         let dt = content.ctx().input(|i| i.stable_dt).clamp(0.004, 0.1);
-        let alpha = (dt * 4.5).clamp(0.0, 1.0);
+        let alpha = (dt * 6.0).clamp(0.0, 1.0);
         state.lyrics_unsynced_scroll_y += (target_y - state.lyrics_unsynced_scroll_y) * alpha;
     }
 
@@ -6508,7 +6854,7 @@ fn render_fullscreen_spotifast_lyrics(
         let padding = if synced {
             (viewport.height() * LYRICS_SUNG_LINE_AT - size).max(12.0)
         } else {
-            16.0
+            12.0
         };
         ui.add_space(padding);
         let mut sung_center = None;
@@ -6795,6 +7141,261 @@ fn render_sleep_mode_panel(
     }
 }
 
+fn render_settings_playback_panel(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &TvUiState,
+    rect: Rect,
+    panel_focused: bool,
+) {
+    let inner = rect.shrink(24.0);
+    ui.painter().text(
+        inner.min,
+        Align2::LEFT_TOP,
+        "Воспроизведение",
+        theme::bold(22.0),
+        palette.text,
+    );
+    ui.painter().text(
+        Pos2::new(inner.left(), inner.top() + 30.0),
+        Align2::LEFT_TOP,
+        "Перемешивание, режим повтора и длительность кроссфейда между треками",
+        theme::regular(13.5),
+        palette.secondary,
+    );
+
+    let repeat_label = match state.repeat_mode {
+        RepeatMode::Off => "Выкл",
+        RepeatMode::Context => "Плейлист",
+        RepeatMode::Track => "Один трек (1)",
+    };
+    let crossfade_label = if state.crossfade_ms == 0 {
+        "Выкл".to_string()
+    } else {
+        format!("{} с", state.crossfade_ms / 1000)
+    };
+    let rows: [(&str, &str, String, bool); 3] = [
+        (
+            "Перемешивание",
+            "Случайный порядок треков в очереди",
+            if state.shuffle { "Вкл" } else { "Выкл" }.to_string(),
+            state.shuffle,
+        ),
+        (
+            "Повтор",
+            "Выкл · Плейлист · Один трек",
+            repeat_label.to_string(),
+            state.repeat_mode != RepeatMode::Off,
+        ),
+        (
+            "Плавный переход (кроссфейд)",
+            "← / → или OK: Выкл, 2, 4, 6, 8, 10, 12 с",
+            crossfade_label,
+            state.crossfade_ms > 0,
+        ),
+    ];
+
+    let row_top = inner.top() + 72.0;
+    let row_h = 68.0;
+    for (idx, (title, sub, val, active)) in rows.iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(inner.left(), row_top + idx as f32 * (row_h + 12.0)),
+            Vec2::new(inner.width(), row_h),
+        );
+        let focused = panel_focused && state.playback_focus_idx == idx;
+        ui.painter().rect_filled(
+            r,
+            CornerRadius::same(12),
+            if focused {
+                palette.surface_active
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+            },
+        );
+        paint_focus_ring(ui.painter(), r, CornerRadius::same(12), focused);
+        ui.painter().text(
+            Pos2::new(r.left() + 18.0, r.center().y - 10.0),
+            Align2::LEFT_CENTER,
+            *title,
+            theme::semibold(15.5),
+            palette.text,
+        );
+        ui.painter().text(
+            Pos2::new(r.left() + 18.0, r.center().y + 11.0),
+            Align2::LEFT_CENTER,
+            *sub,
+            theme::regular(12.0),
+            palette.secondary,
+        );
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(r.right() - 156.0, r.center().y - 16.0),
+            Vec2::new(138.0, 32.0),
+        );
+        ui.painter().rect_filled(
+            pill_rect,
+            CornerRadius::same(16),
+            if *active {
+                Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 42)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+            },
+        );
+        ui.painter().text(
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            val,
+            theme::semibold(13.5),
+            if *active {
+                TV_FOCUS_GREEN
+            } else {
+                palette.text
+            },
+        );
+    }
+
+    ui.painter().text(
+        Pos2::new(inner.left(), inner.bottom() - 4.0),
+        Align2::LEFT_BOTTOM,
+        if panel_focused {
+            "↑↓ выбор · ←/→ или OK изменить · Назад к категориям"
+        } else {
+            "Нажмите OK или → для настройки воспроизведения"
+        },
+        theme::regular(12.5),
+        palette.secondary,
+    );
+}
+
+fn paint_up_next_droplet(
+    ui: &mut egui::Ui,
+    state: &mut TvUiState,
+    fallback_cover: &TextureHandle,
+    next_track: &LiveTrackItem,
+    sheet_rect: Rect,
+    remaining_ms: u32,
+    chrome_alpha: f32,
+) {
+    // Final countdown animation window (last 10 seconds before the next track starts).
+    const COUNTDOWN_WINDOW_MS: f32 = 10_000.0;
+    let countdown_frac = (1.0 - (remaining_ms as f32 / COUNTDOWN_WINDOW_MS)).clamp(0.0, 1.0);
+    let in_countdown = remaining_ms > 0 && remaining_ms <= COUNTDOWN_WINDOW_MS as u32;
+
+    // Visible when chrome is shown OR during the final countdown seconds (even in idle mode).
+    let alpha = if in_countdown {
+        chrome_alpha.max((countdown_frac * 2.5).clamp(0.0, 1.0))
+    } else {
+        chrome_alpha
+    };
+    if alpha <= 0.02 {
+        return;
+    }
+
+    let droplet_w = 248.0;
+    let droplet_h = 52.0;
+    let droplet_rect = Rect::from_min_size(
+        Pos2::new(
+            sheet_rect.right() - 72.0 - droplet_w,
+            sheet_rect.top() + 26.0,
+        ),
+        Vec2::new(droplet_w, droplet_h),
+    );
+
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(droplet_rect.expand(14.0)));
+    child.multiply_opacity(alpha);
+
+    let time = child.ctx().input(|i| i.time) as f32;
+    if in_countdown {
+        child.ctx().request_repaint();
+    }
+
+    // Soft glass droplet pill (strictly cover + title ONLY, no labels or artist).
+    child.painter().rect_filled(
+        droplet_rect,
+        CornerRadius::same(26),
+        Color32::from_rgba_unmultiplied(14, 18, 24, 188),
+    );
+    child.painter().rect_stroke(
+        droplet_rect,
+        CornerRadius::same(26),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+        egui::StrokeKind::Inside,
+    );
+
+    // Animated glowing orbital progress border around the droplet in the final few seconds.
+    if in_countdown {
+        let pulse = 0.72 + 0.28 * (time * 5.0).sin();
+        let glow_alpha = (110.0 * countdown_frac * pulse) as u8;
+        child.painter().rect_stroke(
+            droplet_rect.expand(3.0),
+            CornerRadius::same(29),
+            Stroke::new(
+                4.5,
+                Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, glow_alpha),
+            ),
+            egui::StrokeKind::Outside,
+        );
+
+        // Trace rounded-pill perimeter points for the animated progress sweep + glowing comet head.
+        let r = droplet_h * 0.5;
+        let straight = (droplet_w - droplet_h).max(0.0);
+        let arc_len = std::f32::consts::PI * r;
+        let perim = 2.0 * straight + 2.0 * arc_len;
+        let point_at = |s_in: f32| -> Pos2 {
+            let s = s_in.rem_euclid(perim);
+            let left_cx = droplet_rect.left() + r;
+            let right_cx = droplet_rect.right() - r;
+            let cy = droplet_rect.center().y;
+            if s < straight {
+                Pos2::new(left_cx + s, droplet_rect.top())
+            } else if s < straight + arc_len {
+                let a = -std::f32::consts::FRAC_PI_2 + (s - straight) / r;
+                Pos2::new(right_cx + r * a.cos(), cy + r * a.sin())
+            } else if s < 2.0 * straight + arc_len {
+                Pos2::new(right_cx - (s - straight - arc_len), droplet_rect.bottom())
+            } else {
+                let a = std::f32::consts::FRAC_PI_2 + (s - 2.0 * straight - arc_len) / r;
+                Pos2::new(left_cx + r * a.cos(), cy + r * a.sin())
+            }
+        };
+
+        let samples = 64usize;
+        let sweep_len = perim * countdown_frac;
+        let mut pts = Vec::with_capacity(samples + 1);
+        for k in 0..=samples {
+            let frac = k as f32 / samples as f32;
+            pts.push(point_at(sweep_len * frac));
+        }
+        if pts.len() >= 2 {
+            child.painter().add(egui::Shape::line(
+                pts,
+                Stroke::new(2.6, Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 235)),
+            ));
+        }
+        let head = point_at(sweep_len);
+        child.painter().circle_filled(
+            head,
+            5.5,
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, (150.0 * pulse) as u8),
+        );
+        child.painter().circle_filled(head, 2.8, Color32::WHITE);
+    }
+
+    // Cover thumbnail (36x36 rounded) + Title ONLY.
+    let thumb_rect = Rect::from_center_size(
+        Pos2::new(droplet_rect.left() + 26.0, droplet_rect.center().y),
+        Vec2::splat(36.0),
+    );
+    let tex_id = state.resolve_cover(next_track.image_url.as_deref(), fallback_cover);
+    paint_rounded_cover(&mut child, thumb_rect, tex_id, 18.0);
+    child.painter().text(
+        Pos2::new(thumb_rect.right() + 12.0, droplet_rect.center().y),
+        Align2::LEFT_CENTER,
+        truncate_chars(&next_track.title, 20),
+        theme::semibold(14.5),
+        Color32::WHITE,
+    );
+}
+
 fn render_settings_eq_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState, rect: Rect) {
     let focused_panel = !state.player_open && state.settings_eq_focused;
     ui.painter().rect_filled(
@@ -6963,10 +7564,29 @@ fn render_player_sheet(
         .as_ref()
         .and_then(|n| n.image_url.clone());
     let player_tex = state.resolve_cover_hq(np_img.as_deref(), cover);
-    let cover_colors = np_img
+    let target_colors = np_img
         .as_deref()
         .and_then(|u| state.live_cover_colors.get(u).copied())
         .unwrap_or_else(|| fallback_cover_gradient_from_accent(track.accent_rgb));
+    let dt_bg = ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.1);
+    let lerp_t = (dt_bg * 3.8).clamp(0.0, 1.0);
+    let mut bg_moving = false;
+    let mut cover_colors = [[0u8; 3]; 2];
+    for c in 0..2 {
+        for ch in 0..3 {
+            let tgt = f32::from(target_colors[c][ch]);
+            let cur = state.backdrop_colors_current[c][ch];
+            if (tgt - cur).abs() > 0.6 {
+                bg_moving = true;
+            }
+            let next = cur + (tgt - cur) * lerp_t;
+            state.backdrop_colors_current[c][ch] = next;
+            cover_colors[c][ch] = next.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    if bg_moving {
+        ui.ctx().request_repaint();
+    }
     paint_cover_gradient_backdrop(ui.painter(), sheet_rect, cover_colors);
 
     // Smoothly fade out non-essential UI chrome after 15 seconds of inactivity.
@@ -7037,7 +7657,7 @@ fn render_player_sheet(
             Pos2::new(inner.right(), main_bottom - 10.0),
         );
         if state.queue_open {
-            render_player_queue_panel(ui, palette, state, panel_rect);
+            render_player_queue_panel(ui, palette, state, cover, panel_rect);
         } else if state.sleep_open {
             render_sleep_mode_panel(
                 ui,
@@ -7047,8 +7667,19 @@ fn render_player_sheet(
                 state.focus == TvFocusId::PlayerPanel,
             );
         } else {
-            let content_h = 252.0;
+            // When idle (chrome_alpha -> 0.0), hide transport & bottom bar and smoothly
+            // vertically center the title + artist/album + timeline block relative to the cover.
+            let idle_t = 1.0 - chrome_alpha;
+            let active_content_h = 252.0;
+            let idle_content_h = 166.0;
+            let content_h = active_content_h + (idle_content_h - active_content_h) * idle_t;
             let right_top = cover_center.y - content_h * 0.5;
+
+            let now_time = ui.ctx().input(|i| i.time);
+            let (interp_pos_ms, interp_dur_ms) = state.interpolated_player_pos_ms(now_time);
+            if state.is_playing && state.player_open {
+                ui.ctx().request_repaint();
+            }
 
             let (p_title, p_sub, p_dur_secs, p_hint) = if let Some(ref np) = state.live.now_playing
             {
@@ -7092,19 +7723,21 @@ fn render_player_sheet(
                 theme::regular(22.0),
                 palette.secondary,
             );
-            if let Some(hint) = p_hint {
+            if let Some(hint) = p_hint
+                && chrome_alpha > 0.05
+            {
                 ui.painter().text(
                     Pos2::new(right_left, right_top + 88.0),
                     Align2::LEFT_TOP,
                     truncate_chars(&hint, 54),
                     theme::medium(13.5),
-                    TV_FOCUS_GREEN,
+                    TV_FOCUS_GREEN.gamma_multiply(chrome_alpha),
                 );
             }
 
-            // Row 0: SeekBar.
-            let seek_y = right_top + 124.0;
-            let seek_focused = state.focus == TvFocusId::PlayerSeekBar;
+            // Row 0: SeekBar — smoothly slides into exact visual balance when idle.
+            let seek_y = right_top + 124.0 + 18.0 * idle_t;
+            let seek_focused = state.focus == TvFocusId::PlayerSeekBar && chrome_alpha > 0.05;
             let bar_rect =
                 Rect::from_min_size(Pos2::new(right_left, seek_y), Vec2::new(right_w, 6.0));
             ui.painter().rect_filled(
@@ -7112,7 +7745,7 @@ fn render_player_sheet(
                 CornerRadius::same(3),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 42),
             );
-            let frac = (state.progress_secs as f32 / p_dur_secs.max(1) as f32).clamp(0.0, 1.0);
+            let frac = (interp_pos_ms as f32 / interp_dur_ms.max(1) as f32).clamp(0.0, 1.0);
             let fill_rect = Rect::from_min_size(
                 bar_rect.min,
                 Vec2::new(bar_rect.width() * frac, bar_rect.height()),
@@ -7122,25 +7755,25 @@ fn render_player_sheet(
             let knob_center = Pos2::new(fill_rect.right(), bar_rect.center().y);
             ui.painter().circle_filled(
                 knob_center,
-                if seek_focused { 12.0 } else { 9.0 },
+                if seek_focused { 12.0 } else { 8.5 },
                 Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 95),
             );
             ui.painter().circle_filled(
                 knob_center,
-                if seek_focused { 7.5 } else { 5.5 },
+                if seek_focused { 7.5 } else { 5.2 },
                 Color32::WHITE,
             );
             paint_focus_ring(
                 ui.painter(),
                 bar_rect.expand2(Vec2::new(6.0, 9.0)),
                 CornerRadius::same(10),
-                seek_focused && chrome_alpha > 0.05,
+                seek_focused,
             );
 
             ui.painter().text(
                 Pos2::new(bar_rect.left(), bar_rect.bottom() + 10.0),
                 Align2::LEFT_TOP,
-                format_mm_ss(state.progress_secs),
+                format_mm_ss(interp_pos_ms / 1000),
                 theme::medium(13.5),
                 palette.secondary,
             );
@@ -7152,60 +7785,100 @@ fn render_player_sheet(
                 palette.secondary,
             );
 
-            // Row 1: Transport controls below SeekBar, centered in right column.
-            let row1_y = bar_rect.bottom() + 78.0;
-            let transport = [
-                (
-                    TvFocusId::PlayerShuffle,
-                    Icon::Shuffle,
-                    state.shuffle,
-                    false,
-                ),
-                (TvFocusId::PlayerPrev, Icon::SkipBackFilled, false, false),
-                (
-                    TvFocusId::PlayerPlayPause,
-                    if state.is_playing {
-                        Icon::PauseFilled
-                    } else {
-                        Icon::PlayFilled
-                    },
-                    true,
-                    true,
-                ),
-                (TvFocusId::PlayerNext, Icon::SkipForwardFilled, false, false),
-                (TvFocusId::PlayerRepeat, Icon::Repeat, state.repeat, false),
-            ];
-            let spacing1 = 84.0;
-            let transport_center_x = right_left + right_w * 0.5;
-            let start_x1 = transport_center_x - spacing1 * 2.0;
-            for (idx, (id, icon, active, is_primary)) in transport.iter().enumerate() {
-                let center = Pos2::new(start_x1 + idx as f32 * spacing1, row1_y);
-                let focused = state.focus == *id;
-                let radius = if *is_primary { 34.0 } else { 24.0 };
-                let rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
-                let fill = if *is_primary {
-                    TV_FOCUS_GREEN
-                } else if focused {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 46)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-                };
-                ui.painter().circle_filled(center, radius, fill);
-                paint_focus_ring(
-                    ui.painter(),
-                    rect,
-                    CornerRadius::same(radius as u8),
-                    focused && chrome_alpha > 0.05,
+            // Row 1: Transport controls below SeekBar — smoothly hidden when idle.
+            if chrome_alpha > 0.01 {
+                let row1_y = bar_rect.bottom() + 78.0;
+                let transport = [
+                    (
+                        TvFocusId::PlayerShuffle,
+                        Icon::Shuffle,
+                        state.shuffle,
+                        false,
+                    ),
+                    (TvFocusId::PlayerPrev, Icon::SkipBackFilled, false, false),
+                    (
+                        TvFocusId::PlayerPlayPause,
+                        if state.is_playing {
+                            Icon::PauseFilled
+                        } else {
+                            Icon::PlayFilled
+                        },
+                        true,
+                        true,
+                    ),
+                    (TvFocusId::PlayerNext, Icon::SkipForwardFilled, false, false),
+                    (
+                        TvFocusId::PlayerRepeat,
+                        Icon::Repeat,
+                        state.repeat_mode != RepeatMode::Off,
+                        false,
+                    ),
+                ];
+                let spacing1 = 84.0;
+                let transport_center_x = right_left + right_w * 0.5;
+                let start_x1 = transport_center_x - spacing1 * 2.0;
+                let transport_zone = Rect::from_min_max(
+                    Pos2::new(start_x1 - 52.0, row1_y - 52.0),
+                    Pos2::new(start_x1 + spacing1 * 4.0 + 52.0, row1_y + 52.0),
                 );
-                let fg = if *is_primary {
-                    Color32::from_rgb(0x0A, 0x14, 0x0E)
-                } else if *active {
-                    TV_FOCUS_GREEN
-                } else {
-                    palette.text
-                };
-                let icon_size = if *is_primary { 28.0 } else { 20.0 };
-                theme::paint_icon(ui, *icon, rect, icon_size, fg);
+                let mut tr_ui = ui.new_child(egui::UiBuilder::new().max_rect(transport_zone));
+                tr_ui.multiply_opacity(chrome_alpha);
+
+                for (idx, (id, icon, active, is_primary)) in transport.iter().enumerate() {
+                    let center = Pos2::new(start_x1 + idx as f32 * spacing1, row1_y);
+                    let focused = state.focus == *id;
+                    let ft = tr_ui.ctx().animate_bool_with_time(
+                        egui::Id::unique(("tv-transport-btn", idx)),
+                        focused,
+                        0.15,
+                    );
+                    let press_scale = if focused {
+                        1.0 - 0.08 * state.press_pulse
+                    } else {
+                        1.0
+                    };
+                    let base_radius = if *is_primary { 34.0 } else { 24.0 };
+                    let radius = base_radius * (1.0 + 0.08 * ft) * press_scale;
+                    let rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
+                    let fill = if *is_primary {
+                        TV_FOCUS_GREEN
+                    } else if focused {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 48)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                    };
+                    tr_ui.painter().circle_filled(center, radius, fill);
+                    paint_focus_ring(
+                        tr_ui.painter(),
+                        rect,
+                        CornerRadius::same(radius.round() as u8),
+                        focused && chrome_alpha > 0.05,
+                    );
+                    let fg = if *is_primary {
+                        Color32::from_rgb(0x0A, 0x14, 0x0E)
+                    } else if *active {
+                        TV_FOCUS_GREEN
+                    } else {
+                        palette.text
+                    };
+                    let icon_size = if *is_primary { 28.0 } else { 20.0 };
+                    theme::paint_icon(&tr_ui, *icon, rect, icon_size, fg);
+
+                    // Repeat One badge ("1") when RepeatMode::Track is active.
+                    if *id == TvFocusId::PlayerRepeat && state.repeat_mode == RepeatMode::Track {
+                        let badge_center = Pos2::new(center.x + 13.0, center.y - 12.0);
+                        tr_ui
+                            .painter()
+                            .circle_filled(badge_center, 7.5, TV_FOCUS_GREEN);
+                        tr_ui.painter().text(
+                            badge_center,
+                            Align2::CENTER_CENTER,
+                            "1",
+                            theme::bold(9.5),
+                            Color32::from_rgb(0x0A, 0x14, 0x0E),
+                        );
+                    }
+                }
             }
         } // end normal right-column transport
     } // end non-lyrics player view
@@ -7313,6 +7986,26 @@ fn render_player_sheet(
                 fg,
             );
         }
+    }
+
+    // Top-right Up-Next droplet (cover + title ONLY + animated countdown ring in final seconds).
+    if !state.sleep_screen_blanked
+        && !state.queue_open
+        && !state.sleep_open
+        && let Some(next_tr) = state.up_next_track()
+    {
+        let now_t = ui.ctx().input(|i| i.time);
+        let (p_ms, d_ms) = state.interpolated_player_pos_ms(now_t);
+        let remaining_ms = d_ms.saturating_sub(p_ms);
+        paint_up_next_droplet(
+            ui,
+            state,
+            cover,
+            &next_tr,
+            sheet_rect,
+            remaining_ms,
+            chrome_alpha,
+        );
     }
 
     // Pure-black screen blanking overlay for Sleep Mode (fallback when panel backlight API is unavailable).
@@ -7701,5 +8394,73 @@ mod tests {
             c,
             LiveCommand::Search { query } if query == "aа"
         )));
+    }
+
+    #[test]
+    fn repeat_one_shuffle_anchor_idle_skip_and_up_next_work() {
+        let mut s = TvUiState::default();
+        s.live.signed_in = true;
+        s.player_open = true;
+        s.idle_secs = 20.0;
+        s.idle_fade = 1.0;
+
+        // Next and Previous hardware actions must NOT reset idle_secs or wake chrome.
+        s.handle_action(TvAction::Next);
+        assert!(s.idle_secs >= 20.0);
+        s.handle_action(TvAction::Previous);
+        assert!(s.idle_secs >= 20.0);
+
+        // Repeat cycles 3 states: Off -> Context -> Track -> Off.
+        s.focus = TvFocusId::PlayerRepeat;
+        assert_eq!(s.repeat_mode, RepeatMode::Off);
+        s.handle_action(TvAction::Select);
+        assert_eq!(s.repeat_mode, RepeatMode::Context);
+        s.handle_action(TvAction::Select);
+        assert_eq!(s.repeat_mode, RepeatMode::Track);
+        s.handle_action(TvAction::Select);
+        assert_eq!(s.repeat_mode, RepeatMode::Off);
+
+        // Picking a specific track while shuffle is ON sends pick_random_first: false.
+        s.shuffle = true;
+        s.live.active_tracks = std::sync::Arc::new(vec![
+            LiveTrackItem {
+                uri: "spotify:track:a".into(),
+                title: "A".into(),
+                artist: "Art".into(),
+                album: "Alb".into(),
+                duration_ms: 180_000,
+                image_url: None,
+            },
+            LiveTrackItem {
+                uri: "spotify:track:b".into(),
+                title: "B".into(),
+                artist: "Art".into(),
+                album: "Alb".into(),
+                duration_ms: 180_000,
+                image_url: None,
+            },
+        ]);
+        s.pending_live_commands.clear();
+        s.play_live_track_at(1);
+        assert!(s.pending_live_commands.iter().any(|c| matches!(
+            c,
+            LiveCommand::PlayTracks {
+                start_index: 1,
+                shuffle: true,
+                pick_random_first: false,
+                ..
+            }
+        )));
+
+        // Up-Next respects queue order and hides on RepeatMode::Track.
+        s.live.queue_tracks = std::sync::Arc::clone(&s.live.active_tracks);
+        s.live.queue_index = 0;
+        s.repeat_mode = RepeatMode::Off;
+        assert_eq!(
+            s.up_next_track().map(|t| t.uri),
+            Some("spotify:track:b".to_string())
+        );
+        s.repeat_mode = RepeatMode::Track;
+        assert!(s.up_next_track().is_none());
     }
 }

@@ -86,11 +86,24 @@ const GAIN_SCALE: u32 = 1 << 24;
 /// Default smooth fade-in duration on track transitions (450 ms).
 pub const TRACK_TRANSITION_FADE_IN_MS: u32 = 450;
 
+/// Default equal-power crossfade duration in milliseconds (3 seconds).
+pub const DEFAULT_CROSSFADE_MS: u32 = 3_000;
+
+/// Maximum supported equal-power crossfade duration in milliseconds (12 seconds).
+pub const MAX_CROSSFADE_MS: u32 = 12_000;
+
 /// Global lock-free sleep peak ceiling in fixed-point `0..=GAIN_SCALE` (`0` = disabled).
 static SLEEP_PEAK_CAP_FIXED: AtomicU32 = AtomicU32::new(0);
 
 /// Global lock-free track transition fade-in duration in milliseconds.
 static TRACK_TRANSITION_FADE_MS: AtomicU32 = AtomicU32::new(TRACK_TRANSITION_FADE_IN_MS);
+
+/// Global lock-free equal-power crossfade duration in milliseconds (`0` = disabled).
+static CROSSFADE_MS: AtomicU32 = AtomicU32::new(DEFAULT_CROSSFADE_MS);
+static CROSSFADE_CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
+static CROSSFADE_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
+static CROSSFADE_TAIL_READY: AtomicBool = AtomicBool::new(false);
+static CROSSFADE_HANDOFF_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Enables or disables the real-time sleep peak volume limiter (`ceiling` in `0.05..=1.0`).
 pub fn set_sleep_peak_cap(enabled: bool, ceiling: f32) {
@@ -123,6 +136,44 @@ pub fn set_track_transition_fade_ms(ms: u32) {
 #[must_use]
 pub fn track_transition_fade_ms() -> u32 {
     TRACK_TRANSITION_FADE_MS.load(Ordering::Acquire)
+}
+
+/// Sets the equal-power crossfade duration in milliseconds (`0..=12_000`).
+pub fn set_crossfade_ms(ms: u32) {
+    CROSSFADE_MS.store(ms.min(MAX_CROSSFADE_MS), Ordering::Release);
+}
+
+/// Returns the configured equal-power crossfade duration in milliseconds.
+#[must_use]
+pub fn crossfade_ms() -> u32 {
+    CROSSFADE_MS.load(Ordering::Acquire)
+}
+
+/// Requests `WebOsAudioSink` to capture the remaining tail of the outgoing track
+/// so it can be equal-power crossfaded with the incoming track.
+pub fn begin_crossfade_capture() {
+    CROSSFADE_TAIL_READY.store(false, Ordering::Release);
+    CROSSFADE_HANDOFF_ARMED.store(false, Ordering::Release);
+    CROSSFADE_CAPTURE_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Returns `true` once the outgoing crossfade tail has been captured.
+#[must_use]
+pub fn is_crossfade_tail_ready() -> bool {
+    CROSSFADE_TAIL_READY.load(Ordering::Acquire)
+}
+
+/// Arms crossfade handoff right before loading the next track so `stop()` preserves
+/// the captured outgoing tail and `start()` transitions directly into equal-power mixing.
+pub fn arm_crossfade_handoff() {
+    CROSSFADE_HANDOFF_ARMED.store(true, Ordering::Release);
+}
+
+/// Cancels any active or armed crossfade capture/mix (used on manual seek/pause/stop).
+pub fn cancel_crossfade() {
+    CROSSFADE_TAIL_READY.store(false, Ordering::Release);
+    CROSSFADE_HANDOFF_ARMED.store(false, Ordering::Release);
+    CROSSFADE_CANCEL_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 #[repr(C)]
@@ -2436,6 +2487,13 @@ pub struct WebOsAudioSink {
     volume: Arc<AtomicU32>,
     normalisation_factor: Arc<AtomicU32>,
     volume_ramp: VolumeRamp,
+    crossfade_capture_seen: u64,
+    crossfade_cancel_seen: u64,
+    crossfade_capturing: bool,
+    crossfade_target_samples: usize,
+    crossfade_tail: Vec<f32>,
+    crossfade_mixing: bool,
+    crossfade_mix_pos: usize,
 }
 
 impl WebOsAudioSink {
@@ -2455,6 +2513,13 @@ impl WebOsAudioSink {
             volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             normalisation_factor: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             volume_ramp: VolumeRamp::new(1.0),
+            crossfade_capture_seen: CROSSFADE_CAPTURE_GEN.load(Ordering::Acquire),
+            crossfade_cancel_seen: CROSSFADE_CANCEL_GEN.load(Ordering::Acquire),
+            crossfade_capturing: false,
+            crossfade_target_samples: 0,
+            crossfade_tail: Vec::new(),
+            crossfade_mixing: false,
+            crossfade_mix_pos: 0,
         }
     }
 
@@ -2576,8 +2641,19 @@ impl WebOsAudioSink {
         if let Some(tap) = self.output.tap() {
             tap.clear();
         }
+        self.clear_crossfade_state();
         self.fade.fade_in_at_rate(self.output.output_sample_rate());
         flush_gen
+    }
+
+    fn clear_crossfade_state(&mut self) {
+        self.crossfade_capturing = false;
+        self.crossfade_mixing = false;
+        self.crossfade_mix_pos = 0;
+        self.crossfade_target_samples = 0;
+        self.crossfade_tail.clear();
+        CROSSFADE_TAIL_READY.store(false, Ordering::Release);
+        CROSSFADE_HANDOFF_ARMED.store(false, Ordering::Release);
     }
 
     fn reset_resampler(&mut self) {
@@ -2650,14 +2726,32 @@ impl Sink for WebOsAudioSink {
         if let Err(err) = self.output.reopen_if_needed() {
             log::debug!("webOS audio output not open at start: {err}");
         }
-        let fade_ms = track_transition_fade_ms().max(TRANSPORT_FADE_MS);
-        self.fade
-            .fade_in_ms(self.output.output_sample_rate(), fade_ms);
+        if CROSSFADE_HANDOFF_ARMED.swap(false, Ordering::AcqRel) && !self.crossfade_tail.is_empty()
+        {
+            self.crossfade_capturing = false;
+            self.crossfade_mixing = true;
+            self.crossfade_mix_pos = 0;
+            CROSSFADE_TAIL_READY.store(false, Ordering::Release);
+            // Equal-power sin() curve handles the incoming fade-in cleanly.
+            self.fade = TransportFade::Full;
+        } else {
+            self.clear_crossfade_state();
+            let fade_ms = track_transition_fade_ms().max(TRANSPORT_FADE_MS);
+            self.fade
+                .fade_in_ms(self.output.output_sample_rate(), fade_ms);
+        }
         self.output.acquire_focus();
         Ok(())
     }
 
     fn stop(&mut self) -> SinkResult<()> {
+        if CROSSFADE_HANDOFF_ARMED.load(Ordering::Acquire) && !self.crossfade_tail.is_empty() {
+            // Preserve the captured outgoing tail and live ring buffer across the
+            // brief track load so the next `start()` overlaps seamlessly.
+            self.crossfade_capturing = false;
+            return Ok(());
+        }
+        self.clear_crossfade_state();
         self.output.stop_and_flush();
         // Reset producer fade to Silent so the next `start()` always ramps 0.0 -> 1.0.
         self.fade = TransportFade::Silent;
@@ -2776,7 +2870,70 @@ impl Sink for WebOsAudioSink {
                 .extend_from_slice(&self.output.scratch_in_f32);
         }
 
-        self.fade.apply_stereo(&mut self.output.scratch_f32);
+        // Check crossfade cancel/capture triggers from live_bridge.
+        let cancel_gen = CROSSFADE_CANCEL_GEN.load(Ordering::Acquire);
+        if cancel_gen != self.crossfade_cancel_seen {
+            self.crossfade_cancel_seen = cancel_gen;
+            self.clear_crossfade_state();
+        }
+        let cap_gen = CROSSFADE_CAPTURE_GEN.load(Ordering::Acquire);
+        if cap_gen != self.crossfade_capture_seen {
+            self.crossfade_capture_seen = cap_gen;
+            let cf_ms = crossfade_ms();
+            if cf_ms > 0 {
+                let target_frames = fade_frames_for_rate(self.output.output_sample_rate(), cf_ms);
+                self.crossfade_target_samples = target_frames * WEBOS_CHANNELS;
+                self.crossfade_tail.clear();
+                self.crossfade_tail.reserve(
+                    self.crossfade_target_samples
+                        .min(MAX_CROSSFADE_MS as usize * 96 * 2),
+                );
+                self.crossfade_capturing = true;
+                self.crossfade_mixing = false;
+                self.crossfade_mix_pos = 0;
+                CROSSFADE_TAIL_READY.store(false, Ordering::Release);
+            }
+        }
+
+        if self.crossfade_capturing {
+            let remaining = self
+                .crossfade_target_samples
+                .saturating_sub(self.crossfade_tail.len());
+            let take = remaining.min(self.output.scratch_f32.len());
+            self.crossfade_tail
+                .extend_from_slice(&self.output.scratch_f32[..take]);
+            if self.crossfade_tail.len() >= self.crossfade_target_samples {
+                self.crossfade_capturing = false;
+                CROSSFADE_TAIL_READY.store(true, Ordering::Release);
+            }
+            // Return immediately without waiting for backpressure so librespot
+            // decodes the outgoing tail in ~40-80 ms while the SDL2 ring keeps playing.
+            return Ok(());
+        }
+
+        if self.crossfade_mixing {
+            let total_frames = (self.crossfade_tail.len() / WEBOS_CHANNELS).max(1);
+            for frame in self.output.scratch_f32.as_chunks_mut::<WEBOS_CHANNELS>().0 {
+                if self.crossfade_mix_pos + 1 < self.crossfade_tail.len() {
+                    let frame_idx = self.crossfade_mix_pos / WEBOS_CHANNELS;
+                    let t = (frame_idx as f32 / total_frames as f32).clamp(0.0, 1.0);
+                    let angle = t * std::f32::consts::FRAC_PI_2;
+                    let out_g = angle.cos();
+                    let in_g = angle.sin();
+                    let tail_l = self.crossfade_tail[self.crossfade_mix_pos];
+                    let tail_r = self.crossfade_tail[self.crossfade_mix_pos + 1];
+                    frame[0] = (tail_l * out_g + frame[0] * in_g).clamp(-1.0, 1.0);
+                    frame[1] = (tail_r * out_g + frame[1] * in_g).clamp(-1.0, 1.0);
+                    self.crossfade_mix_pos += WEBOS_CHANNELS;
+                } else {
+                    self.crossfade_mixing = false;
+                    self.crossfade_tail.clear();
+                    break;
+                }
+            }
+        } else {
+            self.fade.apply_stereo(&mut self.output.scratch_f32);
+        }
 
         self.output.scratch_i16.clear();
         if self.output.output_channels == 1 {
@@ -3073,5 +3230,32 @@ mod tests {
         assert_eq!(stopped.ring_buffered_ms, 0);
         assert!(sink.output().ring().is_empty());
         assert_eq!(stopped.flush_generation, 1);
+    }
+
+    #[test]
+    fn equal_power_crossfade_mixes_tail_and_incoming_smoothly() {
+        set_crossfade_ms(200);
+        let eq = eq::SharedEq::new(std::sync::Mutex::new(eq::EqSettings::default()));
+        let mut sink = WebOsAudioSink::with_output(WebOsAudioOutput::headless(), eq);
+        let mut conv = Converter::new(None);
+        sink.start().unwrap();
+
+        // Capture outgoing constant +0.5 signal into crossfade tail.
+        begin_crossfade_capture();
+        let out_pkt = AudioPacket::Samples(vec![0.5_f64; 44_100 * 2]);
+        sink.write(out_pkt, &mut conv).unwrap();
+        assert!(is_crossfade_tail_ready());
+
+        // Arm handoff across stop() -> start() and write incoming -0.5 signal.
+        arm_crossfade_handoff();
+        sink.stop().unwrap();
+        sink.start().unwrap();
+        assert!(sink.crossfade_mixing);
+
+        let in_pkt = AudioPacket::Samples(vec![-0.5_f64; 44_100 * 2]);
+        sink.write(in_pkt, &mut conv).unwrap();
+        assert!(!sink.crossfade_mixing);
+        assert!(sink.output.ring().len() > 0);
+        set_crossfade_ms(DEFAULT_CROSSFADE_MS);
     }
 }
