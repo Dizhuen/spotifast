@@ -623,15 +623,22 @@ impl LocalState {
                 position_ms,
                 ..
             } => {
+                let incoming_uri = track_id.to_uri();
+                let same_or_none = self.track_uri.is_none()
+                    || self.track_uri.as_deref() == Some(incoming_uri.as_str());
                 let mut changed = if self.playback == Playback::Stopped {
                     set_if_changed(&mut self.playback, Playback::Loading)
                 } else {
                     false
                 };
                 changed |= set_if_changed(&mut self.loading, true);
-                changed |= set_if_changed(&mut self.loading_uri, Some(track_id.to_uri()));
-                changed |= set_if_changed(&mut self.position_ms, *position_ms);
-                changed |= set_if_changed(&mut self.position_updated_at, None);
+                changed |= set_if_changed(&mut self.loading_uri, Some(incoming_uri));
+                // Do not overwrite the outgoing track's clock with 0 ms while preloading /
+                // crossfading into a different track; wait for TrackChanged / Playing.
+                if same_or_none {
+                    changed |= set_if_changed(&mut self.position_ms, *position_ms);
+                    changed |= set_if_changed(&mut self.position_updated_at, None);
+                }
                 changed |= set_if_changed(&mut self.last_error, None);
                 changed
             }
@@ -4115,6 +4122,38 @@ mod tests {
         let final_state = engine.state_snapshot();
         assert_eq!(final_state.volume, 54_321);
         assert!(final_state.shuffle);
+    }
+
+    #[test]
+    fn loading_next_track_during_crossfade_does_not_clobber_outgoing_position() {
+        let mut state = LocalState::default();
+        let t0 = Instant::now();
+        let track_a = SpotifyUri::from_uri("spotify:track:4cOdK2wGLETKBW3PvgPWqT").unwrap();
+        let track_b = SpotifyUri::from_uri("spotify:track:0VjIjW4GlUZAMYd2vXMi3b").unwrap();
+
+        state.apply_player_event(
+            &PlayerEvent::Playing {
+                play_request_id: 1,
+                track_id: track_a,
+                position_ms: 195_000,
+            },
+            t0,
+        );
+        assert_eq!(state.position_ms, 195_000);
+        assert!(state.position_updated_at.is_some());
+
+        // Incoming Track B emits Loading(0) before TrackChanged: outgoing Track A's
+        // position_ms and clock must remain intact so the seekbar never snaps to 00:00.
+        state.apply_player_event(
+            &PlayerEvent::Loading {
+                play_request_id: 2,
+                track_id: track_b,
+                position_ms: 0,
+            },
+            t0,
+        );
+        assert_eq!(state.position_ms, 195_000);
+        assert!(state.position_updated_at.is_some());
     }
 
     #[test]

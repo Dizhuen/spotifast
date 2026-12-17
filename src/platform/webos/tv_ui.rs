@@ -445,6 +445,7 @@ pub struct TvUiState {
     pub playback_pos_anchor_ms: u32,
     pub playback_pos_anchor_time: f64,
     pub playback_pos_anchor_uri: Option<String>,
+    pub playback_pos_displayed_ms: u32,
     pub playback_prefs_synced: bool,
     pub is_playing: bool,
     pub shuffle: bool,
@@ -462,6 +463,7 @@ pub struct TvUiState {
     droplet_fade_alpha: f32,
     droplet_last_active_uri: Option<String>,
     droplet_hold_elapsed: f32,
+    droplet_ring_progress: f32,
     pub sleep_open: bool,
     pub sleep_settings: SleepSettings,
     pub sleep_active: bool,
@@ -533,6 +535,7 @@ impl Default for TvUiState {
             playback_pos_anchor_ms: 0,
             playback_pos_anchor_time: 0.0,
             playback_pos_anchor_uri: None,
+            playback_pos_displayed_ms: 0,
             playback_prefs_synced: false,
             is_playing: true,
             shuffle: false,
@@ -550,6 +553,7 @@ impl Default for TvUiState {
             droplet_fade_alpha: 1.0,
             droplet_last_active_uri: None,
             droplet_hold_elapsed: 0.0,
+            droplet_ring_progress: 0.0,
             sleep_open: false,
             sleep_settings: SleepSettings::default(),
             sleep_active: false,
@@ -788,18 +792,41 @@ impl TvUiState {
         if let Some(ref np) = self.live.now_playing {
             let dur_ms = np.duration_ms.max(1_000);
             let uri_changed = self.playback_pos_anchor_uri != np.uri;
-            let base_ms = np.position_ms;
-            if uri_changed || base_ms != self.playback_pos_anchor_ms {
+            let base_ms = np.position_ms.min(dur_ms);
+            if uri_changed {
                 self.playback_pos_anchor_uri = np.uri.clone();
                 self.playback_pos_anchor_ms = base_ms;
                 self.playback_pos_anchor_time = now_time;
+                self.playback_pos_displayed_ms = base_ms;
+            } else if base_ms != self.playback_pos_anchor_ms {
+                // Ignore micro backward jitter (< 800 ms) from async 200 ms bridge polling so the
+                // seekbar knob never twitches backwards; still honor real seeks and pauses.
+                let is_micro_backstep = np.is_playing
+                    && base_ms < self.playback_pos_displayed_ms
+                    && self.playback_pos_displayed_ms - base_ms < 800;
+                if !is_micro_backstep {
+                    self.playback_pos_anchor_ms = base_ms;
+                    self.playback_pos_anchor_time = now_time;
+                }
             }
-            let pos_ms = if np.is_playing {
+            let raw_pos = if np.is_playing {
                 let elapsed = ((now_time - self.playback_pos_anchor_time).max(0.0) * 1000.0) as u32;
-                base_ms.saturating_add(elapsed.min(1_500)).min(dur_ms)
+                self.playback_pos_anchor_ms
+                    .saturating_add(elapsed.min(1_500))
+                    .min(dur_ms)
             } else {
-                base_ms.min(dur_ms)
+                base_ms
             };
+            let pos_ms = if !uri_changed
+                && np.is_playing
+                && raw_pos < self.playback_pos_displayed_ms
+                && self.playback_pos_displayed_ms - raw_pos < 800
+            {
+                self.playback_pos_displayed_ms
+            } else {
+                raw_pos
+            };
+            self.playback_pos_displayed_ms = pos_ms;
             (pos_ms, dur_ms)
         } else {
             let dur_ms = self.current_track().duration_secs.max(1) * 1000;
@@ -942,6 +969,7 @@ impl TvUiState {
                 self.droplet_fade_phase = DropletFadePhase::Idle;
                 self.droplet_fade_alpha = 1.0;
                 self.droplet_hold_elapsed = 0.0;
+                self.droplet_ring_progress = 0.0;
             }
         }
         match self.droplet_fade_phase {
@@ -951,6 +979,7 @@ impl TvUiState {
                     != next_candidate.as_ref().map(|t| t.uri.as_str())
                 {
                     self.droplet_displayed = next_candidate;
+                    self.droplet_ring_progress = 0.0;
                 }
             }
             DropletFadePhase::HoldingForCrossfade => {
@@ -973,6 +1002,7 @@ impl TvUiState {
                 if self.droplet_fade_alpha <= 0.01 {
                     self.droplet_fade_alpha = 0.0;
                     self.droplet_displayed = next_candidate;
+                    self.droplet_ring_progress = 0.0;
                     self.droplet_fade_phase = DropletFadePhase::FadingIn;
                 }
             }
@@ -7509,34 +7539,63 @@ fn paint_up_next_droplet(
     chrome_alpha: f32,
 ) {
     let holding_crossfade = state.droplet_fade_phase == DropletFadePhase::HoldingForCrossfade;
+    let fading_out = state.droplet_fade_phase == DropletFadePhase::FadingOut;
     let cf_active = super::audio::is_crossfade_active();
     let cf_prog = super::audio::crossfade_progress();
+    let dt_drop = ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.08);
 
-    // Countdown window adapts to crossfade length (minimum 8s) and sweeps smoothly
-    // into 100% completion while holding the newly-started track during crossfade.
-    let countdown_window_ms = (state.live.crossfade_ms.max(8_000)) as f32;
-    let in_pre_countdown =
-        !holding_crossfade && remaining_ms > 0 && remaining_ms <= countdown_window_ms as u32;
-    let in_countdown = in_pre_countdown || holding_crossfade;
-    let countdown_frac = if holding_crossfade {
+    // Pre-countdown begins 4s before crossfade handoff (at cf_ms + 4_650 ms, min 8s) and
+    // sweeps continuously 0.0 -> 0.55 up to the crossfade trigger, then 0.55 -> 1.0 during
+    // crossfade hold, and stays at 1.0 while fading out so the ring never teleports or snaps off.
+    let cf_trigger_ms = if state.live.crossfade_ms > 0 {
+        state.live.crossfade_ms + 650
+    } else {
+        0
+    };
+    let pre_lead_ms = 4_000.0_f32;
+    let countdown_start_ms = (cf_trigger_ms as f32 + pre_lead_ms).max(8_000.0);
+    let in_pre_countdown = state.droplet_fade_phase == DropletFadePhase::Idle
+        && remaining_ms <= countdown_start_ms as u32
+        && (remaining_ms > 0 || state.droplet_ring_progress > 0.01);
+    let target_frac = if fading_out {
+        1.0
+    } else if holding_crossfade {
+        let base_hold = state.droplet_ring_progress.max(0.55);
         if cf_active {
-            (0.70 + 0.30 * cf_prog).clamp(0.0, 1.0)
+            (0.55 + 0.45 * cf_prog).max(base_hold).clamp(0.0, 1.0)
         } else {
-            (0.75 + 0.25 * (state.droplet_hold_elapsed / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            (0.55 + 0.45 * (state.droplet_hold_elapsed / 0.45).clamp(0.0, 1.0))
+                .max(base_hold)
+                .clamp(0.0, 1.0)
         }
     } else if in_pre_countdown {
-        ((1.0 - (remaining_ms as f32 / countdown_window_ms)) * 0.72).clamp(0.0, 0.72)
+        let span = (countdown_start_ms - cf_trigger_ms as f32).max(1_000.0);
+        let prog = ((countdown_start_ms - remaining_ms as f32) / span).clamp(0.0, 1.0);
+        (prog * 0.55)
+            .max(state.droplet_ring_progress)
+            .clamp(0.0, 0.55)
     } else {
         0.0
     };
+    if target_frac <= 0.001 {
+        state.droplet_ring_progress = 0.0;
+    } else {
+        let ring_alpha = 1.0 - (-dt_drop * 10.0).exp();
+        state.droplet_ring_progress += (target_frac - state.droplet_ring_progress) * ring_alpha;
+        if (target_frac - state.droplet_ring_progress).abs() < 0.002 {
+            state.droplet_ring_progress = target_frac;
+        }
+    }
+    let countdown_frac = state.droplet_ring_progress.clamp(0.0, 1.0);
+    let in_countdown =
+        in_pre_countdown || holding_crossfade || (fading_out && countdown_frac > 0.01);
 
-    // Visible when chrome is shown OR during countdown / crossfade hold / fade transition.
-    let base_alpha = if in_countdown || state.droplet_fade_phase != DropletFadePhase::Idle {
-        chrome_alpha.max(if holding_crossfade {
-            1.0
-        } else {
-            (countdown_frac * 3.0).clamp(0.0, 1.0)
-        })
+    // Visible when chrome is shown, during pre-countdown, while holding for crossfade,
+    // and throughout FadingOut (even in idle mode!) so fade-out is always smooth.
+    let base_alpha = if holding_crossfade || fading_out {
+        1.0
+    } else if in_pre_countdown {
+        chrome_alpha.max((countdown_frac * 4.0).clamp(0.0, 1.0))
     } else {
         chrome_alpha
     };
@@ -7841,7 +7900,7 @@ fn render_player_sheet(
         .and_then(|u| state.live_cover_colors.get(u).copied())
         .unwrap_or_else(|| fallback_cover_gradient_from_accent(track.accent_rgb));
     let dt_bg = ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.1);
-    let lerp_t = (dt_bg * 3.8).clamp(0.0, 1.0);
+    let lerp_t = (1.0 - (-dt_bg * 4.2).exp()).clamp(0.0, 1.0);
     let mut bg_moving = false;
     let mut cover_colors = [[0u8; 3]; 2];
     for c in 0..2 {
@@ -8742,6 +8801,39 @@ mod tests {
             c,
             LiveCommand::Search { query } if query == "aа"
         )));
+    }
+
+    #[test]
+    fn interpolated_pos_suppresses_micro_backward_jitter_during_playback() {
+        let mut s = TvUiState::default();
+        s.live.signed_in = true;
+        s.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+            uri: Some("spotify:track:a".into()),
+            title: "Track A".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 200_000,
+            position_ms: 100_000,
+            is_playing: true,
+            local_audio_active: true,
+            status_hint: None,
+            image_url: None,
+        });
+        let (p1, _) = s.interpolated_player_pos_ms(10.0);
+        assert_eq!(p1, 100_000);
+        let (p2, _) = s.interpolated_player_pos_ms(10.2);
+        assert!(p2 >= 100_190);
+        // Simulate bridge poll arriving 50ms behind interpolated UI position.
+        s.live.now_playing.as_mut().unwrap().position_ms = 100_150;
+        let (p3, _) = s.interpolated_player_pos_ms(10.22);
+        assert!(
+            p3 >= p2,
+            "seekbar must not twitch backwards on micro poll skew: p2={p2}, p3={p3}"
+        );
+        // Real seek backwards (> 800ms) must still be honored immediately.
+        s.live.now_playing.as_mut().unwrap().position_ms = 50_000;
+        let (p4, _) = s.interpolated_player_pos_ms(10.25);
+        assert_eq!(p4, 50_000);
     }
 
     #[test]

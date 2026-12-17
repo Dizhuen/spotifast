@@ -1445,34 +1445,39 @@ fn run_live_worker(
                         None
                     };
 
+                    let in_crossfade_transition =
+                        crossfade_capture_state.is_some() || crossfade_handoff_pending.is_some();
                     let new_uri_for_like = resolved_new_track.as_ref().map(|t| t.uri.clone());
-                    update_snapshot(&snapshot, &on_change, |s| {
-                        if let Some(tr) = resolved_new_track {
-                            if let Some(q_idx) = s.queue_tracks.iter().position(|q| q.uri == tr.uri)
-                            {
-                                s.queue_index = q_idx;
+                    if resolved_new_track.is_some() || !in_crossfade_transition {
+                        update_snapshot(&snapshot, &on_change, |s| {
+                            if let Some(tr) = resolved_new_track {
+                                if let Some(q_idx) =
+                                    s.queue_tracks.iter().position(|q| q.uri == tr.uri)
+                                {
+                                    s.queue_index = q_idx;
+                                }
+                                s.now_playing = Some(LiveNowPlaying {
+                                    uri: Some(tr.uri),
+                                    title: tr.title,
+                                    artist: tr.artist,
+                                    album: tr.album,
+                                    duration_ms: st.duration_ms.max(tr.duration_ms).max(1000),
+                                    position_ms: pos,
+                                    is_playing: st.playing,
+                                    local_audio_active: true,
+                                    status_hint: None,
+                                    image_url: tr.image_url,
+                                });
+                            } else if let Some(ref mut np) = s.now_playing {
+                                np.position_ms = pos;
+                                np.is_playing = st.playing;
+                                if st.duration_ms > 0 {
+                                    np.duration_ms = st.duration_ms;
+                                }
+                                np.local_audio_active = true;
                             }
-                            s.now_playing = Some(LiveNowPlaying {
-                                uri: Some(tr.uri),
-                                title: tr.title,
-                                artist: tr.artist,
-                                album: tr.album,
-                                duration_ms: st.duration_ms.max(tr.duration_ms).max(1000),
-                                position_ms: pos,
-                                is_playing: st.playing,
-                                local_audio_active: true,
-                                status_hint: None,
-                                image_url: tr.image_url,
-                            });
-                        } else if let Some(ref mut np) = s.now_playing {
-                            np.position_ms = pos;
-                            np.is_playing = st.playing;
-                            if st.duration_ms > 0 {
-                                np.duration_ms = st.duration_ms;
-                            }
-                            np.local_audio_active = true;
-                        }
-                    });
+                        });
+                    }
                     if let Some(uri) = new_uri_for_like {
                         spawn_check_liked(
                             uri,
