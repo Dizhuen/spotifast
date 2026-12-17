@@ -1486,6 +1486,9 @@ fn run_live_worker(
                     }
 
                     // True equal-power crossfade orchestration near the end of a playing track.
+                    // Uses PlaybackCommand::CrossfadeNext / CrossfadeRepeatRestart so SinkBridge
+                    // never flushes the live 500 ms ring cushion or wipes the captured tail, and
+                    // synchronously arms mixing right on PlayerEvent::TrackChanged / Seeked.
                     let cf_ms = super::audio::crossfade_ms();
                     if let Some((ref old_uri, issued_at)) = crossfade_handoff_pending {
                         let switched = st.track_uri.as_deref() != Some(old_uri.as_str());
@@ -1493,9 +1496,8 @@ fn run_live_worker(
                             playback_settings.repeat_enum() == RepeatMode::Track && pos < 2_500;
                         if switched
                             || repeated_restart
-                            || issued_at.elapsed() >= Duration::from_millis(320)
+                            || issued_at.elapsed() >= Duration::from_millis(750)
                         {
-                            super::audio::arm_crossfade_handoff();
                             crossfade_handoff_pending = None;
                         }
                     } else if cf_ms > 0 && st.playing && st.duration_ms > cf_ms + 3_000 {
@@ -1510,7 +1512,7 @@ fn run_live_worker(
                                     .map(|(_, t)| *t)
                                     .unwrap_or_else(Instant::now);
                                 if super::audio::is_crossfade_tail_ready()
-                                    || started_at.elapsed() >= Duration::from_millis(1_100)
+                                    || started_at.elapsed() >= Duration::from_millis(650)
                                 {
                                     crossfade_capture_state = None;
                                     crossfade_completed_uri = Some(uri.clone());
@@ -1518,14 +1520,16 @@ fn run_live_worker(
                                     let rep = playback_settings.repeat_enum();
                                     if let Some(ref mut eng_mut) = local_engine {
                                         if rep == RepeatMode::Track {
-                                            let _ =
-                                                eng_mut.execute_command(PlaybackCommand::Seek(0));
+                                            let _ = eng_mut.execute_command(
+                                                PlaybackCommand::CrossfadeRepeatRestart,
+                                            );
                                         } else {
-                                            let _ = eng_mut.execute_command(PlaybackCommand::Next);
+                                            let _ = eng_mut
+                                                .execute_command(PlaybackCommand::CrossfadeNext);
                                         }
                                     }
                                 }
-                            } else if rem_ms <= cf_ms + 300
+                            } else if rem_ms <= cf_ms + 650
                                 && crossfade_completed_uri.as_deref() != Some(uri.as_str())
                             {
                                 let has_next = {

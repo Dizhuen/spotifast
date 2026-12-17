@@ -1208,6 +1208,8 @@ pub enum PlaybackCommand {
     Pause,
     TogglePlayPause,
     Next,
+    CrossfadeNext,
+    CrossfadeRepeatRestart,
     Previous,
     Seek(u32),
     SeekCoalesced(u32),
@@ -1297,6 +1299,7 @@ pub struct SinkBridge {
     volume: AtomicU16,
     normalisation_factor: Mutex<Arc<AtomicU64>>,
     waiting_for_track: AtomicBool,
+    crossfade_handoff_pending: AtomicBool,
     pending_seek_flush: AtomicBool,
     pending_track_boundaries: AtomicU64,
     requested_seek_flushes: AtomicU64,
@@ -1318,6 +1321,7 @@ impl Default for SinkBridge {
             volume: AtomicU16::new(u16::MAX / 2),
             normalisation_factor: Mutex::new(Arc::new(AtomicU64::new(1.0_f64.to_bits()))),
             waiting_for_track: AtomicBool::new(false),
+            crossfade_handoff_pending: AtomicBool::new(false),
             pending_seek_flush: AtomicBool::new(false),
             pending_track_boundaries: AtomicU64::new(0),
             requested_seek_flushes: AtomicU64::new(0),
@@ -1384,17 +1388,34 @@ impl SinkBridge {
     /// Trailing packets from the old decoder are discarded until `TrackChanged`,
     /// `Seeked`, or `Stopped` arrives (matching `AudioControl::interrupt()`).
     pub fn interrupt(&self) {
+        self.crossfade_handoff_pending
+            .store(false, Ordering::SeqCst);
         self.waiting_for_track.store(true, Ordering::SeqCst);
         self.request_seek_flush();
     }
 
+    /// Closes the write-gate for a seamless crossfade handoff WITHOUT flushing the
+    /// SDL ring buffer or clearing the captured outgoing tail.
+    pub fn begin_crossfade_handoff(&self) {
+        self.crossfade_handoff_pending.store(true, Ordering::SeqCst);
+        self.waiting_for_track.store(true, Ordering::SeqCst);
+    }
+
     /// Opens the write-gate once `librespot` emits `TrackChanged` or `Seeked`.
+    /// If a crossfade handoff (or early natural transition during capture) is pending,
+    /// synchronously arms equal-power mixing right before opening the write-gate.
     pub fn track_changed(&self) {
+        let pending = self.crossfade_handoff_pending.swap(false, Ordering::SeqCst);
+        if pending || super::audio::is_crossfade_capturing_or_ready() {
+            super::audio::arm_crossfade_handoff();
+        }
         self.waiting_for_track.store(false, Ordering::SeqCst);
     }
 
     /// Opens the write-gate if the requested replacement stopped instead.
     pub fn stopped(&self) {
+        self.crossfade_handoff_pending
+            .store(false, Ordering::SeqCst);
         self.waiting_for_track.store(false, Ordering::SeqCst);
     }
 
@@ -3089,6 +3110,86 @@ impl WebOsPlaybackEngine {
                     self.execute_command(PlaybackCommand::Play)
                 }
             }
+            PlaybackCommand::CrossfadeNext => {
+                self.sink_bridge.begin_crossfade_handoff();
+                if let Some(runtime) = &self.runtime
+                    && let Some(spirc) = &runtime.spirc
+                {
+                    if let Err(err) =
+                        record_spirc_result(&self.state, &self.notify, "next", spirc.next())
+                    {
+                        self.sink_bridge.stopped();
+                        return Err(err);
+                    }
+                    let mut state = lock_unpoisoned(&self.state);
+                    state.preloaded_uri = None;
+                    return Ok(CommandOutcome {
+                        transition: Some(TransitionKind::GaplessNatural),
+                        gapless_action: None,
+                        requires_player_reload: false,
+                        reconnect_required: false,
+                    });
+                }
+                let action = lock_unpoisoned(&self.gapless).manual_next();
+                if let Some(runtime) = &self.runtime
+                    && let GaplessAction::LoadFresh {
+                        ref uri, start_ms, ..
+                    } = action
+                    && let Ok(parsed) = SpotifyUri::from_uri(uri)
+                {
+                    runtime.player.load(parsed, true, start_ms);
+                }
+                let mut state = lock_unpoisoned(&self.state);
+                state.preloaded_uri = None;
+                match &action {
+                    GaplessAction::LoadFresh { uri, start_ms, .. } => {
+                        state.track_uri = Some(uri.clone());
+                        state.position_ms = *start_ms;
+                        state.position_updated_at = state.playing.then_some(now);
+                    }
+                    GaplessAction::QueueExhausted => {
+                        self.sink_bridge.stopped();
+                        state.playback = Playback::Stopped;
+                        state.playing = false;
+                        state.position_ms = 0;
+                        state.position_updated_at = None;
+                    }
+                    _ => {}
+                }
+                Ok(CommandOutcome {
+                    transition: Some(TransitionKind::GaplessNatural),
+                    gapless_action: Some(action),
+                    requires_player_reload: false,
+                    reconnect_required: false,
+                })
+            }
+            PlaybackCommand::CrossfadeRepeatRestart => {
+                self.sink_bridge.begin_crossfade_handoff();
+                if let Some(runtime) = &self.runtime {
+                    if let Some(spirc) = &runtime.spirc {
+                        if let Err(err) = record_spirc_result(
+                            &self.state,
+                            &self.notify,
+                            "seek",
+                            spirc.set_position_ms(0),
+                        ) {
+                            self.sink_bridge.stopped();
+                            return Err(err);
+                        }
+                    } else {
+                        runtime.player.seek(0);
+                    }
+                }
+                let mut state = lock_unpoisoned(&self.state);
+                state.position_ms = 0;
+                state.position_updated_at = state.playing.then_some(now);
+                Ok(CommandOutcome {
+                    transition: Some(TransitionKind::GaplessNatural),
+                    gapless_action: None,
+                    requires_player_reload: false,
+                    reconnect_required: false,
+                })
+            }
             PlaybackCommand::Next => {
                 self.sink_bridge.interrupt();
                 if let Some(runtime) = &self.runtime
@@ -4014,5 +4115,414 @@ mod tests {
         let final_state = engine.state_snapshot();
         assert_eq!(final_state.volume, 54_321);
         assert!(final_state.shuffle);
+    }
+
+    #[test]
+    fn synthetic_dual_stream_crossfade_end_to_end_is_gapless_click_free_and_equal_power() {
+        use super::super::audio::{
+            DEFAULT_CROSSFADE_MS, WebOsAudioOutput, WebOsAudioSink, begin_crossfade_capture,
+            cancel_crossfade, crossfade_progress, is_crossfade_active, is_crossfade_tail_ready,
+            set_crossfade_ms,
+        };
+        use librespot_playback::audio_backend::Sink;
+        use librespot_playback::convert::Converter;
+        use librespot_playback::decoder::AudioPacket;
+
+        // Helper: Goertzel DFT magnitude at target frequency on mono f32 slice.
+        fn goertzel_mag(samples: &[f32], sample_rate: f64, target_hz: f64) -> f64 {
+            let n = samples.len() as f64;
+            let omega = 2.0 * std::f64::consts::PI * target_hz / sample_rate;
+            let (mut re, mut im) = (0.0_f64, 0.0_f64);
+            for (i, &s) in samples.iter().enumerate() {
+                let ang = omega * i as f64;
+                re += f64::from(s) * ang.cos();
+                im -= f64::from(s) * ang.sin();
+            }
+            (re.hypot(im) * 2.0) / n
+        }
+
+        fn make_sine_packet(
+            freq_hz: f64,
+            amp: f64,
+            start_frame: usize,
+            frames: usize,
+            rate: f64,
+        ) -> AudioPacket {
+            let mut out = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let t = (start_frame + i) as f64 / rate;
+                let s = (2.0 * std::f64::consts::PI * freq_hz * t).sin() * amp;
+                out.push(s);
+                out.push(s);
+            }
+            AudioPacket::Samples(out)
+        }
+
+        let rate = 44_100.0_f64;
+        let eq = crate::eq::SharedEq::new(std::sync::Mutex::new(crate::eq::EqSettings::default()));
+        let bridge = SinkBridge::new();
+        bridge.set_volume(u16::MAX);
+        let inner = WebOsAudioSink::with_output(WebOsAudioOutput::headless(), eq);
+        let out_rate = f64::from(inner.output().output_sample_rate());
+        let ring = inner.output().ring().clone();
+        bridge.bind_ring(ring.clone());
+        let mut sink = EngineAudioSink::new(inner, bridge.clone());
+        let mut conv = Converter::new(None);
+
+        cancel_crossfade();
+        set_crossfade_ms(600);
+        sink.start().unwrap();
+
+        // Drain helper collecting mono f32 samples from SpscRing.
+        let mut collected: Vec<f32> = Vec::new();
+        let drain_ring = |ring: &AudioRingBuffer, dst: &mut Vec<f32>| {
+            let mut tmp = vec![0i16; 8192];
+            loop {
+                let avail = ring.len().min(tmp.len());
+                let even = avail & !1;
+                if even == 0 {
+                    break;
+                }
+                ring.drain_into(&mut tmp[..even]);
+                for pair in tmp[..even].chunks_exact(2) {
+                    dst.push(f32::from(pair[0]) / 32768.0);
+                }
+            }
+        };
+
+        // 1. Play 1.0s of Track A (440 Hz) normally so initial fade-in finishes completely.
+        let mut a_frame = 0usize;
+        for _ in 0..40 {
+            let pkt = make_sine_packet(440.0, 0.55, a_frame, 1102, rate);
+            a_frame += 1102;
+            sink.write(pkt, &mut conv).unwrap();
+            drain_ring(&ring, &mut collected);
+        }
+        collected.clear();
+
+        // 2. Begin crossfade capture (500ms live cushion + 600ms tail).
+        begin_crossfade_capture();
+        while !is_crossfade_tail_ready() {
+            let pkt = make_sine_packet(440.0, 0.55, a_frame, 2048, rate);
+            a_frame += 2048;
+            sink.write(pkt, &mut conv).unwrap();
+        }
+        // Cushion MUST be sitting in the live ring right now (>= 450 ms of Track A)!
+        assert!(
+            ring.len() >= 44_100 * 2 * 45 / 100,
+            "expected >=450ms cushion in ring, got {} samples",
+            ring.len()
+        );
+
+        // 3. Simulate PlaybackCommand::CrossfadeNext -> begin_crossfade_handoff()
+        //    Feed 5 leftover Track A packets while waiting_for_track is true;
+        //    they MUST be discarded WITHOUT flushing the ring or wiping crossfade_tail!
+        bridge.begin_crossfade_handoff();
+        for _ in 0..5 {
+            let pkt = make_sine_packet(440.0, 0.55, a_frame, 512, rate);
+            a_frame += 512;
+            sink.write(pkt, &mut conv).unwrap();
+        }
+        assert!(
+            ring.len() >= 44_100 * 2 * 45 / 100,
+            "ring was flushed during crossfade handoff!"
+        );
+        // Drain the cushion now into `collected` (simulating speaker playback while Track B loads).
+        drain_ring(&ring, &mut collected);
+        let cushion_frames = collected.len();
+        assert!(
+            cushion_frames >= 20_000,
+            "cushion too short: {cushion_frames}"
+        );
+
+        // 4. Simulate PlayerEvent::TrackChanged -> bridge.track_changed(), then feed 1.2s of Track B (880 Hz).
+        bridge.track_changed();
+        let mut b_frame = 0usize;
+        let mut saw_active = false;
+        let mut max_progress = 0.0_f32;
+        for _ in 0..48 {
+            let pkt = make_sine_packet(880.0, 0.55, b_frame, 1102, rate);
+            b_frame += 1102;
+            sink.write(pkt, &mut conv).unwrap();
+            if is_crossfade_active() {
+                saw_active = true;
+            }
+            max_progress = max_progress.max(crossfade_progress());
+            drain_ring(&ring, &mut collected);
+        }
+        assert!(saw_active, "crossfade never activated!");
+        assert!(
+            (max_progress - 1.0).abs() < 0.05,
+            "crossfade progress did not reach completion: {max_progress}"
+        );
+        assert!(
+            !is_crossfade_active(),
+            "crossfade should finish after 600ms"
+        );
+
+        // 5. Verify ZERO silence holes across the entire cushion + crossfade + Track B stream.
+        let win_10ms = 441usize;
+        for (idx, chunk) in collected.chunks_exact(win_10ms).enumerate() {
+            let rms = (chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32).sqrt();
+            assert!(
+                rms > 0.25,
+                "silence/dip detected at window {idx} (frame {}): rms={rms:.4}",
+                idx * win_10ms
+            );
+        }
+
+        // 6. Verify ZERO click/discontinuity at cushion -> crossfade boundary.
+        let max_jump_around_boundary = collected
+            [cushion_frames.saturating_sub(16)..(cushion_frames + 16).min(collected.len())]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_jump_around_boundary < 0.12,
+            "click discontinuity at cushion->crossfade boundary: {max_jump_around_boundary:.4}"
+        );
+
+        // 7. Spectral verification at 5 points: cushion, 25%, 50%, 75%, post-crossfade.
+        let cf_frames = (out_rate * 0.600) as usize;
+        let probe = 2048usize;
+        let w_pre = &collected[cushion_frames / 2..cushion_frames / 2 + probe];
+        let w_25 =
+            &collected[cushion_frames + cf_frames / 4..cushion_frames + cf_frames / 4 + probe];
+        let w_50 =
+            &collected[cushion_frames + cf_frames / 2..cushion_frames + cf_frames / 2 + probe];
+        let w_75 = &collected
+            [cushion_frames + (cf_frames * 3) / 4..cushion_frames + (cf_frames * 3) / 4 + probe];
+        let post_start = cushion_frames + cf_frames + 2048;
+        let w_post = &collected[post_start..post_start + probe];
+
+        let (a_pre, b_pre) = (
+            goertzel_mag(w_pre, out_rate, 440.0),
+            goertzel_mag(w_pre, out_rate, 880.0),
+        );
+        let (a_25, b_25) = (
+            goertzel_mag(w_25, out_rate, 440.0),
+            goertzel_mag(w_25, out_rate, 880.0),
+        );
+        let (a_50, b_50) = (
+            goertzel_mag(w_50, out_rate, 440.0),
+            goertzel_mag(w_50, out_rate, 880.0),
+        );
+        let (a_75, b_75) = (
+            goertzel_mag(w_75, out_rate, 440.0),
+            goertzel_mag(w_75, out_rate, 880.0),
+        );
+        let (a_post, b_post) = (
+            goertzel_mag(w_post, out_rate, 440.0),
+            goertzel_mag(w_post, out_rate, 880.0),
+        );
+        println!(
+            "CROSSFADE SPECTRAL CHECK (out_rate={out_rate}): pre=({a_pre:.3},{b_pre:.3}) 25%=({a_25:.3},{b_25:.3}) 50%=({a_50:.3},{b_50:.3}) 75%=({a_75:.3},{b_75:.3}) post=({a_post:.3},{b_post:.3})"
+        );
+
+        assert!(
+            a_pre > 0.45 && b_pre < 0.02,
+            "pre: 440={a_pre:.3}, 880={b_pre:.3}"
+        );
+        assert!(
+            a_25 > 0.35 && b_25 > 0.15 && a_25 > b_25,
+            "25%: 440={a_25:.3}, 880={b_25:.3}"
+        );
+        assert!(
+            a_50 > 0.30 && b_50 > 0.30 && (a_50 - b_50).abs() < 0.08,
+            "50% equal-power: 440={a_50:.3}, 880={b_50:.3}"
+        );
+        assert!(
+            b_75 > 0.35 && a_75 > 0.15 && b_75 > a_75,
+            "75%: 440={a_75:.3}, 880={b_75:.3}"
+        );
+        assert!(
+            b_post > 0.45 && a_post < 0.02,
+            "post: 440={a_post:.3}, 880={b_post:.3}"
+        );
+
+        // Restore default crossfade setting.
+        cancel_crossfade();
+        set_crossfade_ms(DEFAULT_CROSSFADE_MS);
+    }
+
+    #[test]
+    #[ignore]
+    fn export_musical_crossfade_wav() {
+        use super::super::audio::{
+            DEFAULT_CROSSFADE_MS, WebOsAudioOutput, WebOsAudioSink, begin_crossfade_capture,
+            cancel_crossfade, is_crossfade_tail_ready, set_crossfade_ms,
+        };
+        use librespot_playback::audio_backend::Sink;
+        use librespot_playback::convert::Converter;
+        use librespot_playback::decoder::AudioPacket;
+        use std::f64::consts::TAU;
+
+        // Track A: Warm lush analog synthwave chords (Cm -> Ab -> Eb -> Bb) + sub-bass + 120 BPM pulse
+        fn synth_track_a(start_frame: usize, frames: usize, rate: f64) -> AudioPacket {
+            const CHORDS: [[f64; 3]; 4] = [
+                [130.81, 155.56, 196.00], // Cm
+                [103.83, 130.81, 155.56], // Ab
+                [155.56, 196.00, 233.08], // Eb
+                [116.54, 146.83, 174.61], // Bb
+            ];
+            let mut out = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let t = (start_frame + i) as f64 / rate;
+                let bar = ((t / 2.0) as usize) % CHORDS.len();
+                let ch = CHORDS[bar];
+                let beat_t = t % 0.5;
+                let kick = (-beat_t * 22.0).exp()
+                    * (TAU * (52.0 + 75.0 * (-beat_t * 32.0).exp()) * beat_t).sin()
+                    * 0.42;
+                let sidechain = 0.55 + 0.45 * (1.0 - (-beat_t * 10.0).exp());
+                let mut pad_l = 0.0;
+                let mut pad_r = 0.0;
+                for &f in &ch {
+                    // Warm detuned stereo pad (fundamental + gentle 2nd/3rd harmonics)
+                    pad_l +=
+                        (TAU * (f * 2.003) * t).sin() * 0.14 + (TAU * (f * 4.006) * t).sin() * 0.05;
+                    pad_r +=
+                        (TAU * (f * 1.997) * t).sin() * 0.14 + (TAU * (f * 3.994) * t).sin() * 0.05;
+                }
+                let bass = (TAU * (ch[0] * 0.5) * t).sin() * 0.24 * sidechain;
+                let l = (kick + bass + pad_l * sidechain).clamp(-0.92, 0.92);
+                let r = (kick + bass + pad_r * sidechain).clamp(-0.92, 0.92);
+                out.push(l);
+                out.push(r);
+            }
+            AudioPacket::Samples(out)
+        }
+
+        // Track B: Bright uplifting stereo electric-piano / synth arpeggio in G major + warm bass
+        fn synth_track_b(start_frame: usize, frames: usize, rate: f64) -> AudioPacket {
+            const ARP: [f64; 8] = [
+                392.00, 493.88, 587.33, 739.99, 783.99, 739.99, 587.33, 493.88,
+            ];
+            const BASS: [f64; 4] = [98.00, 123.47, 130.81, 146.83]; // G, B, C, D
+            let mut out = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let t = (start_frame + i) as f64 / rate;
+                let step = ((t / 0.125) as usize) % ARP.len();
+                let step_t = t % 0.125;
+                let note = ARP[step];
+                let pluck = (-step_t * 16.0).exp();
+                let arp_sig =
+                    ((TAU * note * t).sin() * 0.28 + (TAU * note * 2.0 * t).sin() * 0.10) * pluck;
+                let pan = 0.5 + 0.35 * (t * 1.4).sin();
+                let bar = ((t / 2.0) as usize) % BASS.len();
+                let b_freq = BASS[bar];
+                let bass = ((TAU * b_freq * t).sin() * 0.26
+                    + (TAU * b_freq * 2.0 * t).sin() * 0.06)
+                    * (0.7 + 0.3 * (TAU * 2.0 * t).cos());
+                let beat_t = t % 0.5;
+                let kick = (-beat_t * 24.0).exp()
+                    * (TAU * (58.0 + 60.0 * (-beat_t * 36.0).exp()) * beat_t).sin()
+                    * 0.34;
+                let shimmer = (TAU * 587.33 * t).sin() * 0.08 + (TAU * 783.99 * t).sin() * 0.07;
+                let l = (kick + bass + shimmer + arp_sig * (1.0 - pan * 0.5)).clamp(-0.92, 0.92);
+                let r = (kick + bass + shimmer + arp_sig * (0.5 + pan * 0.5)).clamp(-0.92, 0.92);
+                out.push(l);
+                out.push(r);
+            }
+            AudioPacket::Samples(out)
+        }
+
+        let src_rate = 44_100.0_f64;
+        let eq = crate::eq::SharedEq::new(std::sync::Mutex::new(crate::eq::EqSettings::default()));
+        let bridge = SinkBridge::new();
+        bridge.set_volume(u16::MAX);
+        let inner = WebOsAudioSink::with_output(WebOsAudioOutput::headless(), eq);
+        let out_rate = inner.output().output_sample_rate();
+        let ring = inner.output().ring().clone();
+        bridge.bind_ring(ring.clone());
+        let mut sink = EngineAudioSink::new(inner, bridge.clone());
+        let mut conv = Converter::new(None);
+
+        cancel_crossfade();
+        set_crossfade_ms(4_000); // 4-second studio equal-power crossfade!
+        sink.start().unwrap();
+
+        let mut wav_pcm: Vec<i16> = Vec::new();
+        let drain_into_wav = |ring: &AudioRingBuffer, dst: &mut Vec<i16>| {
+            let mut tmp = vec![0i16; 8192];
+            loop {
+                let avail = ring.len().min(tmp.len()) & !1;
+                if avail == 0 {
+                    break;
+                }
+                ring.drain_into(&mut tmp[..avail]);
+                dst.extend_from_slice(&tmp[..avail]);
+            }
+        };
+
+        // 1. Play 5.5 seconds of Track A
+        let mut a_frame = 0usize;
+        let chunk = 1102usize;
+        for _ in 0..220 {
+            sink.write(synth_track_a(a_frame, chunk, src_rate), &mut conv)
+                .unwrap();
+            a_frame += chunk;
+            drain_into_wav(&ring, &mut wav_pcm);
+        }
+
+        // 2. Trigger crossfade capture (500ms cushion + 4000ms Track A tail)
+        begin_crossfade_capture();
+        while !is_crossfade_tail_ready() {
+            sink.write(synth_track_a(a_frame, 2048, src_rate), &mut conv)
+                .unwrap();
+            a_frame += 2048;
+        }
+
+        // 3. Crossfade handoff (no flush!), discard 4 leftover Track A packets, drain cushion
+        bridge.begin_crossfade_handoff();
+        for _ in 0..4 {
+            sink.write(synth_track_a(a_frame, 512, src_rate), &mut conv)
+                .unwrap();
+            a_frame += 512;
+        }
+        drain_into_wav(&ring, &mut wav_pcm);
+
+        // 4. Track B starts -> equal-power 4s crossfade -> 5s pure Track B
+        bridge.track_changed();
+        let mut b_frame = 0usize;
+        for _ in 0..360 {
+            sink.write(synth_track_b(b_frame, chunk, src_rate), &mut conv)
+                .unwrap();
+            b_frame += chunk;
+            drain_into_wav(&ring, &mut wav_pcm);
+        }
+
+        // Write standard 48 kHz 16-bit Stereo PCM WAV file
+        let out_path = std::path::PathBuf::from(
+            "/working_dir/c_8f1ed205efb86d65/artifacts/file_generation/ttl=63d/output/spotifast_webos_crossfade_demo.wav",
+        );
+        let data_bytes = (wav_pcm.len() * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+        wav.extend_from_slice(&out_rate.to_le_bytes());
+        wav.extend_from_slice(&(out_rate * 4).to_le_bytes()); // byte rate
+        wav.extend_from_slice(&4u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in wav_pcm {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&out_path, wav).unwrap();
+        println!(
+            "Saved {} ({:.2}s @ {} Hz stereo)",
+            out_path.display(),
+            data_bytes as f64 / (f64::from(out_rate) * 4.0),
+            out_rate
+        );
+
+        cancel_crossfade();
+        set_crossfade_ms(DEFAULT_CROSSFADE_MS);
     }
 }

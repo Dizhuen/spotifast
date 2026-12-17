@@ -36,7 +36,7 @@ pub const GRID_COUNT: usize = 8;
 pub const GRID_COLS: usize = 4;
 
 /// Total focusable elements: 27 Browse (14 sidebar + 5 topbar + 8 grid) + 11 Player = 38.
-pub const TOTAL_FOCUS_ELEMENTS: usize = 37;
+pub const TOTAL_FOCUS_ELEMENTS: usize = 38;
 
 /// Application pages supported in the webOS 10-foot UI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -95,6 +95,7 @@ pub enum TvFocusId {
     PlayerLike,
     PlayerQueue,
     PlayerLyrics,
+    PlayerVisualizer,
     PlayerSleep,
     PlayerClose,
 }
@@ -129,7 +130,7 @@ impl TvFocusId {
         Self::GridCard(7),
     ];
 
-    pub const PLAYER_ALL: [Self; 11] = [
+    pub const PLAYER_ALL: [Self; 12] = [
         Self::PlayerSeekBar,
         Self::PlayerShuffle,
         Self::PlayerPrev,
@@ -139,6 +140,7 @@ impl TvFocusId {
         Self::PlayerLike,
         Self::PlayerQueue,
         Self::PlayerLyrics,
+        Self::PlayerVisualizer,
         Self::PlayerSleep,
         Self::PlayerClose,
     ];
@@ -151,10 +153,11 @@ impl TvFocusId {
         Self::PlayerRepeat,
     ];
 
-    const PLAYER_ROW2: [Self; 5] = [
+    const PLAYER_ROW2: [Self; 6] = [
         Self::PlayerLike,
         Self::PlayerQueue,
         Self::PlayerLyrics,
+        Self::PlayerVisualizer,
         Self::PlayerSleep,
         Self::PlayerClose,
     ];
@@ -186,6 +189,7 @@ impl TvFocusId {
                 | Self::PlayerLike
                 | Self::PlayerQueue
                 | Self::PlayerLyrics
+                | Self::PlayerVisualizer
                 | Self::PlayerSleep
                 | Self::PlayerClose
         )
@@ -207,8 +211,9 @@ impl TvFocusId {
             Self::PlayerLike => Some(0),
             Self::PlayerQueue => Some(1),
             Self::PlayerLyrics => Some(2),
-            Self::PlayerSleep => Some(3),
-            Self::PlayerClose => Some(4),
+            Self::PlayerVisualizer => Some(3),
+            Self::PlayerSleep => Some(4),
+            Self::PlayerClose => Some(5),
             _ => None,
         }
     }
@@ -396,6 +401,28 @@ impl std::ops::DerefMut for CoverTextureMap {
 }
 
 /// State machine and playback/animation state for the 10-foot webOS TV UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DropletFadePhase {
+    #[default]
+    Idle,
+    HoldingForCrossfade,
+    FadingOut,
+    FadingIn,
+}
+
+#[derive(Clone, Default)]
+struct VisualizerTexSlot(Option<TextureHandle>);
+
+impl std::fmt::Debug for VisualizerTexSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(TextureHandle)"
+        } else {
+            "None"
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TvUiState {
     pub page: TvPage,
@@ -426,6 +453,15 @@ pub struct TvUiState {
     pub liked: bool,
     pub queue_open: bool,
     pub lyrics_open: bool,
+    pub visualizer_open: bool,
+    pub visualizer: super::visualizer::PixelMilkdropVisualizer,
+    visualizer_tex: VisualizerTexSlot,
+    pub visualizer_osd_secs: f32,
+    droplet_displayed: Option<LiveTrackItem>,
+    droplet_fade_phase: DropletFadePhase,
+    droplet_fade_alpha: f32,
+    droplet_last_active_uri: Option<String>,
+    droplet_hold_elapsed: f32,
     pub sleep_open: bool,
     pub sleep_settings: SleepSettings,
     pub sleep_active: bool,
@@ -505,6 +541,15 @@ impl Default for TvUiState {
             liked: true,
             queue_open: false,
             lyrics_open: false,
+            visualizer_open: false,
+            visualizer: super::visualizer::PixelMilkdropVisualizer::new(),
+            visualizer_tex: VisualizerTexSlot(None),
+            visualizer_osd_secs: 0.0,
+            droplet_displayed: None,
+            droplet_fade_phase: DropletFadePhase::Idle,
+            droplet_fade_alpha: 1.0,
+            droplet_last_active_uri: None,
+            droplet_hold_elapsed: 0.0,
             sleep_open: false,
             sleep_settings: SleepSettings::default(),
             sleep_active: false,
@@ -812,10 +857,14 @@ impl TvUiState {
             (self.track_scroll_visual - self.track_scroll_offset as f32).abs() > 0.004;
         let queue_scroll_moving =
             (self.queue_scroll_visual - self.queue_cursor as f32).abs() > 0.004;
+        let droplet_animating = self.droplet_fade_phase != DropletFadePhase::Idle
+            || super::audio::is_crossfade_active();
         sheet_moving
             || idle_moving
             || track_scroll_moving
             || queue_scroll_moving
+            || droplet_animating
+            || self.visualizer_open
             || self.press_pulse > 0.001
             || self.sleep_peak_preview_secs > 0.0
     }
@@ -872,8 +921,77 @@ impl TvUiState {
                 (target_queue_scroll - self.queue_scroll_visual) * scroll_alpha;
         }
 
+        // Visualizer OSD timer decay.
+        if self.visualizer_osd_secs > 0.0 {
+            self.visualizer_osd_secs = (self.visualizer_osd_secs - dt).max(0.0);
+        }
+
+        // Synchronize Up-Next droplet crossfade hold -> fade-out -> swap -> fade-in.
+        let active_uri = self.live.now_playing.as_ref().and_then(|np| np.uri.clone());
+        let next_candidate = self.up_next_track();
+        if active_uri != self.droplet_last_active_uri {
+            let switched_to_displayed = active_uri.is_some()
+                && self.droplet_displayed.as_ref().map(|t| t.uri.as_str()) == active_uri.as_deref();
+            self.droplet_last_active_uri = active_uri;
+            if switched_to_displayed {
+                self.droplet_fade_phase = DropletFadePhase::HoldingForCrossfade;
+                self.droplet_fade_alpha = 1.0;
+                self.droplet_hold_elapsed = 0.0;
+            } else {
+                self.droplet_displayed = next_candidate.clone();
+                self.droplet_fade_phase = DropletFadePhase::Idle;
+                self.droplet_fade_alpha = 1.0;
+                self.droplet_hold_elapsed = 0.0;
+            }
+        }
+        match self.droplet_fade_phase {
+            DropletFadePhase::Idle => {
+                self.droplet_fade_alpha = 1.0;
+                if self.droplet_displayed.as_ref().map(|t| t.uri.as_str())
+                    != next_candidate.as_ref().map(|t| t.uri.as_str())
+                {
+                    self.droplet_displayed = next_candidate;
+                }
+            }
+            DropletFadePhase::HoldingForCrossfade => {
+                self.droplet_hold_elapsed += dt;
+                self.droplet_fade_alpha = 1.0;
+                let cf_active = super::audio::is_crossfade_active();
+                let min_hold = if self.live.crossfade_ms > 0 {
+                    0.45
+                } else {
+                    0.95
+                };
+                if (!cf_active && self.droplet_hold_elapsed >= min_hold)
+                    || self.droplet_hold_elapsed >= 13.0
+                {
+                    self.droplet_fade_phase = DropletFadePhase::FadingOut;
+                }
+            }
+            DropletFadePhase::FadingOut => {
+                self.droplet_fade_alpha = (self.droplet_fade_alpha - dt * 2.2).max(0.0);
+                if self.droplet_fade_alpha <= 0.01 {
+                    self.droplet_fade_alpha = 0.0;
+                    self.droplet_displayed = next_candidate;
+                    self.droplet_fade_phase = DropletFadePhase::FadingIn;
+                }
+            }
+            DropletFadePhase::FadingIn => {
+                self.droplet_fade_alpha = (self.droplet_fade_alpha + dt * 2.2).min(1.0);
+                if self.droplet_fade_alpha >= 0.99 {
+                    self.droplet_fade_alpha = 1.0;
+                    self.droplet_fade_phase = DropletFadePhase::Idle;
+                }
+            }
+        }
+
         // Smooth idle UI fade-out after 15 seconds of inactivity in the player / lyrics view.
-        if self.player_open && !self.queue_open && !self.sleep_open && !self.sleep_screen_blanked {
+        if self.player_open
+            && !self.queue_open
+            && !self.sleep_open
+            && !self.visualizer_open
+            && !self.sleep_screen_blanked
+        {
             self.idle_secs = (self.idle_secs + dt).min(3600.0);
         } else {
             self.idle_secs = 0.0;
@@ -1289,6 +1407,31 @@ impl TvUiState {
             _ => {}
         }
 
+        if self.visualizer_open {
+            match action {
+                TvAction::Left => {
+                    self.visualizer.prev_preset();
+                    self.visualizer_osd_secs = 3.2;
+                }
+                TvAction::Right => {
+                    self.visualizer.next_preset();
+                    self.visualizer_osd_secs = 3.2;
+                }
+                TvAction::Up => {
+                    self.visualizer.auto_cycle = !self.visualizer.auto_cycle;
+                    self.visualizer_osd_secs = 3.2;
+                }
+                TvAction::Down => {
+                    self.visualizer_osd_secs = 3.5;
+                }
+                TvAction::Back | TvAction::Select => {
+                    self.visualizer_open = false;
+                    self.focus = TvFocusId::PlayerVisualizer;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.player_open {
             self.handle_player_action(action);
         } else if self.search_kb_open {
@@ -2441,7 +2584,8 @@ impl TvUiState {
                     if self.any_player_panel_open() {
                         self.focus = TvFocusId::PlayerPanel;
                     } else {
-                        self.focus = TvFocusId::PLAYER_ROW1[col];
+                        self.focus =
+                            TvFocusId::PLAYER_ROW1[col.min(TvFocusId::PLAYER_ROW1.len() - 1)];
                     }
                 } else {
                     self.focus = TvFocusId::PlayerPlayPause;
@@ -2586,6 +2730,14 @@ impl TvUiState {
                         self.trigger_lyrics_fetch();
                         self.focus = TvFocusId::PlayerPanel;
                     }
+                }
+                TvFocusId::PlayerVisualizer => {
+                    self.visualizer_open = true;
+                    self.visualizer_osd_secs = 3.6;
+                    self.queue_open = false;
+                    self.lyrics_open = false;
+                    self.sleep_open = false;
+                    self.lyrics_focus_follow = false;
                 }
                 TvFocusId::PlayerSleep => {
                     self.sleep_open = !self.sleep_open;
@@ -7356,17 +7508,39 @@ fn paint_up_next_droplet(
     remaining_ms: u32,
     chrome_alpha: f32,
 ) {
-    // Final countdown animation window (last 10 seconds before the next track starts).
-    const COUNTDOWN_WINDOW_MS: f32 = 10_000.0;
-    let countdown_frac = (1.0 - (remaining_ms as f32 / COUNTDOWN_WINDOW_MS)).clamp(0.0, 1.0);
-    let in_countdown = remaining_ms > 0 && remaining_ms <= COUNTDOWN_WINDOW_MS as u32;
+    let holding_crossfade = state.droplet_fade_phase == DropletFadePhase::HoldingForCrossfade;
+    let cf_active = super::audio::is_crossfade_active();
+    let cf_prog = super::audio::crossfade_progress();
 
-    // Visible when chrome is shown OR during the final countdown seconds (even in idle mode).
-    let alpha = if in_countdown {
-        chrome_alpha.max((countdown_frac * 2.5).clamp(0.0, 1.0))
+    // Countdown window adapts to crossfade length (minimum 8s) and sweeps smoothly
+    // into 100% completion while holding the newly-started track during crossfade.
+    let countdown_window_ms = (state.live.crossfade_ms.max(8_000)) as f32;
+    let in_pre_countdown =
+        !holding_crossfade && remaining_ms > 0 && remaining_ms <= countdown_window_ms as u32;
+    let in_countdown = in_pre_countdown || holding_crossfade;
+    let countdown_frac = if holding_crossfade {
+        if cf_active {
+            (0.70 + 0.30 * cf_prog).clamp(0.0, 1.0)
+        } else {
+            (0.75 + 0.25 * (state.droplet_hold_elapsed / 0.45).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        }
+    } else if in_pre_countdown {
+        ((1.0 - (remaining_ms as f32 / countdown_window_ms)) * 0.72).clamp(0.0, 0.72)
+    } else {
+        0.0
+    };
+
+    // Visible when chrome is shown OR during countdown / crossfade hold / fade transition.
+    let base_alpha = if in_countdown || state.droplet_fade_phase != DropletFadePhase::Idle {
+        chrome_alpha.max(if holding_crossfade {
+            1.0
+        } else {
+            (countdown_frac * 3.0).clamp(0.0, 1.0)
+        })
     } else {
         chrome_alpha
     };
+    let alpha = (base_alpha * state.droplet_fade_alpha).clamp(0.0, 1.0);
     if alpha <= 0.02 {
         return;
     }
@@ -8014,6 +8188,12 @@ fn render_player_sheet(
             state.lyrics_open,
         ),
         (
+            TvFocusId::PlayerVisualizer,
+            Icon::Sparkles,
+            "MilkDrop",
+            state.visualizer_open,
+        ),
+        (
             TvFocusId::PlayerSleep,
             Icon::Moon,
             "Сон",
@@ -8021,10 +8201,10 @@ fn render_player_sheet(
         ),
         (TvFocusId::PlayerClose, Icon::ChevronDown, "Свернуть", false),
     ];
-    let btn_w = 152.0;
+    let btn_w = 136.0;
     let btn_h = options_h;
-    let btn_gap = 14.0;
-    let total_w2 = btn_w * 5.0 + btn_gap * 4.0;
+    let btn_gap = 12.0;
+    let total_w2 = btn_w * 6.0 + btn_gap * 5.0;
     let bar_container = Rect::from_center_size(
         Pos2::new(inner.center().x, options_y),
         Vec2::new(total_w2 + 16.0, btn_h + 12.0),
@@ -8086,11 +8266,15 @@ fn render_player_sheet(
         }
     }
 
-    // Top-right Up-Next droplet (cover + title ONLY + animated countdown ring in final seconds).
+    // Top-right Up-Next droplet synchronized with crossfade hold -> fade-out -> swap -> fade-in.
     if !state.sleep_screen_blanked
         && !state.queue_open
         && !state.sleep_open
-        && let Some(next_tr) = state.up_next_track()
+        && !state.visualizer_open
+        && let Some(next_tr) = state
+            .droplet_displayed
+            .clone()
+            .or_else(|| state.up_next_track())
     {
         let now_t = ui.ctx().input(|i| i.time);
         let (p_ms, d_ms) = state.interpolated_player_pos_ms(now_t);
@@ -8107,6 +8291,84 @@ fn render_player_sheet(
         );
     }
 
+    // Fullscreen stylized pixel-art MilkDrop visualizer (240x135 crisp GL_NEAREST upscale).
+    if state.visualizer_open && !state.sleep_screen_blanked {
+        let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.08);
+        let tap = super::audio::shared_audio_tap();
+        let pcm = tap.window(512, 0);
+        let playing = state.is_playing;
+        let pixels = state
+            .visualizer
+            .render_frame(dt, &pcm, cover_colors, playing)
+            .to_vec();
+        let img =
+            egui::ColorImage::new([super::visualizer::VIS_W, super::visualizer::VIS_H], pixels);
+        let tex = if let Some(existing) = state.visualizer_tex.0.as_mut() {
+            existing.set(img, egui::TextureOptions::NEAREST);
+            existing.clone()
+        } else {
+            let handle =
+                ui.ctx()
+                    .load_texture("webos_pixel_milkdrop", img, egui::TextureOptions::NEAREST);
+            state.visualizer_tex.0 = Some(handle.clone());
+            handle
+        };
+        ui.painter().image(
+            tex.id(),
+            sheet_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        // Translucent OSD pill showing active preset name, auto-cycle & controls for 3.2s.
+        if state.visualizer_osd_secs > 0.01 {
+            let osd_alpha = (state.visualizer_osd_secs / 0.55).clamp(0.0, 1.0);
+            let preset = state.visualizer.current_preset();
+            let auto_label = if state.visualizer.auto_cycle {
+                "Авто: вкл"
+            } else {
+                "Авто: выкл"
+            };
+            let osd_rect = Rect::from_min_size(
+                Pos2::new(sheet_rect.left() + 44.0, sheet_rect.bottom() - 108.0),
+                Vec2::new(500.0, 68.0),
+            );
+            let mut osd_ui = ui.new_child(egui::UiBuilder::new().max_rect(osd_rect));
+            osd_ui.multiply_opacity(osd_alpha);
+            osd_ui.painter().rect_filled(
+                osd_rect,
+                CornerRadius::same(16),
+                Color32::from_rgba_unmultiplied(10, 12, 20, 196),
+            );
+            osd_ui.painter().rect_stroke(
+                osd_rect,
+                CornerRadius::same(16),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+                egui::StrokeKind::Inside,
+            );
+            osd_ui.painter().text(
+                Pos2::new(osd_rect.left() + 20.0, osd_rect.top() + 14.0),
+                Align2::LEFT_TOP,
+                format!(
+                    "{}/{}  {}",
+                    preset.id + 1,
+                    super::visualizer::PRESET_COUNT,
+                    preset.name
+                ),
+                egui::FontId::proportional(20.0),
+                Color32::WHITE,
+            );
+            osd_ui.painter().text(
+                Pos2::new(osd_rect.left() + 20.0, osd_rect.top() + 41.0),
+                Align2::LEFT_TOP,
+                format!("◀ ▶ Пресет  •  ▲ {}  •  Назад — выход", auto_label),
+                egui::FontId::proportional(13.5),
+                Color32::from_rgba_unmultiplied(220, 226, 238, 210),
+            );
+        }
+        ui.ctx().request_repaint();
+    }
+
     // Pure-black screen blanking overlay for Sleep Mode: zero text, zero lit pixels.
     if state.sleep_screen_blanked {
         ui.painter()
@@ -8121,9 +8383,9 @@ mod tests {
     #[test]
     fn bfs_proves_38_of_38_reachability_and_strong_connectivity() {
         let proof = verify_reachability();
-        assert_eq!(proof.total_elements, 37);
+        assert_eq!(proof.total_elements, 38);
         assert_eq!(proof.browse_elements, 26);
-        assert_eq!(proof.player_elements, 11);
+        assert_eq!(proof.player_elements, 12);
         assert_eq!(proof.reachable_elements, 37);
         assert!(proof.strongly_connected);
         assert_eq!(proof.dead_ends, 0);
