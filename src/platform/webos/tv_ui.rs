@@ -411,7 +411,17 @@ enum DropletFadePhase {
     FadingIn,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Clone, Default)]
+struct QrTexSlot(Option<(String, TextureHandle)>);
+
+impl std::fmt::Debug for QrTexSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("QrTexSlot")
+            .field(&self.0.as_ref().map(|(s, _)| s))
+            .finish()
+    }
+}
+
 struct VisualizerTexSlot(Option<TextureHandle>);
 
 impl std::fmt::Debug for VisualizerTexSlot {
@@ -502,7 +512,7 @@ pub struct TvUiState {
     pub muted: bool,
     sleep_fade_gain: f32,
     pcm_buf: [f32; 512],
-    qr_tex: Option<(String, TextureHandle)>,
+    qr_tex: QrTexSlot,
     lyrics_galley_cache: LyricsGalleyCache,
     cover_lru_tick: u64,
     cover_last_used: HashMap<String, u64>,
@@ -606,7 +616,7 @@ impl Default for TvUiState {
             muted: false,
             sleep_fade_gain: 1.0,
             pcm_buf: [0.0; 512],
-            qr_tex: None,
+            qr_tex: QrTexSlot(None),
             lyrics_galley_cache: LyricsGalleyCache::default(),
             cover_lru_tick: 0,
             cover_last_used: HashMap::new(),
@@ -782,7 +792,7 @@ impl TvUiState {
         self.requested_hq_covers.clear();
         self.cover_last_used.clear();
         self.visualizer_tex.0 = None;
-        self.qr_tex = None;
+        self.qr_tex.0 = None;
         self.lyrics_galley_cache = LyricsGalleyCache::default();
     }
 
@@ -3497,7 +3507,7 @@ fn paint_focus_ring(
     rect: Rect,
     corner_radius: CornerRadius,
     focused: bool,
-    id_source: impl std::hash::Hash,
+    id_source: impl std::hash::Hash + std::fmt::Debug,
 ) {
     let ctx = painter.ctx();
     let id = egui::Id::unique(("tv-focus-ring", id_source));
@@ -7024,7 +7034,7 @@ fn render_account_auth_panel(
             .auth_companion_url
             .as_deref()
             .unwrap_or("webos-auth-qr-default");
-        let tex_id = match state.qr_tex.as_ref() {
+        let tex_id = match state.qr_tex.0.as_ref() {
             Some((cached_key, handle)) if cached_key == key => handle.id(),
             _ => {
                 let quiet = 4usize;
@@ -7042,7 +7052,7 @@ fn render_account_auth_panel(
                     ui.ctx()
                         .load_texture("webos-auth-qr", img, egui::TextureOptions::NEAREST);
                 let id = handle.id();
-                state.qr_tex = Some((key.to_string(), handle));
+                state.qr_tex.0 = Some((key.to_string(), handle));
                 id
             }
         };
@@ -8016,7 +8026,7 @@ fn render_fullscreen_spotifast_lyrics(
             if synced && let Some(at_ms) = line.at_ms {
                 let resp = ui.interact(
                     line_rect,
-                    egui::Id::new(("tv-lyric-click", &track_key, index)),
+                    egui::Id::unique(("tv-lyric-click", &track_key, index)),
                     egui::Sense::click(),
                 );
                 if resp.clicked() {
@@ -8769,19 +8779,20 @@ fn render_player_sheet(
             egui::ColorImage::new([super::visualizer::VIS_W, super::visualizer::VIS_H], pixels);
         let tex_id = match state.visualizer_tex.0.as_mut() {
             Some(existing)
-                if existing.size() == [super::visualizer::VIS_W, super::visualizer::VIS_H] =>
+                if existing.resolution()
+                    == [super::visualizer::VIS_W, super::visualizer::VIS_H] =>
             {
                 existing.set_partial([0, 0], img, egui::TextureOptions::NEAREST);
                 existing.id()
             }
-            slot => {
+            _ => {
                 let handle = ui.ctx().load_texture(
                     "webos_pixel_milkdrop",
                     img,
                     egui::TextureOptions::NEAREST,
                 );
                 let id = handle.id();
-                *slot = Some(handle);
+                state.visualizer_tex.0 = Some(handle);
                 id
             }
         };

@@ -2300,7 +2300,7 @@ fn run_live_worker(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&cache_key)
-                    .cloned();
+                    .clone();
                 if let Some(cached) = cached {
                     let n = cached.len();
                     update_snapshot(&snapshot, &on_change, |s| {
@@ -2390,7 +2390,7 @@ fn run_live_worker(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&cache_key)
-                    .cloned();
+                    .clone();
                 if let Some(cached) = cached {
                     let n = cached.len();
                     update_snapshot(&snapshot, &on_change, |s| {
@@ -2478,7 +2478,7 @@ fn run_live_worker(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&cache_key)
-                    .cloned();
+                    .clone();
                 update_snapshot(&snapshot, &on_change, |s| {
                     s.active_context_kind = Some(LiveItemKind::Artist);
                     s.active_context_id = Some(id.clone());

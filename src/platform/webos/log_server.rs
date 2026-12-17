@@ -188,7 +188,7 @@ fn run_disk_writer(rx: mpsc::Receiver<Arc<str>>, path: PathBuf, mirror_stderr: b
 
             if written_bytes >= DISK_LOG_MAX_BYTES {
                 let _ = w.flush();
-                writer = None;
+                let _ = writer.take();
                 let prev_path = rotated_log_path(&path);
                 let _ = std::fs::rename(&path, &prev_path);
                 writer = open_disk_log(&path);

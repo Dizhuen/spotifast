@@ -154,11 +154,11 @@ fn make_base_ui_state() -> TvUiState {
     let mut state = TvUiState::default();
     state.live.signed_in = true;
     state.live.display_name = Some("Bench User".to_string());
-    state.live.home_cards = make_cards(16, LiveItemKind::Playlist, "playlist");
-    state.live.home_top_artists = make_cards(12, LiveItemKind::Artist, "artist");
-    state.live.playlists = make_cards(80, LiveItemKind::Playlist, "playlist");
-    state.live.albums = make_cards(24, LiveItemKind::Album, "album");
-    state.live.artists = make_cards(24, LiveItemKind::Artist, "artist");
+    state.live.home_cards = Arc::new(make_cards(16, LiveItemKind::Playlist, "playlist"));
+    state.live.home_top_artists = Arc::new(make_cards(12, LiveItemKind::Artist, "artist"));
+    state.live.playlists = Arc::new(make_cards(80, LiveItemKind::Playlist, "playlist"));
+    state.live.albums = Arc::new(make_cards(24, LiveItemKind::Album, "album"));
+    state.live.artists = Arc::new(make_cards(24, LiveItemKind::Artist, "artist"));
     let tracks = Arc::new(make_tracks(2000));
     state.live.saved_tracks = Arc::clone(&tracks);
     state.live.saved_tracks_total = 2000;
@@ -274,7 +274,7 @@ fn bench_c_fullscreen_lyrics_120() -> ScenarioMetrics {
         source: Some("bench".to_string()),
         synced: true,
         instrumental: false,
-        lines,
+        lines: Arc::new(lines),
         error: None,
     };
 
@@ -315,7 +315,7 @@ fn bench_d_milkdrop_visualizer_heavy() -> ScenarioMetrics {
 fn bench_e_screen_switching() -> ScenarioMetrics {
     let mut state = make_base_ui_state();
     state.search_query = "bonobo".to_string();
-    state.live.search = LiveSearchResults {
+    state.live.search = Arc::new(LiveSearchResults {
         query: "bonobo".to_string(),
         loading: false,
         error: None,
@@ -323,10 +323,10 @@ fn bench_e_screen_switching() -> ScenarioMetrics {
         artists: make_cards(8, LiveItemKind::Artist, "artist"),
         albums: make_cards(6, LiveItemKind::Album, "album"),
         playlists: make_cards(6, LiveItemKind::Playlist, "playlist"),
-    };
+    });
     state.live.active_artist_followers = Some(2_450_000);
-    state.live.active_artist_albums = make_cards(12, LiveItemKind::Album, "album");
-    state.live.active_artist_related = make_cards(8, LiveItemKind::Artist, "artist");
+    state.live.active_artist_albums = Arc::new(make_cards(12, LiveItemKind::Album, "album"));
+    state.live.active_artist_related = Arc::new(make_cards(8, LiveItemKind::Artist, "artist"));
     state.settings_category = 0; // Playback settings (skip Storage disk scan)
 
     const PAGES: [TvPage; 5] = [

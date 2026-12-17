@@ -745,7 +745,7 @@ fn run_webos_inner(
                                 tv_ui.handle_action_with_repeat(action, key.repeat != 0);
                                 got_input_or_wake = true;
                             }
-                            if egui_ctx.wants_keyboard_input()
+                            if egui_ctx.egui_wants_keyboard_input()
                                 && let Some(egui_key) = egui_key
                             {
                                 events_buf.push(egui::Event::Key {
@@ -778,7 +778,7 @@ fn run_webos_inner(
                         {
                             if tv_ui.handle_text_input(s) {
                                 got_input_or_wake = true;
-                            } else if egui_ctx.wants_keyboard_input() {
+                            } else if egui_ctx.egui_wants_keyboard_input() {
                                 events_buf.push(egui::Event::Text(s.to_string()));
                                 got_input_or_wake = true;
                             }
@@ -881,7 +881,7 @@ fn run_webos_inner(
                     last_accepted_pointer_pos = Some(pos);
                     events_buf.push(egui::Event::PointerMoved(pos));
                     tv_ui.note_user_activity();
-                    if egui_ctx.wants_pointer_input()
+                    if egui_ctx.egui_wants_pointer_input()
                         || tv_ui.page == TvPage::Settings
                         || tv_ui.lyrics_open
                     {
