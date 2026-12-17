@@ -5162,7 +5162,7 @@ fn render_page_home(
                     focused,
                     ("home-shelf-card", s_idx * 16 + idx),
                 );
-                let art_side = (card_w - 24.0).min(146.0).max(88.0);
+                let art_side = (card_w - 24.0).clamp(88.0, 146.0);
                 let art_rect = Rect::from_min_size(
                     Pos2::new(
                         card_rect.center().x - art_side * 0.5,
@@ -6371,7 +6371,7 @@ fn render_page_artist(
                 focused,
                 ("artist-disc", idx),
             );
-            let art_side = (card_w - 24.0).min(142.0).max(88.0);
+            let art_side = (card_w - 24.0).clamp(88.0, 142.0);
             let art_rect = Rect::from_min_size(
                 Pos2::new(
                     card_rect.center().x - art_side * 0.5,
@@ -6436,7 +6436,7 @@ fn render_page_artist(
                     focused,
                     ("artist-rel", idx),
                 );
-                let art_side = (card_w - 24.0).min(138.0).max(88.0);
+                let art_side = (card_w - 24.0).clamp(88.0, 138.0);
                 let art_rect = Rect::from_min_size(
                     Pos2::new(
                         card_rect.center().x - art_side * 0.5,
@@ -8457,7 +8457,7 @@ fn render_fullscreen_spotifast_lyrics(
         Pos2::new(column.right() + gap, below.top()),
         Pos2::new(column.right() + gap + lyrics_width, below.bottom()),
     );
-    let mut content = ui.new_child(egui::UiBuilder::new().max_rect(lyrics_rect));
+    let content = ui.new_child(egui::UiBuilder::new().max_rect(lyrics_rect));
 
     let now_time = content.ctx().input(|i| i.time);
     let pos_ms =
@@ -9461,7 +9461,6 @@ fn render_settings_eq_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiSt
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_rounded_cover_alpha(
     painter: &egui::Painter,
     rect: Rect,
@@ -9485,6 +9484,7 @@ fn paint_rounded_cover_alpha(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_player_sheet(
     ui: &mut egui::Ui,
     palette: &Palette,
