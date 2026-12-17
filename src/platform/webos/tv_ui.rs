@@ -1657,7 +1657,12 @@ impl TvUiState {
         if !self.live.home_made_for_you.is_empty() {
             shelves.push((
                 "Для вас",
-                self.live.home_made_for_you.iter().take(5).cloned().collect(),
+                self.live
+                    .home_made_for_you
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect(),
                 false,
                 false,
             ));
@@ -1686,7 +1691,12 @@ impl TvUiState {
         if !self.live.home_new_releases.is_empty() {
             shelves.push((
                 "Новые релизы",
-                self.live.home_new_releases.iter().take(5).cloned().collect(),
+                self.live
+                    .home_new_releases
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect(),
                 false,
                 false,
             ));
@@ -2608,7 +2618,9 @@ impl TvUiState {
                     } else {
                         LIBRARY_ENTRIES.len()
                     };
-                    let visible = total.saturating_sub(self.sidebar_scroll).min(LIB_ITEM_COUNT);
+                    let visible = total
+                        .saturating_sub(self.sidebar_scroll)
+                        .min(LIB_ITEM_COUNT);
                     if (i as usize) + 1 < visible {
                         self.focus = TvFocusId::RailLibItem(i + 1);
                     } else if self.sidebar_scroll + LIB_ITEM_COUNT < total {
@@ -2687,13 +2699,15 @@ impl TvUiState {
                             if has_more {
                                 self.focus = TvFocusId::GridCard(10);
                             } else if has_disc {
-                                self.focus = TvFocusId::GridCard(11 + self.artist_disc_filter.min(3));
+                                self.focus =
+                                    TvFocusId::GridCard(11 + self.artist_disc_filter.min(3));
                             } else if has_rel {
                                 self.focus = TvFocusId::GridCard(25);
                             }
                         } else if idx == 10 {
                             if has_disc {
-                                self.focus = TvFocusId::GridCard(11 + self.artist_disc_filter.min(3));
+                                self.focus =
+                                    TvFocusId::GridCard(11 + self.artist_disc_filter.min(3));
                             } else if has_rel {
                                 self.focus = TvFocusId::GridCard(25);
                             }
@@ -2710,12 +2724,15 @@ impl TvUiState {
                                 self.focus = TvFocusId::GridCard(20 + target_col as u8);
                             } else if has_rel {
                                 let rel_len = self.live.active_artist_related.len().min(5);
-                                self.focus = TvFocusId::GridCard(25 + col.min(rel_len.saturating_sub(1)) as u8);
+                                self.focus = TvFocusId::GridCard(
+                                    25 + col.min(rel_len.saturating_sub(1)) as u8,
+                                );
                             }
                         } else if (20..25).contains(&idx) && has_rel {
                             let col = (idx - 20) as usize;
                             let rel_len = self.live.active_artist_related.len().min(5);
-                            self.focus = TvFocusId::GridCard(25 + col.min(rel_len.saturating_sub(1)) as u8);
+                            self.focus =
+                                TvFocusId::GridCard(25 + col.min(rel_len.saturating_sub(1)) as u8);
                         }
                     }
                     TvPage::Search => {
@@ -2735,7 +2752,8 @@ impl TvUiState {
                             if !shelves.is_empty() {
                                 self.home_shelf_idx = 0;
                                 let max_c = shelves[0].1.len().saturating_sub(1);
-                                self.focus = TvFocusId::GridCard(8 + ((idx - 4) as usize).min(max_c) as u8);
+                                self.focus =
+                                    TvFocusId::GridCard(8 + ((idx - 4) as usize).min(max_c) as u8);
                             }
                         } else {
                             let shelves = self.home_shelves();
@@ -2760,14 +2778,16 @@ impl TvUiState {
                             if next_abs < total {
                                 self.focus = TvFocusId::GridCard(idx + GRID_COLS as u8);
                             } else if (self.library_scroll_row + 1) * GRID_COLS < total {
-                                let last_col = total - (self.library_scroll_row + 1) * GRID_COLS - 1;
+                                let last_col =
+                                    total - (self.library_scroll_row + 1) * GRID_COLS - 1;
                                 self.focus = TvFocusId::GridCard(GRID_COLS as u8 + last_col as u8);
                             }
                         } else if (self.library_scroll_row + 2) * GRID_COLS < total {
                             self.library_scroll_row += 1;
                             let cur_abs = (self.library_scroll_row + 1) * GRID_COLS + col as usize;
                             if cur_abs >= total {
-                                let last_col = total - (self.library_scroll_row + 1) * GRID_COLS - 1;
+                                let last_col =
+                                    total - (self.library_scroll_row + 1) * GRID_COLS - 1;
                                 self.focus = TvFocusId::GridCard(GRID_COLS as u8 + last_col as u8);
                             }
                         }
@@ -4611,7 +4631,12 @@ fn render_original_sidebar(
             state.sidebar_scroll = max_scroll;
         }
         let scroll_off = state.sidebar_scroll;
-        for (idx, entry) in cards.iter().skip(scroll_off).take(LIB_ITEM_COUNT).enumerate() {
+        for (idx, entry) in cards
+            .iter()
+            .skip(scroll_off)
+            .take(LIB_ITEM_COUNT)
+            .enumerate()
+        {
             let abs_idx = scroll_off + idx;
             let y = list_top + idx as f32 * row_h;
             if y + 36.0 > rect.bottom() {
@@ -6128,7 +6153,14 @@ fn render_page_artist(
             palette.secondary,
         );
 
-        render_context_action_pills(&mut page_ui, palette, state, meta_x, hero_rect.top() + 128.0, true);
+        render_context_action_pills(
+            &mut page_ui,
+            palette,
+            state,
+            meta_x,
+            hero_rect.top() + 128.0,
+            true,
+        );
     }
 
     // 2. Popular Tracks (Spotifast: 5 by default + "Показать ещё" / "Свернуть" up to 10)
@@ -6174,7 +6206,11 @@ fn render_page_artist(
                 format!("{}", idx + 1)
             },
             theme::medium(14.0),
-            if playing { TV_FOCUS_GREEN } else { palette.secondary },
+            if playing {
+                TV_FOCUS_GREEN
+            } else {
+                palette.secondary
+            },
         );
         let art = Rect::from_min_size(
             Pos2::new(row_rect.left() + 42.0, row_rect.center().y - 15.0),
@@ -6187,11 +6223,18 @@ fn render_page_artist(
             Align2::LEFT_CENTER,
             truncate_chars(&tr.title, 34),
             theme::semibold(15.0),
-            if playing { TV_FOCUS_GREEN } else { palette.text },
+            if playing {
+                TV_FOCUS_GREEN
+            } else {
+                palette.text
+            },
         );
         if !tr.album.is_empty() {
             painter.text(
-                Pos2::new(row_rect.left() + row_rect.width() * 0.56, row_rect.center().y),
+                Pos2::new(
+                    row_rect.left() + row_rect.width() * 0.56,
+                    row_rect.center().y,
+                ),
                 Align2::LEFT_CENTER,
                 truncate_chars(&tr.album, 26),
                 theme::regular(13.5),
@@ -6210,12 +6253,19 @@ fn render_page_artist(
     if has_more_tracks {
         let btn_y = rect.top() + more_btn_y - sy;
         if btn_y + 32.0 >= clip_rect.top() && btn_y <= clip_rect.bottom() {
-            let btn_rect = Rect::from_min_size(Pos2::new(rect.left(), btn_y), Vec2::new(150.0, 30.0));
+            let btn_rect =
+                Rect::from_min_size(Pos2::new(rect.left(), btn_y), Vec2::new(150.0, 30.0));
             let focused = !state.player_open && state.focus == TvFocusId::GridCard(10);
             if focused {
                 painter.rect_filled(btn_rect, CornerRadius::same(15), palette.surface_hover);
             }
-            paint_focus_ring(&painter, btn_rect, CornerRadius::same(15), focused, ("artist-more", 0));
+            paint_focus_ring(
+                &painter,
+                btn_rect,
+                CornerRadius::same(15),
+                focused,
+                ("artist-more", 0),
+            );
             painter.text(
                 btn_rect.center(),
                 Align2::CENTER_CENTER,
@@ -6225,7 +6275,11 @@ fn render_page_artist(
                     "Показать ещё"
                 },
                 theme::semibold(13.5),
-                if focused { palette.text } else { palette.secondary },
+                if focused {
+                    palette.text
+                } else {
+                    palette.secondary
+                },
             );
         }
     }
@@ -6250,9 +6304,11 @@ fn render_page_artist(
                     2 => 122.0,
                     _ => 104.0,
                 };
-                let chip_rect = Rect::from_min_size(Pos2::new(chip_x, d_y - 2.0), Vec2::new(chip_w, 28.0));
+                let chip_rect =
+                    Rect::from_min_size(Pos2::new(chip_x, d_y - 2.0), Vec2::new(chip_w, 28.0));
                 let active_chip = state.artist_disc_filter as usize == c_idx;
-                let focused = !state.player_open && state.focus == TvFocusId::GridCard((11 + c_idx) as u8);
+                let focused =
+                    !state.player_open && state.focus == TvFocusId::GridCard((11 + c_idx) as u8);
                 painter.rect_filled(
                     chip_rect,
                     CornerRadius::same(14),
@@ -6264,13 +6320,23 @@ fn render_page_artist(
                         palette.surface
                     },
                 );
-                paint_focus_ring(&painter, chip_rect, CornerRadius::same(14), focused, ("artist-chip", c_idx));
+                paint_focus_ring(
+                    &painter,
+                    chip_rect,
+                    CornerRadius::same(14),
+                    focused,
+                    ("artist-chip", c_idx),
+                );
                 painter.text(
                     chip_rect.center(),
                     Align2::CENTER_CENTER,
                     *label,
                     theme::semibold(13.0),
-                    if active_chip { Color32::BLACK } else { palette.text },
+                    if active_chip {
+                        Color32::BLACK
+                    } else {
+                        palette.text
+                    },
                 );
                 chip_x += chip_w + 10.0;
             }
@@ -6287,19 +6353,34 @@ fn render_page_artist(
                 Pos2::new(rect.left() + col as f32 * (card_w + card_gap), cy),
                 Vec2::new(card_w, card_h),
             );
-            let focused = !state.player_open && state.focus == TvFocusId::GridCard((15 + idx) as u8);
+            let focused =
+                !state.player_open && state.focus == TvFocusId::GridCard((15 + idx) as u8);
             painter.rect_filled(
                 card_rect,
                 CornerRadius::same(12),
-                if focused { palette.surface_hover } else { palette.panel },
+                if focused {
+                    palette.surface_hover
+                } else {
+                    palette.panel
+                },
             );
-            paint_focus_ring(&painter, card_rect, CornerRadius::same(12), focused, ("artist-disc", idx));
+            paint_focus_ring(
+                &painter,
+                card_rect,
+                CornerRadius::same(12),
+                focused,
+                ("artist-disc", idx),
+            );
             let art_side = (card_w - 24.0).min(142.0).max(88.0);
             let art_rect = Rect::from_min_size(
-                Pos2::new(card_rect.center().x - art_side * 0.5, card_rect.top() + 12.0),
+                Pos2::new(
+                    card_rect.center().x - art_side * 0.5,
+                    card_rect.top() + 12.0,
+                ),
                 Vec2::splat(art_side),
             );
-            let tex_id = state.resolve_cover(item.image_url.as_deref(), &covers[idx % covers.len()]);
+            let tex_id =
+                state.resolve_cover(item.image_url.as_deref(), &covers[idx % covers.len()]);
             paint_rounded_cover(&mut page_ui, art_rect, tex_id, 8.0);
             painter.text(
                 Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 12.0),
@@ -6337,19 +6418,34 @@ fn render_page_artist(
                     Pos2::new(rect.left() + idx as f32 * (card_w + card_gap), cards_y),
                     Vec2::new(card_w, card_h),
                 );
-                let focused = !state.player_open && state.focus == TvFocusId::GridCard((25 + idx) as u8);
+                let focused =
+                    !state.player_open && state.focus == TvFocusId::GridCard((25 + idx) as u8);
                 painter.rect_filled(
                     card_rect,
                     CornerRadius::same(12),
-                    if focused { palette.surface_hover } else { palette.panel },
+                    if focused {
+                        palette.surface_hover
+                    } else {
+                        palette.panel
+                    },
                 );
-                paint_focus_ring(&painter, card_rect, CornerRadius::same(12), focused, ("artist-rel", idx));
+                paint_focus_ring(
+                    &painter,
+                    card_rect,
+                    CornerRadius::same(12),
+                    focused,
+                    ("artist-rel", idx),
+                );
                 let art_side = (card_w - 24.0).min(138.0).max(88.0);
                 let art_rect = Rect::from_min_size(
-                    Pos2::new(card_rect.center().x - art_side * 0.5, card_rect.top() + 14.0),
+                    Pos2::new(
+                        card_rect.center().x - art_side * 0.5,
+                        card_rect.top() + 14.0,
+                    ),
                     Vec2::splat(art_side),
                 );
-                let tex_id = state.resolve_cover(item.image_url.as_deref(), &covers[idx % covers.len()]);
+                let tex_id =
+                    state.resolve_cover(item.image_url.as_deref(), &covers[idx % covers.len()]);
                 paint_rounded_cover(&mut page_ui, art_rect, tex_id, art_side * 0.5);
                 painter.text(
                     Pos2::new(card_rect.center().x, art_rect.bottom() + 12.0),
@@ -6380,6 +6476,196 @@ fn format_ru_count_ui(n: u64) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+fn search_kb_grid(ru: bool) -> [[&'static str; 7]; 4] {
+    if ru {
+        [
+            ["А", "Б", "В", "Г", "Д", "Е", "Ж"],
+            ["З", "И", "Й", "К", "Л", "М", "Н"],
+            ["О", "П", "Р", "С", "Т", "У", "Ф"],
+            ["Х", "Ц", "Ч", "Ш", "Щ", "Ы", "Ь"],
+        ]
+    } else {
+        [
+            ["A", "B", "C", "D", "E", "F", "G"],
+            ["H", "I", "J", "K", "L", "M", "N"],
+            ["O", "P", "Q", "R", "S", "T", "U"],
+            ["V", "W", "X", "Y", "Z", "-", "'"],
+        ]
+    }
+}
+
+fn render_search_keyboard_overlay(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &TvUiState,
+    rect: Rect,
+) {
+    // Dim backdrop over content area
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(12),
+        Color32::from_rgba_unmultiplied(10, 12, 16, 215),
+    );
+
+    let kb_w = rect.width().min(760.0);
+    let kb_h = 330.0;
+    let kb_rect = Rect::from_min_size(
+        Pos2::new(rect.center().x - kb_w * 0.5, rect.bottom() - kb_h - 8.0),
+        Vec2::new(kb_w, kb_h),
+    );
+    ui.painter().rect_filled(
+        kb_rect,
+        CornerRadius::same(16),
+        Color32::from_rgb(0x16, 0x19, 0x20),
+    );
+    ui.painter().rect_stroke(
+        kb_rect,
+        CornerRadius::same(16),
+        Stroke::new(1.5, palette.outline),
+        egui::StrokeKind::Inside,
+    );
+
+    // Live query input bar at top of keyboard
+    let input_rect = Rect::from_min_size(
+        Pos2::new(kb_rect.left() + 18.0, kb_rect.top() + 14.0),
+        Vec2::new(kb_w - 36.0, 40.0),
+    );
+    ui.painter()
+        .rect_filled(input_rect, CornerRadius::same(10), palette.surface);
+    let display_q = if state.search_query.is_empty() {
+        "Введите название трека, исполнителя или альбома…".to_string()
+    } else {
+        format!("{}|", state.search_query)
+    };
+    ui.painter().text(
+        Pos2::new(input_rect.left() + 14.0, input_rect.center().y),
+        Align2::LEFT_CENTER,
+        truncate_chars(&display_q, 48),
+        theme::semibold(16.0),
+        if state.search_query.is_empty() {
+            palette.secondary
+        } else {
+            palette.text
+        },
+    );
+    ui.painter().text(
+        Pos2::new(input_rect.right() - 14.0, input_rect.center().y),
+        Align2::RIGHT_CENTER,
+        if state.search_kb_ru { "RU" } else { "EN" },
+        theme::bold(13.0),
+        TV_FOCUS_GREEN,
+    );
+
+    // 7x4 main letter matrix
+    let grid = search_kb_grid(state.search_kb_ru);
+    let grid_top = input_rect.bottom() + 14.0;
+    let gap = 8.0;
+    let cell_w = (kb_w - 36.0 - gap * 6.0) / 7.0;
+    let cell_h = 44.0;
+    for (r, row_keys) in grid.iter().enumerate() {
+        for (c, label) in row_keys.iter().enumerate() {
+            let key_rect = Rect::from_min_size(
+                Pos2::new(
+                    kb_rect.left() + 18.0 + c as f32 * (cell_w + gap),
+                    grid_top + r as f32 * (cell_h + gap),
+                ),
+                Vec2::new(cell_w, cell_h),
+            );
+            let focused = state.search_kb_row == r && state.search_kb_col == c;
+            ui.painter().rect_filled(
+                key_rect,
+                CornerRadius::same(8),
+                if focused {
+                    TV_FOCUS_GREEN
+                } else {
+                    palette.surface
+                },
+            );
+            paint_focus_ring(
+                ui.painter(),
+                key_rect,
+                CornerRadius::same(8),
+                focused,
+                ("search-kb", r, c),
+            );
+            ui.painter().text(
+                key_rect.center(),
+                Align2::CENTER_CENTER,
+                *label,
+                theme::bold(17.0),
+                if focused {
+                    Color32::from_rgb(0x0A, 0x14, 0x0E)
+                } else {
+                    palette.text
+                },
+            );
+        }
+    }
+
+    // Bottom action row (row 4): RU/EN switch, Space, Backspace, Clear/Extra Cyrillic, Search
+    let act_top = grid_top + 4.0 * (cell_h + gap) + 4.0;
+    let act_h = 44.0;
+    const RU_ACTIONS: &[(&str, bool)] = &[
+        ("Э", false),
+        ("Ю", false),
+        ("Я", false),
+        ("EN", false),
+        ("Пробел", false),
+        ("⌫", false),
+        ("Найти", true),
+    ];
+    const EN_ACTIONS: &[(&str, bool)] = &[
+        ("RU", false),
+        ("Пробел", false),
+        ("⌫ Стереть", false),
+        ("Очистить", false),
+        ("Найти", true),
+    ];
+    let actions: &[(&str, bool)] = if state.search_kb_ru {
+        RU_ACTIONS
+    } else {
+        EN_ACTIONS
+    };
+    let n_act = actions.len();
+    let act_w = (kb_w - 36.0 - gap * (n_act as f32 - 1.0)) / n_act as f32;
+    for (c, (label, is_primary)) in actions.iter().enumerate() {
+        let btn_rect = Rect::from_min_size(
+            Pos2::new(kb_rect.left() + 18.0 + c as f32 * (act_w + gap), act_top),
+            Vec2::new(act_w, act_h),
+        );
+        let focused = state.search_kb_row == 4 && state.search_kb_col == c;
+        let fill = if focused {
+            TV_FOCUS_GREEN
+        } else if *is_primary {
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 48)
+        } else {
+            palette.surface_hover
+        };
+        ui.painter()
+            .rect_filled(btn_rect, CornerRadius::same(8), fill);
+        paint_focus_ring(
+            ui.painter(),
+            btn_rect,
+            CornerRadius::same(8),
+            focused,
+            ("search-kb-act", c),
+        );
+        ui.painter().text(
+            btn_rect.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            theme::semibold(14.5),
+            if focused {
+                Color32::from_rgb(0x0A, 0x14, 0x0E)
+            } else if *is_primary {
+                TV_FOCUS_GREEN
+            } else {
+                palette.text
+            },
+        );
+    }
 }
 
 fn render_page_search(
@@ -6953,10 +7239,8 @@ fn render_page_library(
             if entry.kind == LiveItemKind::LikedSongs {
                 paint_liked_songs_tile(ui, art_rect, CornerRadius::same(10), 34.0);
             } else {
-                let tex_id = state.resolve_cover(
-                    entry.image_url.as_deref(),
-                    &covers[abs_idx % covers.len()],
-                );
+                let tex_id = state
+                    .resolve_cover(entry.image_url.as_deref(), &covers[abs_idx % covers.len()]);
                 let radius = if entry.kind == LiveItemKind::Artist {
                     art_side * 0.5
                 } else {
@@ -8427,7 +8711,10 @@ fn render_fullscreen_spotifast_lyrics(
         if is_dpad_selected {
             let highlight_rect = Rect::from_min_size(
                 Pos2::new(base_x - 8.0, y_top - 4.0),
-                Vec2::new((avail_w - 8.0).max(scaled_size.x + 16.0), scaled_size.y + 8.0),
+                Vec2::new(
+                    (avail_w - 8.0).max(scaled_size.x + 16.0),
+                    scaled_size.y + 8.0,
+                ),
             );
             clipped_painter.rect_filled(
                 highlight_rect,
@@ -8443,11 +8730,8 @@ fn render_fullscreen_spotifast_lyrics(
             );
         }
 
-        let mut shape = egui::epaint::TextShape::new(
-            Pos2::ZERO,
-            Arc::clone(&entry.quiet),
-            final_color,
-        );
+        let mut shape =
+            egui::epaint::TextShape::new(Pos2::ZERO, Arc::clone(&entry.quiet), final_color);
         let draw_origin = Pos2::new(base_x, y_top);
         shape.transform(
             egui::emath::TSTransform::from_translation(draw_origin.to_vec2())
@@ -9410,7 +9694,8 @@ fn render_player_sheet(
                 cover_center + Vec2::new(-28.0 * trans_t, 0.0),
                 Vec2::splat(cover_size * out_scale),
             );
-            let prev_tex = state.resolve_cover(state.track_trans_prev_cover_url.as_deref(), cover);
+            let prev_url = state.track_trans_prev_cover_url.clone();
+            let prev_tex = state.resolve_cover(prev_url.as_deref(), cover);
             paint_rounded_cover_alpha(ui.painter(), out_rect, prev_tex, 20.0, out_alpha);
 
             let in_scale = 0.94 + 0.06 * trans_t;
