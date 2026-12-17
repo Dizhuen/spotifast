@@ -359,17 +359,17 @@ jobs:
 
           echo "=== PASS 1: ARMv7 QEMU Cortex-A9 (1 core, cgroup MemoryMax=682M = 1.5x stricter RAM, 21 MiB VRAM) ===" | tee dist/qemu-tv-bench.txt
           if sudo systemd-run --scope -p MemoryMax=682M -p MemorySwapMax=0 true 2>/dev/null; then
-            /usr/bin/time -v sudo systemd-run --scope -p MemoryMax=682M -p MemorySwapMax=0 taskset -c 0 qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
+            /usr/bin/time -v sudo systemd-run --scope -p MemoryMax=682M -p MemorySwapMax=0 taskset -c 0 qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
           else
-            /usr/bin/time -v taskset -c 0 qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
+            /usr/bin/time -v taskset -c 0 qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
           fi
 
           echo "" | tee -a dist/qemu-tv-bench.txt
           echo "=== PASS 2: ARMv7 QEMU Cortex-A9 + 1.5x stricter CPU & RAM (1 core @ 66% CPUQuota, MemoryMax=682M, 21 MiB VRAM) ===" | tee -a dist/qemu-tv-bench.txt
           if sudo systemd-run --scope -p MemoryMax=682M -p MemorySwapMax=0 -p CPUQuota=66% true 2>/dev/null; then
-            /usr/bin/time -v sudo systemd-run --scope -p MemoryMax=682M -p MemorySwapMax=0 -p CPUQuota=66% taskset -c 0 qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
+            /usr/bin/time -v sudo systemd-run --scope -p MemoryMax=682M -p MemorySwapMax=0 -p CPUQuota=66% taskset -c 0 qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
           else
-            /usr/bin/time -v taskset -c 0 cpulimit -f -l 66 -- qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
+            /usr/bin/time -v taskset -c 0 cpulimit -f -l 66 -- qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
           fi
 
           python3 - << 'PYEOF'
