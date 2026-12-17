@@ -1,0 +1,254 @@
+{
+  "schema_version": "1.0.0",
+  "last_updated": "2026-12-17",
+  "phase": "Phase 8: 80 FPS Performance Overhaul",
+  "target": {
+    "fps_min": 80,
+    "frame_p95_max_ms": 12.5,
+    "spike_max_ms": 16.6,
+    "hardware": "LG webOS 3.5 (ARMv7 Cortex-A9 + ARM Mali-400 MP, 1280x720)"
+  },
+  "baseline": {
+    "A_playlist_2000_scroll": {
+      "p50_ms": 0.300,
+      "p95_ms": 0.491,
+      "p99_ms": 0.793,
+      "max_ms": 0.793,
+      "fps_p95": 2038.15,
+      "draw_calls": 49,
+      "triangles": 5046
+    },
+    "B_fullscreen_player_active": {
+      "p50_ms": 0.314,
+      "p95_ms": 0.331,
+      "p99_ms": 0.343,
+      "max_ms": 0.343,
+      "fps_p95": 3018.86,
+      "draw_calls": 83,
+      "triangles": 12096
+    },
+    "C_fullscreen_lyrics_120": {
+      "p50_ms": 0.848,
+      "p95_ms": 0.954,
+      "p99_ms": 0.986,
+      "max_ms": 0.986,
+      "fps_p95": 1048.41,
+      "draw_calls": 75,
+      "triangles": 10862
+    },
+    "D_milkdrop_visualizer_heavy": {
+      "p50_ms": 2.431,
+      "p95_ms": 5.661,
+      "p99_ms": 5.710,
+      "max_ms": 5.710,
+      "fps_p95": 176.64,
+      "draw_calls": 84,
+      "triangles": 11282
+    },
+    "E_screen_switching": {
+      "p50_ms": 0.584,
+      "p95_ms": 0.695,
+      "p99_ms": 0.705,
+      "max_ms": 0.705,
+      "fps_p95": 1439.34,
+      "draw_calls": 49,
+      "triangles": 6151
+    },
+    "F_audio_dsp_1sec": {
+      "p50_ms": 105.173,
+      "p95_ms": 106.082,
+      "p99_ms": 106.082,
+      "max_ms": 106.082,
+      "fps_p95": 9.43,
+      "draw_calls": 0,
+      "triangles": 0,
+      "cpu_core_pct": 10.608
+    },
+    "G_gles_u32_downcast_60_draws": {
+      "p50_ms": 1.052,
+      "p95_ms": 1.099,
+      "p99_ms": 1.101,
+      "max_ms": 1.101,
+      "fps_p95": 909.98,
+      "draw_calls": 60,
+      "triangles": 24000
+    }
+  },
+  "current": {
+    "A_playlist_2000_scroll": {
+      "p50_ms": 0.300,
+      "p95_ms": 0.491,
+      "p99_ms": 0.793,
+      "max_ms": 0.793,
+      "fps_p95": 2038.15,
+      "draw_calls": 49,
+      "triangles": 5046
+    },
+    "B_fullscreen_player_active": {
+      "p50_ms": 0.314,
+      "p95_ms": 0.331,
+      "p99_ms": 0.343,
+      "max_ms": 0.343,
+      "fps_p95": 3018.86,
+      "draw_calls": 83,
+      "triangles": 12096
+    },
+    "C_fullscreen_lyrics_120": {
+      "p50_ms": 0.848,
+      "p95_ms": 0.954,
+      "p99_ms": 0.986,
+      "max_ms": 0.986,
+      "fps_p95": 1048.41,
+      "draw_calls": 75,
+      "triangles": 10862
+    },
+    "D_milkdrop_visualizer_heavy": {
+      "p50_ms": 2.431,
+      "p95_ms": 5.661,
+      "p99_ms": 5.710,
+      "max_ms": 5.710,
+      "fps_p95": 176.64,
+      "draw_calls": 84,
+      "triangles": 11282
+    },
+    "E_screen_switching": {
+      "p50_ms": 0.584,
+      "p95_ms": 0.695,
+      "p99_ms": 0.705,
+      "max_ms": 0.705,
+      "fps_p95": 1439.34,
+      "draw_calls": 49,
+      "triangles": 6151
+    },
+    "F_audio_dsp_1sec": {
+      "p50_ms": 105.173,
+      "p95_ms": 106.082,
+      "p99_ms": 106.082,
+      "max_ms": 106.082,
+      "fps_p95": 9.43,
+      "draw_calls": 0,
+      "triangles": 0,
+      "cpu_core_pct": 10.608
+    },
+    "G_gles_u32_downcast_60_draws": {
+      "p50_ms": 1.052,
+      "p95_ms": 1.099,
+      "p99_ms": 1.101,
+      "max_ms": 1.101,
+      "fps_p95": 909.98,
+      "draw_calls": 60,
+      "triangles": 24000
+    }
+  },
+  "chunks": [
+    {
+      "id": "chunk-0",
+      "title": "Chunk 0: Zero-Alloc Frame-Phase Telemetry, GPU Counters & Baseline Harness",
+      "status": "completed",
+      "root_causes": [
+        "No per-phase microsecond timing (input, bridge_sync, ui_build, tessellate, gpu_draw, swap) in main loop",
+        "No GLES2 draw-call / triangle / u32->u16 downcast / texture-upload atomic counters",
+        "No deterministic headless benchmark suite covering all 7 webOS hot paths"
+      ],
+      "before": "Uninstrumented frame loop (only coarse total/egui/gpu ms)",
+      "after": "120-frame stack FramePhaseProfiler + Relaxed AtomicU32 GPU counters + 7-scenario PERF_BENCH_JSON baseline captured",
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Pure instrumentation complete; optimization chunks 1-7 pending"
+    },
+    {
+      "id": "chunk-1",
+      "title": "Chunk 1: GLES2 Zero-Alloc u32->u16 Scratch Buffer & Mali-400 Draw-Call Reduction",
+      "status": "pending",
+      "root_causes": [
+        "webos_gl_buffer_data allocates a fresh Vec<u16> on every GL_ELEMENT_ARRAY_BUFFER upload (~49-84 allocs/frame)",
+        "Fullscreen player & visualizer emit 75-84 draw calls and 10.8k-12.1k triangles per frame on Mali-400 MP"
+      ],
+      "before": "G_gles_u32_downcast_60_draws p95=1.099ms; B_fullscreen_player_active 83 draws / 12096 tris",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Eliminate per-draw heap allocation in u32->u16 downcast and reduce Mali-400 draw calls by >=50%"
+    },
+    {
+      "id": "chunk-2",
+      "title": "Chunk 2: Fullscreen Player & Backdrop Geometry / Overdraw Optimization",
+      "status": "pending",
+      "root_causes": [
+        "Fullscreen player renders 83 draw calls and 12,096 triangles per frame due to layered rounded rects, glow rings, and clip switches"
+      ],
+      "before": "B_fullscreen_player_active p95=0.331ms, 83 draws, 12096 tris",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Cut fullscreen player draw calls and fill-rate overdraw for 80+ FPS on Mali-400 MP"
+    },
+    {
+      "id": "chunk-3",
+      "title": "Chunk 3: Synced/Unsynced 120-Line Lyrics Virtualization & Galley Caching",
+      "status": "pending",
+      "root_causes": [
+        "C_fullscreen_lyrics_120 lays out and tessellates all 120 lyric lines every frame (p95=0.954ms, 75 draws, 10862 tris)"
+      ],
+      "before": "C_fullscreen_lyrics_120 p95=0.954ms, 75 draws, 10862 tris",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Cull offscreen lyric lines to viewport window and cache wrapped galleys"
+    },
+    {
+      "id": "chunk-4",
+      "title": "Chunk 4: MilkDrop Pixel Visualizer Heavy-Preset Optimization",
+      "status": "pending",
+      "root_causes": [
+        "Worst CPU presets (PrismLattice, BlackHole, MagmaRift, Julia) hit 5.661ms p95 on host (~40-60ms on Cortex-A9)",
+        "Per-pixel transcendental math and full-frame RGBA texture re-upload every tick"
+      ],
+      "before": "D_milkdrop_visualizer_heavy p50=2.431ms, p95=5.661ms, 84 draws",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Reduce heavy preset CPU cost by >=3x via LUTs, fast math, and decoupled texture cadence"
+    },
+    {
+      "id": "chunk-5",
+      "title": "Chunk 5: 2000-Track Playlist Scroll & Screen-Switching Allocation Elimination",
+      "status": "pending",
+      "root_causes": [
+        "Per-frame String formatting and full-list scans during D-pad scrolling and page transitions",
+        "E_screen_switching spikes to 0.695ms p95 / 6151 tris on page transitions"
+      ],
+      "before": "A_playlist_2000_scroll p95=0.491ms (49 draws); E_screen_switching p95=0.695ms (49 draws)",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Zero-alloc row rendering, cached formatted durations, and fast viewport culling"
+    },
+    {
+      "id": "chunk-6",
+      "title": "Chunk 6: Audio DSP Pipeline (Resampler + 10-Band EQ + Limiter) ARMv7 Optimization",
+      "status": "pending",
+      "root_causes": [
+        "1s of 44.1->48 kHz resample + 10-band EQ + LimiterF32 + ring drain takes 106.082ms (10.61% of a fast host core unoptimized)"
+      ],
+      "before": "F_audio_dsp_1sec p95=106.082ms (10.608% core)",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Reduce audio DSP CPU footprint to leave maximum Cortex-A9 headroom for 80 FPS UI"
+    },
+    {
+      "id": "chunk-7",
+      "title": "Chunk 7: 80 FPS Frame Pacer Tuning, Mali-400 End-to-End Verification & Sign-Off",
+      "status": "pending",
+      "root_causes": [
+        "End-to-end validation of <=12.5ms p95 and <=16.6ms max spike across all 7 scenarios on ARMv7 CI & target hardware"
+      ],
+      "before": "Baseline captured in Chunk 0",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Verify all 7 scenarios meet 80 FPS / 12.5ms p95 / 16.6ms spike budget and pass full CI"
+    }
+  ]
+}

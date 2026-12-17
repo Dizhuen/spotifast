@@ -5,7 +5,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use glow::HasContext as _;
 
@@ -369,6 +369,50 @@ static REAL_GL_TEX_IMAGE_2D: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_m
 static REAL_GL_BUFFER_DATA: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static REAL_GL_DRAW_ELEMENTS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static DOWNCAST_U32_INDICES: AtomicBool = AtomicBool::new(false);
+static FRAME_DRAW_CALLS: AtomicU32 = AtomicU32::new(0);
+static FRAME_TRIANGLES: AtomicU32 = AtomicU32::new(0);
+static FRAME_U32_DOWNCASTS: AtomicU32 = AtomicU32::new(0);
+static FRAME_TEXTURE_UPLOADS: AtomicU32 = AtomicU32::new(0);
+
+/// Lightweight per-frame GPU submission counters collected with `Ordering::Relaxed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameGpuCounters {
+    pub draw_calls: u32,
+    pub triangles: u32,
+    pub u32_to_u16_downcasts: u32,
+    pub texture_uploads: u32,
+}
+
+/// Records one GPU draw call and its triangle count (zero-allocation, `Ordering::Relaxed`).
+#[inline]
+pub fn record_draw_call(triangles: u32) {
+    FRAME_DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+    FRAME_TRIANGLES.fetch_add(triangles, Ordering::Relaxed);
+}
+
+/// Records one `u32 -> u16` element-index buffer downcast (zero-allocation, `Ordering::Relaxed`).
+#[inline]
+pub fn record_u32_downcast() {
+    FRAME_U32_DOWNCASTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records one `glTexImage2D` texture upload (zero-allocation, `Ordering::Relaxed`).
+#[inline]
+pub fn record_texture_upload() {
+    FRAME_TEXTURE_UPLOADS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Atomically drains and returns the current frame's GPU counters (`Ordering::Relaxed`).
+#[inline]
+#[must_use]
+pub fn take_frame_gpu_counters() -> FrameGpuCounters {
+    FrameGpuCounters {
+        draw_calls: FRAME_DRAW_CALLS.swap(0, Ordering::Relaxed),
+        triangles: FRAME_TRIANGLES.swap(0, Ordering::Relaxed),
+        u32_to_u16_downcasts: FRAME_U32_DOWNCASTS.swap(0, Ordering::Relaxed),
+        texture_uploads: FRAME_TEXTURE_UPLOADS.swap(0, Ordering::Relaxed),
+    }
+}
 
 type GlShaderSourceFn =
     unsafe extern "C" fn(shader: u32, count: i32, string: *const *const c_char, length: *const i32);
@@ -481,6 +525,7 @@ unsafe extern "C" fn webos_gl_tex_image_2d(
         return;
     }
     let real_fn: GlTexImage2DFn = unsafe { std::mem::transmute(raw) };
+    record_texture_upload();
     let fixed_internal = translate_es2_internal_format(internalformat, format);
     unsafe {
         real_fn(
@@ -515,6 +560,7 @@ unsafe extern "C" fn webos_gl_buffer_data(
         && size > 0
         && size % 4 == 0
     {
+        record_u32_downcast();
         let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
         let u16_buf = downcast_u32_indices_to_u16(bytes);
         unsafe {
@@ -541,6 +587,7 @@ unsafe extern "C" fn webos_gl_draw_elements(
         return;
     }
     let real_fn: GlDrawElementsFn = unsafe { std::mem::transmute(raw) };
+    record_draw_call(count.max(0) as u32 / 3);
     let fixed_ty = translate_draw_elements_type(ty, DOWNCAST_U32_INDICES.load(Ordering::Relaxed));
     unsafe { real_fn(mode, count, fixed_ty, indices) };
 }
@@ -889,5 +936,20 @@ mod tests {
         assert_eq!(translate_draw_elements_type(0x1405, true), 0x1403);
         assert_eq!(translate_draw_elements_type(0x1405, false), 0x1405);
         assert_eq!(translate_draw_elements_type(0x1403, true), 0x1403);
+    }
+
+    #[test]
+    fn gpu_frame_counters_accumulate_and_reset() {
+        let _ = take_frame_gpu_counters();
+        record_draw_call(120);
+        record_draw_call(80);
+        record_u32_downcast();
+        record_texture_upload();
+        let snap = take_frame_gpu_counters();
+        assert_eq!(snap.draw_calls, 2);
+        assert_eq!(snap.triangles, 200);
+        assert_eq!(snap.u32_to_u16_downcasts, 1);
+        assert_eq!(snap.texture_uploads, 1);
+        assert_eq!(take_frame_gpu_counters(), FrameGpuCounters::default());
     }
 }

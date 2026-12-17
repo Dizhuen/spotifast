@@ -111,6 +111,49 @@
 
     <section class="kpis" id="kpis"></section>
 
+    <section id="perf-overhaul-section" style="margin:24px 0 32px;padding:20px 22px;background:linear-gradient(135deg,rgba(24,29,42,0.96),rgba(16,20,30,0.96));border:1px solid rgba(56,189,248,0.35);border-radius:18px;">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:20px;">Phase 8: 80 FPS Performance Overhaul</h2>
+        <div class="badges" id="perf-target-badges" style="margin:0;"></div>
+      </div>
+      <p class="sub" id="perf-sub" style="margin-bottom:14px;">Загрузка данных из perf_audit.json…</p>
+
+      <h3 style="margin:14px 0 8px;font-size:15px;color:var(--info);">Сценарии бенчмарка (Baseline vs Current)</h3>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Сценарий</th>
+              <th>Baseline p50 / p95 / p99 (ms)</th>
+              <th>Current p50 / p95 / p99 (ms)</th>
+              <th>FPS (p95) Base → Cur</th>
+              <th>Draw Calls Base → Cur</th>
+              <th>Triangles Base → Cur</th>
+              <th>Δ p95</th>
+            </tr>
+          </thead>
+          <tbody id="perf-scenarios-body"></tbody>
+        </table>
+      </div>
+
+      <h3 style="margin:20px 0 8px;font-size:15px;color:var(--info);">Чанки оптимизации (Chunks 0–7)</h3>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Чанк</th>
+              <th>Статус</th>
+              <th>Ключевые находки / До → После</th>
+              <th>Вердикт критика</th>
+              <th>Раунды</th>
+              <th>Остаточный разрыв</th>
+            </tr>
+          </thead>
+          <tbody id="perf-chunks-body"></tbody>
+        </table>
+      </div>
+    </section>
+
     <h2>Куски аудита и Critic Gate</h2>
     <table>
       <thead>
@@ -829,6 +872,262 @@
   }
 }
   </script>
+  <script id="embedded-perf-audit" type="application/json">
+{
+  "schema_version": "1.0.0",
+  "last_updated": "2026-12-17",
+  "phase": "Phase 8: 80 FPS Performance Overhaul",
+  "target": {
+    "fps_min": 80,
+    "frame_p95_max_ms": 12.5,
+    "spike_max_ms": 16.6,
+    "hardware": "LG webOS 3.5 (ARMv7 Cortex-A9 + ARM Mali-400 MP, 1280x720)"
+  },
+  "baseline": {
+    "A_playlist_2000_scroll": {
+      "p50_ms": 0.300,
+      "p95_ms": 0.491,
+      "p99_ms": 0.793,
+      "max_ms": 0.793,
+      "fps_p95": 2038.15,
+      "draw_calls": 49,
+      "triangles": 5046
+    },
+    "B_fullscreen_player_active": {
+      "p50_ms": 0.314,
+      "p95_ms": 0.331,
+      "p99_ms": 0.343,
+      "max_ms": 0.343,
+      "fps_p95": 3018.86,
+      "draw_calls": 83,
+      "triangles": 12096
+    },
+    "C_fullscreen_lyrics_120": {
+      "p50_ms": 0.848,
+      "p95_ms": 0.954,
+      "p99_ms": 0.986,
+      "max_ms": 0.986,
+      "fps_p95": 1048.41,
+      "draw_calls": 75,
+      "triangles": 10862
+    },
+    "D_milkdrop_visualizer_heavy": {
+      "p50_ms": 2.431,
+      "p95_ms": 5.661,
+      "p99_ms": 5.710,
+      "max_ms": 5.710,
+      "fps_p95": 176.64,
+      "draw_calls": 84,
+      "triangles": 11282
+    },
+    "E_screen_switching": {
+      "p50_ms": 0.584,
+      "p95_ms": 0.695,
+      "p99_ms": 0.705,
+      "max_ms": 0.705,
+      "fps_p95": 1439.34,
+      "draw_calls": 49,
+      "triangles": 6151
+    },
+    "F_audio_dsp_1sec": {
+      "p50_ms": 105.173,
+      "p95_ms": 106.082,
+      "p99_ms": 106.082,
+      "max_ms": 106.082,
+      "fps_p95": 9.43,
+      "draw_calls": 0,
+      "triangles": 0,
+      "cpu_core_pct": 10.608
+    },
+    "G_gles_u32_downcast_60_draws": {
+      "p50_ms": 1.052,
+      "p95_ms": 1.099,
+      "p99_ms": 1.101,
+      "max_ms": 1.101,
+      "fps_p95": 909.98,
+      "draw_calls": 60,
+      "triangles": 24000
+    }
+  },
+  "current": {
+    "A_playlist_2000_scroll": {
+      "p50_ms": 0.300,
+      "p95_ms": 0.491,
+      "p99_ms": 0.793,
+      "max_ms": 0.793,
+      "fps_p95": 2038.15,
+      "draw_calls": 49,
+      "triangles": 5046
+    },
+    "B_fullscreen_player_active": {
+      "p50_ms": 0.314,
+      "p95_ms": 0.331,
+      "p99_ms": 0.343,
+      "max_ms": 0.343,
+      "fps_p95": 3018.86,
+      "draw_calls": 83,
+      "triangles": 12096
+    },
+    "C_fullscreen_lyrics_120": {
+      "p50_ms": 0.848,
+      "p95_ms": 0.954,
+      "p99_ms": 0.986,
+      "max_ms": 0.986,
+      "fps_p95": 1048.41,
+      "draw_calls": 75,
+      "triangles": 10862
+    },
+    "D_milkdrop_visualizer_heavy": {
+      "p50_ms": 2.431,
+      "p95_ms": 5.661,
+      "p99_ms": 5.710,
+      "max_ms": 5.710,
+      "fps_p95": 176.64,
+      "draw_calls": 84,
+      "triangles": 11282
+    },
+    "E_screen_switching": {
+      "p50_ms": 0.584,
+      "p95_ms": 0.695,
+      "p99_ms": 0.705,
+      "max_ms": 0.705,
+      "fps_p95": 1439.34,
+      "draw_calls": 49,
+      "triangles": 6151
+    },
+    "F_audio_dsp_1sec": {
+      "p50_ms": 105.173,
+      "p95_ms": 106.082,
+      "p99_ms": 106.082,
+      "max_ms": 106.082,
+      "fps_p95": 9.43,
+      "draw_calls": 0,
+      "triangles": 0,
+      "cpu_core_pct": 10.608
+    },
+    "G_gles_u32_downcast_60_draws": {
+      "p50_ms": 1.052,
+      "p95_ms": 1.099,
+      "p99_ms": 1.101,
+      "max_ms": 1.101,
+      "fps_p95": 909.98,
+      "draw_calls": 60,
+      "triangles": 24000
+    }
+  },
+  "chunks": [
+    {
+      "id": "chunk-0",
+      "title": "Chunk 0: Zero-Alloc Frame-Phase Telemetry, GPU Counters & Baseline Harness",
+      "status": "completed",
+      "root_causes": [
+        "No per-phase microsecond timing (input, bridge_sync, ui_build, tessellate, gpu_draw, swap) in main loop",
+        "No GLES2 draw-call / triangle / u32->u16 downcast / texture-upload atomic counters",
+        "No deterministic headless benchmark suite covering all 7 webOS hot paths"
+      ],
+      "before": "Uninstrumented frame loop (only coarse total/egui/gpu ms)",
+      "after": "120-frame stack FramePhaseProfiler + Relaxed AtomicU32 GPU counters + 7-scenario PERF_BENCH_JSON baseline captured",
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Pure instrumentation complete; optimization chunks 1-7 pending"
+    },
+    {
+      "id": "chunk-1",
+      "title": "Chunk 1: GLES2 Zero-Alloc u32->u16 Scratch Buffer & Mali-400 Draw-Call Reduction",
+      "status": "pending",
+      "root_causes": [
+        "webos_gl_buffer_data allocates a fresh Vec<u16> on every GL_ELEMENT_ARRAY_BUFFER upload (~49-84 allocs/frame)",
+        "Fullscreen player & visualizer emit 75-84 draw calls and 10.8k-12.1k triangles per frame on Mali-400 MP"
+      ],
+      "before": "G_gles_u32_downcast_60_draws p95=1.099ms; B_fullscreen_player_active 83 draws / 12096 tris",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Eliminate per-draw heap allocation in u32->u16 downcast and reduce Mali-400 draw calls by >=50%"
+    },
+    {
+      "id": "chunk-2",
+      "title": "Chunk 2: Fullscreen Player & Backdrop Geometry / Overdraw Optimization",
+      "status": "pending",
+      "root_causes": [
+        "Fullscreen player renders 83 draw calls and 12,096 triangles per frame due to layered rounded rects, glow rings, and clip switches"
+      ],
+      "before": "B_fullscreen_player_active p95=0.331ms, 83 draws, 12096 tris",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Cut fullscreen player draw calls and fill-rate overdraw for 80+ FPS on Mali-400 MP"
+    },
+    {
+      "id": "chunk-3",
+      "title": "Chunk 3: Synced/Unsynced 120-Line Lyrics Virtualization & Galley Caching",
+      "status": "pending",
+      "root_causes": [
+        "C_fullscreen_lyrics_120 lays out and tessellates all 120 lyric lines every frame (p95=0.954ms, 75 draws, 10862 tris)"
+      ],
+      "before": "C_fullscreen_lyrics_120 p95=0.954ms, 75 draws, 10862 tris",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Cull offscreen lyric lines to viewport window and cache wrapped galleys"
+    },
+    {
+      "id": "chunk-4",
+      "title": "Chunk 4: MilkDrop Pixel Visualizer Heavy-Preset Optimization",
+      "status": "pending",
+      "root_causes": [
+        "Worst CPU presets (PrismLattice, BlackHole, MagmaRift, Julia) hit 5.661ms p95 on host (~40-60ms on Cortex-A9)",
+        "Per-pixel transcendental math and full-frame RGBA texture re-upload every tick"
+      ],
+      "before": "D_milkdrop_visualizer_heavy p50=2.431ms, p95=5.661ms, 84 draws",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Reduce heavy preset CPU cost by >=3x via LUTs, fast math, and decoupled texture cadence"
+    },
+    {
+      "id": "chunk-5",
+      "title": "Chunk 5: 2000-Track Playlist Scroll & Screen-Switching Allocation Elimination",
+      "status": "pending",
+      "root_causes": [
+        "Per-frame String formatting and full-list scans during D-pad scrolling and page transitions",
+        "E_screen_switching spikes to 0.695ms p95 / 6151 tris on page transitions"
+      ],
+      "before": "A_playlist_2000_scroll p95=0.491ms (49 draws); E_screen_switching p95=0.695ms (49 draws)",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Zero-alloc row rendering, cached formatted durations, and fast viewport culling"
+    },
+    {
+      "id": "chunk-6",
+      "title": "Chunk 6: Audio DSP Pipeline (Resampler + 10-Band EQ + Limiter) ARMv7 Optimization",
+      "status": "pending",
+      "root_causes": [
+        "1s of 44.1->48 kHz resample + 10-band EQ + LimiterF32 + ring drain takes 106.082ms (10.61% of a fast host core unoptimized)"
+      ],
+      "before": "F_audio_dsp_1sec p95=106.082ms (10.608% core)",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Reduce audio DSP CPU footprint to leave maximum Cortex-A9 headroom for 80 FPS UI"
+    },
+    {
+      "id": "chunk-7",
+      "title": "Chunk 7: 80 FPS Frame Pacer Tuning, Mali-400 End-to-End Verification & Sign-Off",
+      "status": "pending",
+      "root_causes": [
+        "End-to-end validation of <=12.5ms p95 and <=16.6ms max spike across all 7 scenarios on ARMv7 CI & target hardware"
+      ],
+      "before": "Baseline captured in Chunk 0",
+      "after": null,
+      "critic_verdict": "PENDING",
+      "critic_rounds": 0,
+      "remaining_gap": "Verify all 7 scenarios meet 80 FPS / 12.5ms p95 / 16.6ms spike budget and pass full CI"
+    }
+  ]
+}
+  </script>
   <script>
     let STATE = null;
     function esc(v) {
@@ -944,6 +1243,70 @@
       .then(r => r.ok ? r.json() : Promise.reject())
       .then(render)
       .catch(() => render(JSON.parse(document.getElementById("embedded-progress").textContent)));
+
+    function statusBadge(st) {
+      if (st === "completed" || st === "done") return badge(st, "green");
+      if (st === "in_progress") return badge(st, "warn");
+      return badge(st || "pending");
+    }
+    function renderPerfAudit(perf) {
+      if (!perf) return;
+      const t = perf.target || {};
+      document.getElementById("perf-target-badges").innerHTML = [
+        badge(`Target >= ${t.fps_min ?? 80} FPS`, "green"),
+        badge(`p95 <= ${t.frame_p95_max_ms ?? 12.5} ms`, "mono"),
+        badge(`spike <= ${t.spike_max_ms ?? 16.6} ms`, "warn"),
+        badge(`Обновлено: ${perf.last_updated || ""}`)
+      ].join("");
+      document.getElementById("perf-sub").textContent =
+        `Целевое железо: ${t.hardware || "LG webOS 3.5"} · Живые замеры из audit/perf_audit.json`;
+
+      const base = perf.baseline || {};
+      const cur = perf.current || base;
+      const keys = Object.keys(base);
+      document.getElementById("perf-scenarios-body").innerHTML = keys.map(k => {
+        const b = base[k] || {};
+        const c = cur[k] || b;
+        const bp95 = Number(b.p95_ms || 0);
+        const cp95 = Number(c.p95_ms || 0);
+        const deltaPct = bp95 > 0 ? ((cp95 - bp95) / bp95) * 100 : 0;
+        const deltaStr = deltaPct === 0 ? "0.0%" : `${deltaPct > 0 ? "+" : ""}${deltaPct.toFixed(1)}%`;
+        const deltaCls = deltaPct < -5 ? "green" : deltaPct > 5 ? "danger" : "mono";
+        const extra = c.cpu_core_pct != null ? ` (${Number(c.cpu_core_pct).toFixed(2)}% core)` : "";
+        return `
+          <tr>
+            <td style="font-family:var(--mono);font-size:12px;"><strong>${esc(k)}</strong>${esc(extra)}</td>
+            <td style="font-family:var(--mono);font-size:12px;">${Number(b.p50_ms || 0).toFixed(3)} / ${bp95.toFixed(3)} / ${Number(b.p99_ms || 0).toFixed(3)}</td>
+            <td style="font-family:var(--mono);font-size:12px;">${Number(c.p50_ms || 0).toFixed(3)} / ${cp95.toFixed(3)} / ${Number(c.p99_ms || 0).toFixed(3)}</td>
+            <td style="font-family:var(--mono);font-size:12px;">${Number(b.fps_p95 || 0).toFixed(1)} → <strong>${Number(c.fps_p95 || 0).toFixed(1)}</strong></td>
+            <td style="font-family:var(--mono);font-size:12px;">${esc(b.draw_calls ?? 0)} → ${esc(c.draw_calls ?? 0)}</td>
+            <td style="font-family:var(--mono);font-size:12px;">${esc(b.triangles ?? 0)} → ${esc(c.triangles ?? 0)}</td>
+            <td>${badge(deltaStr, deltaCls)}</td>
+          </tr>`;
+      }).join("");
+
+      const pChunks = perf.chunks || [];
+      document.getElementById("perf-chunks-body").innerHTML = pChunks.map(ch => {
+        const causes = (ch.root_causes || []).map(rc => `<li>${esc(rc)}</li>`).join("");
+        const ba = ch.after
+          ? `<div style="margin-top:4px;font-size:12px;color:#86efac;"><strong>После:</strong> ${esc(ch.after)}</div>`
+          : `<div style="margin-top:4px;font-size:12px;color:var(--muted);"><strong>До:</strong> ${esc(ch.before || "—")}</div>`;
+        return `
+          <tr>
+            <td><strong>${esc(ch.title)}</strong></td>
+            <td>${statusBadge(ch.status)}</td>
+            <td><ul style="margin:0;padding-left:16px;font-size:12px;color:var(--muted);">${causes}</ul>${ba}</td>
+            <td>${verdictBadge(ch.critic_verdict)}</td>
+            <td style="font-family:var(--mono);">${esc(ch.critic_rounds ?? 0)}</td>
+            <td style="font-size:12px;color:var(--muted);">${esc(ch.remaining_gap || "—")}</td>
+          </tr>`;
+      }).join("");
+    }
+
+    fetch("./perf_audit.json")
+      .then(r => r.ok ? r.json() : Promise.reject())
+      .then(renderPerfAudit)
+      .catch(() => renderPerfAudit(JSON.parse(document.getElementById("embedded-perf-audit").textContent)));
   </script>
 </body>
 </html>

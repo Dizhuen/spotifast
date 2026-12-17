@@ -21,3 +21,5 @@ pub mod tls;
 pub mod tv_auth;
 pub mod tv_ui;
 pub mod visualizer;
+#[cfg(test)]
+mod perf_bench;

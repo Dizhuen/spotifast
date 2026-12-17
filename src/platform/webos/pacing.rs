@@ -238,6 +238,215 @@ pub struct FrameSample {
     pub triangles: u32,
 }
 
+
+/// Fixed capacity of the zero-allocation [`FramePhaseProfiler`] ring buffer.
+pub const FRAME_PHASE_RING_CAPACITY: usize = TELEMETRY_WINDOW_FRAMES;
+
+/// Target 60 FPS frame budget threshold in microseconds (16.6 ms).
+pub const OVER_16_6MS_THRESHOLD_US: u32 = 16_600;
+
+/// Per-frame microsecond phase breakdown and GPU counter sample (stack-only, zero heap allocs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FramePhaseSample {
+    pub input_us: u32,
+    pub bridge_sync_us: u32,
+    pub ui_build_us: u32,
+    pub tessellate_us: u32,
+    pub gpu_upload_us: u32,
+    pub gpu_draw_us: u32,
+    pub swap_us: u32,
+    pub total_us: u32,
+    pub draw_calls: u32,
+    pub triangles: u32,
+    pub u32_to_u16_downcasts: u32,
+    pub texture_uploads: u32,
+}
+
+/// Fixed-size zero-allocation ring buffer of [`FramePhaseSample`]s (120 frames).
+#[derive(Debug, Clone)]
+pub struct FramePhaseProfiler {
+    samples: [FramePhaseSample; FRAME_PHASE_RING_CAPACITY],
+    head: usize,
+    len: usize,
+    total_recorded: u64,
+}
+
+impl Default for FramePhaseProfiler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FramePhaseProfiler {
+    /// Creates an empty fixed-size ring buffer without heap allocation.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            samples: [FramePhaseSample {
+                input_us: 0,
+                bridge_sync_us: 0,
+                ui_build_us: 0,
+                tessellate_us: 0,
+                gpu_upload_us: 0,
+                gpu_draw_us: 0,
+                swap_us: 0,
+                total_us: 0,
+                draw_calls: 0,
+                triangles: 0,
+                u32_to_u16_downcasts: 0,
+                texture_uploads: 0,
+            }; FRAME_PHASE_RING_CAPACITY],
+            head: 0,
+            len: 0,
+            total_recorded: 0,
+        }
+    }
+
+    /// Records a new sample into the ring buffer with zero heap allocations.
+    #[inline]
+    pub fn record(&mut self, sample: FramePhaseSample) {
+        self.samples[self.head] = sample;
+        self.head = (self.head + 1) % FRAME_PHASE_RING_CAPACITY;
+        if self.len < FRAME_PHASE_RING_CAPACITY {
+            self.len += 1;
+        }
+        self.total_recorded = self.total_recorded.saturating_add(1);
+    }
+
+    /// Number of samples currently stored in the sliding window (`0..=120`).
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if no samples have been recorded yet.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Total number of frames ever recorded.
+    #[must_use]
+    pub const fn total_recorded(&self) -> u64 {
+        self.total_recorded
+    }
+
+    /// Most recently recorded sample, if any.
+    #[must_use]
+    pub fn last(&self) -> Option<FramePhaseSample> {
+        if self.len == 0 {
+            return None;
+        }
+        let idx = if self.head == 0 {
+            FRAME_PHASE_RING_CAPACITY - 1
+        } else {
+            self.head - 1
+        };
+        Some(self.samples[idx])
+    }
+
+    fn percentile_total_us(&self, percentile: f64) -> u32 {
+        if self.len == 0 {
+            return 0;
+        }
+        let mut scratch = [0_u32; FRAME_PHASE_RING_CAPACITY];
+        for (dst, src) in scratch.iter_mut().take(self.len).zip(self.samples.iter()) {
+            *dst = src.total_us;
+        }
+        let active = &mut scratch[..self.len];
+        active.sort_unstable();
+        let rank = ((percentile / 100.0) * (self.len as f64)).ceil() as usize;
+        let idx = rank.saturating_sub(1).min(self.len - 1);
+        active[idx]
+    }
+
+    /// Median (p50) total frame time in milliseconds.
+    #[must_use]
+    pub fn p50_ms(&self) -> f32 {
+        self.percentile_total_us(50.0) as f32 / 1000.0
+    }
+
+    /// 95th percentile total frame time in milliseconds.
+    #[must_use]
+    pub fn p95_ms(&self) -> f32 {
+        self.percentile_total_us(95.0) as f32 / 1000.0
+    }
+
+    /// 99th percentile total frame time in milliseconds.
+    #[must_use]
+    pub fn p99_ms(&self) -> f32 {
+        self.percentile_total_us(99.0) as f32 / 1000.0
+    }
+
+    /// Effective FPS derived from `p95_ms()` (`1000.0 / p95_ms`), or `0.0` when empty.
+    #[must_use]
+    pub fn effective_fps_p95(&self) -> f32 {
+        let p95 = self.p95_ms();
+        if p95 > 0.0 { 1000.0 / p95 } else { 0.0 }
+    }
+
+    /// Number of frames in the window exceeding 16.6 ms (`total_us > 16_600`).
+    #[must_use]
+    pub fn over_16_6ms_count(&self) -> u32 {
+        let mut count = 0_u32;
+        for sample in self.samples.iter().take(self.len) {
+            if sample.total_us > OVER_16_6MS_THRESHOLD_US {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    /// Serializes the phase profiler summary into a compact JSON object fragment.
+    #[must_use]
+    pub fn to_json_fragment(&self) -> String {
+        let n = self.len.max(1) as u64;
+        let mut sum_input = 0_u64;
+        let mut sum_bridge = 0_u64;
+        let mut sum_ui = 0_u64;
+        let mut sum_tess = 0_u64;
+        let mut sum_upload = 0_u64;
+        let mut sum_draw = 0_u64;
+        let mut sum_swap = 0_u64;
+        for s in self.samples.iter().take(self.len) {
+            sum_input += u64::from(s.input_us);
+            sum_bridge += u64::from(s.bridge_sync_us);
+            sum_ui += u64::from(s.ui_build_us);
+            sum_tess += u64::from(s.tessellate_us);
+            sum_upload += u64::from(s.gpu_upload_us);
+            sum_draw += u64::from(s.gpu_draw_us);
+            sum_swap += u64::from(s.swap_us);
+        }
+        let last = self.last().unwrap_or_default();
+        format!(
+            concat!(
+                "{{\"samples\":{},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},",
+                "\"effective_fps_p95\":{:.2},\"over_16_6ms_count\":{},",
+                "\"avg_input_us\":{},\"avg_bridge_sync_us\":{},\"avg_ui_build_us\":{},",
+                "\"avg_tessellate_us\":{},\"avg_gpu_upload_us\":{},\"avg_gpu_draw_us\":{},\"avg_swap_us\":{},",
+                "\"last_draw_calls\":{},\"last_triangles\":{},\"last_u32_to_u16_downcasts\":{},\"last_texture_uploads\":{}}}"
+            ),
+            self.len,
+            finite_or_zero(self.p50_ms()),
+            finite_or_zero(self.p95_ms()),
+            finite_or_zero(self.p99_ms()),
+            finite_or_zero(self.effective_fps_p95()),
+            self.over_16_6ms_count(),
+            if self.len == 0 { 0 } else { sum_input / n },
+            if self.len == 0 { 0 } else { sum_bridge / n },
+            if self.len == 0 { 0 } else { sum_ui / n },
+            if self.len == 0 { 0 } else { sum_tess / n },
+            if self.len == 0 { 0 } else { sum_upload / n },
+            if self.len == 0 { 0 } else { sum_draw / n },
+            if self.len == 0 { 0 } else { sum_swap / n },
+            last.draw_calls,
+            last.triangles,
+            last.u32_to_u16_downcasts,
+            last.texture_uploads,
+        )
+    }
+}
+
 /// Aggregated telemetry snapshot suitable for diagnostics and `/status.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetrySnapshot {
@@ -262,6 +471,7 @@ pub struct TelemetrySnapshot {
     pub last_triangles: u32,
     pub live_vram_bytes: u64,
     pub live_textures: u32,
+    pub frame_phases_json: String,
 }
 
 impl TelemetrySnapshot {
@@ -280,7 +490,7 @@ impl TelemetrySnapshot {
                 "\"avg_egui_cpu_ms\":{:.3},\"avg_gpu_swap_ms\":{:.3},\"fps_estimate\":{:.2},",
                 "\"dropped_frames\":{},\"idle_wakeups_skipped\":{},",
                 "\"last_draw_calls\":{},\"last_vertices\":{},\"last_triangles\":{},",
-                "\"live_vram_bytes\":{},\"live_textures\":{}}}"
+                "\"live_vram_bytes\":{},\"live_textures\":{},\"frame_phases\":{}}}"
             ),
             self.power_mode.as_str(),
             self.target_fps,
@@ -303,6 +513,11 @@ impl TelemetrySnapshot {
             self.last_triangles,
             self.live_vram_bytes,
             self.live_textures,
+            if self.frame_phases_json.is_empty() {
+                "{}"
+            } else {
+                self.frame_phases_json.as_str()
+            },
         )
     }
 }
@@ -372,6 +587,7 @@ pub struct RuntimeTelemetry {
     cpu_percent: f32,
     idle_cpu_percent: Option<f32>,
     animating_cpu_percent: Option<f32>,
+    phase_profiler: FramePhaseProfiler,
 }
 
 impl RuntimeTelemetry {
@@ -395,6 +611,7 @@ impl RuntimeTelemetry {
             cpu_percent: 0.0,
             idle_cpu_percent: None,
             animating_cpu_percent: None,
+            phase_profiler: FramePhaseProfiler::new(),
         }
     }
 
@@ -415,6 +632,24 @@ impl RuntimeTelemetry {
             }
             _ => PowerMode::Idle,
         }
+    }
+
+    /// Records a zero-allocation per-frame phase breakdown sample.
+    #[inline]
+    pub fn record_phase_sample(&mut self, sample: FramePhaseSample) {
+        self.phase_profiler.record(sample);
+    }
+
+    /// Returns a reference to the fixed-size [`FramePhaseProfiler`].
+    #[must_use]
+    pub const fn phase_profiler(&self) -> &FramePhaseProfiler {
+        &self.phase_profiler
+    }
+
+    /// Serializes the full runtime telemetry (including `frame_phases`) to a compact JSON fragment.
+    #[must_use]
+    pub fn to_json_fragment(&self, now: Instant) -> String {
+        self.snapshot(now).to_json_fragment()
     }
 
     /// Records a rendered frame sample into the 120-frame sliding window.
@@ -529,6 +764,7 @@ impl RuntimeTelemetry {
             last_triangles: last.map_or(0, |f| f.triangles),
             live_vram_bytes: self.live_vram_bytes,
             live_textures: self.live_textures,
+            frame_phases_json: self.phase_profiler.to_json_fragment(),
         }
     }
 }
@@ -701,5 +937,45 @@ mod tests {
         assert!(json.contains("\"p95_frame_ms\":10.000"));
         assert!(json.contains("\"p99_frame_ms\":26.000"));
         assert!(json.contains("\"live_vram_bytes\":2097152"));
+        assert!(json.contains("\"frame_phases\":{"));
+    }
+
+    #[test]
+    fn frame_phase_profiler_ring_buffer_percentiles_and_json() {
+        let mut profiler = FramePhaseProfiler::new();
+        assert!(profiler.is_empty());
+        assert_eq!(profiler.p50_ms(), 0.0);
+        assert_eq!(profiler.effective_fps_p95(), 0.0);
+
+        for i in 0..140_u32 {
+            let total_us = if i < 130 { 8_000 } else if i < 138 { 12_000 } else { 20_000 };
+            profiler.record(FramePhaseSample {
+                input_us: 200,
+                bridge_sync_us: 300,
+                ui_build_us: 3_000,
+                tessellate_us: 1_500,
+                gpu_upload_us: 500,
+                gpu_draw_us: 2_000,
+                swap_us: 500,
+                total_us,
+                draw_calls: 24,
+                triangles: 1_200,
+                u32_to_u16_downcasts: 24,
+                texture_uploads: 1,
+            });
+        }
+
+        assert_eq!(profiler.len(), FRAME_PHASE_RING_CAPACITY);
+        assert_eq!(profiler.total_recorded(), 140);
+        assert!((profiler.p50_ms() - 8.0).abs() < 0.001);
+        assert!((profiler.p95_ms() - 12.0).abs() < 0.001);
+        assert!((profiler.p99_ms() - 20.0).abs() < 0.001);
+        assert!((profiler.effective_fps_p95() - (1000.0 / 12.0)).abs() < 0.05);
+        assert_eq!(profiler.over_16_6ms_count(), 2);
+
+        let frag = profiler.to_json_fragment();
+        assert!(frag.contains("\"samples\":120"));
+        assert!(frag.contains("\"over_16_6ms_count\":2"));
+        assert!(frag.contains("\"last_u32_to_u16_downcasts\":24"));
     }
 }

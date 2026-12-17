@@ -33,6 +33,7 @@ use crate::platform::webos::display::{
 };
 use crate::platform::webos::gles_renderer::{
     WebOsGlContext, check_gl_errors, create_webos_gl_context, split_primitives_for_u16_indices,
+    take_frame_gpu_counters,
 };
 use crate::platform::webos::input::TvInputAdapter;
 use crate::platform::webos::lifecycle::{
@@ -41,7 +42,7 @@ use crate::platform::webos::lifecycle::{
 };
 use crate::platform::webos::live_bridge::{AuthTokenFetcher, LiveCommand, WebOsLiveBridge};
 use crate::platform::webos::log_server;
-use crate::platform::webos::pacing::{FramePacer, FrameSample, RuntimeTelemetry};
+use crate::platform::webos::pacing::{FramePacer, FramePhaseSample, FrameSample, RuntimeTelemetry};
 use crate::platform::webos::power::WebOsPower;
 use crate::platform::webos::tv_auth::{QrMatrix, TvAuthCommand, TvAuthCompanion};
 use crate::platform::webos::tv_ui::{TvUiState, render_tv_ui};
@@ -566,6 +567,7 @@ fn run_webos_inner(
 
         let mut got_input_or_wake = false;
         let mut pending_lifecycle_events: Vec<LifecycleEvent> = Vec::new();
+        let input_start = Instant::now();
 
         if got_event {
             let current_metrics = window.query_metrics();
@@ -762,6 +764,12 @@ fn run_webos_inner(
             }
         }
 
+        let input_us = if got_event {
+            input_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32
+        } else {
+            0
+        };
+
         // Process lifecycle transitions deterministically
         if !pending_lifecycle_events.is_empty() {
             let mut rt = ShellRuntime {
@@ -836,6 +844,7 @@ fn run_webos_inner(
             guard: &texture_guard,
         };
 
+        let bridge_sync_start = Instant::now();
         if let Some(ref auth) = auth_companion
             && (frame_idx == 0
                 || got_input_or_wake
@@ -911,7 +920,12 @@ fn run_webos_inner(
         let dt = last_tv_tick.elapsed().as_secs_f32();
         last_tv_tick = Instant::now();
         tv_ui.tick(dt);
+        let bridge_sync_us = bridge_sync_start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u32::MAX)) as u32;
 
+        let ui_build_start = Instant::now();
         let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
             render_tv_ui(ui, &palette, &showcase_info, &mut tv_ui);
         });
@@ -947,16 +961,27 @@ fn run_webos_inner(
             .unwrap_or(Duration::MAX);
 
         let _tex_report = texture_guard.sanitize_textures_delta(&mut full_output.textures_delta);
+        let delta_tex_uploads = full_output.textures_delta.set.len() as u32;
         vram_tracker.set_tracked_textures(texture_guard.live_texture_count() as u32);
+        let ui_build_us = ui_build_start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u32::MAX)) as u32;
 
+        let tess_start = Instant::now();
         let mut clipped_primitives =
             egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
         if gfx.gl_ctx.capabilities.use_u16_indices {
             clipped_primitives = split_primitives_for_u16_indices(clipped_primitives);
         }
         let (draw_calls, vertices, triangles) = count_mesh_stats(&clipped_primitives);
+        let tessellate_us = tess_start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u32::MAX)) as u32;
         let egui_cpu_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
 
+        let _ = take_frame_gpu_counters();
         let gpu_start = Instant::now();
         unsafe {
             gfx.gl_ctx
@@ -977,6 +1002,11 @@ fn run_webos_inner(
             &clipped_primitives,
             &mut full_output.textures_delta,
         );
+        let gpu_draw_us = gpu_start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u32::MAX)) as u32;
+        let gpu_counters = take_frame_gpu_counters();
 
         frame_idx = frame_idx.saturating_add(1);
         // Calling glGetError() every frame forces a full CPU-GPU pipeline stall on Mali-400.
@@ -1028,9 +1058,18 @@ fn run_webos_inner(
             screenshot_taken = true;
         }
 
+        let swap_start = Instant::now();
         window.swap_buffers();
+        let swap_us = swap_start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u32::MAX)) as u32;
         let gpu_swap_ms = gpu_start.elapsed().as_secs_f32() * 1000.0;
         let frame_total_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        let total_us = frame_start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u32::MAX)) as u32;
 
         let frame_end = Instant::now();
         lifecycle.mark_stable_frame();
@@ -1040,13 +1079,38 @@ fn run_webos_inner(
             texture_guard.live_texture_count() as u32,
             texture_guard.live_vram_bytes() as u64,
         );
+        let effective_draw_calls = if gpu_counters.draw_calls > 0 {
+            gpu_counters.draw_calls
+        } else {
+            draw_calls
+        };
+        let effective_triangles = if gpu_counters.triangles > 0 {
+            gpu_counters.triangles
+        } else {
+            triangles
+        };
+        let effective_tex_uploads = gpu_counters.texture_uploads.max(delta_tex_uploads);
+        telemetry.record_phase_sample(FramePhaseSample {
+            input_us,
+            bridge_sync_us,
+            ui_build_us,
+            tessellate_us,
+            gpu_upload_us: 0,
+            gpu_draw_us,
+            swap_us,
+            total_us,
+            draw_calls: effective_draw_calls,
+            triangles: effective_triangles,
+            u32_to_u16_downcasts: gpu_counters.u32_to_u16_downcasts,
+            texture_uploads: effective_tex_uploads,
+        });
         telemetry.record_frame(FrameSample {
             frame_total_ms,
             egui_cpu_ms,
             gpu_submit_and_swap_ms: gpu_swap_ms,
-            draw_calls,
+            draw_calls: effective_draw_calls,
             vertices,
-            triangles,
+            triangles: effective_triangles,
         });
         if frame_idx <= 5 || last_telemetry_publish.elapsed() >= Duration::from_secs(1) {
             telemetry.sample_process_cpu(frame_end);
