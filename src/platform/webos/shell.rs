@@ -215,9 +215,9 @@ fn summarize_live_command(cmd: &LiveCommand) -> Option<String> {
         }
         LiveCommand::LoadLibrarySection(sec) => format!("LoadLibrarySection({sec:?})"),
         LiveCommand::OpenLikedSongs => "OpenLikedSongs".to_string(),
-        LiveCommand::OpenPlaylist { title, .. } => format!("OpenPlaylist("{title}")"),
-        LiveCommand::OpenAlbum { title, .. } => format!("OpenAlbum("{title}")"),
-        LiveCommand::OpenArtist { name, .. } => format!("OpenArtist("{name}")"),
+        LiveCommand::OpenPlaylist { title, .. } => format!("OpenPlaylist(\"{title}\")"),
+        LiveCommand::OpenAlbum { title, .. } => format!("OpenAlbum(\"{title}\")"),
+        LiveCommand::OpenArtist { name, .. } => format!("OpenArtist(\"{name}\")"),
         LiveCommand::LoadMoreLikedSongs => "LoadMoreLikedSongs".to_string(),
         LiveCommand::PlayTracks {
             uris,
@@ -227,7 +227,7 @@ fn summarize_live_command(cmd: &LiveCommand) -> Option<String> {
             pick_random_first,
             ..
         } => format!(
-            "PlayTracks("{}" — "{}", idx={start_index}/{}, shuffle={shuffle}, rand={pick_random_first})",
+            "PlayTracks(\"{}\" — \"{}\", idx={start_index}/{}, shuffle={shuffle}, rand={pick_random_first})",
             track.title,
             track.artist,
             uris.len()
@@ -251,12 +251,12 @@ fn summarize_live_command(cmd: &LiveCommand) -> Option<String> {
                 .as_ref()
                 .map(|t| t.title.as_str())
                 .unwrap_or(uri.as_str());
-            format!("ToggleLikeTrack("{name}")")
+            format!("ToggleLikeTrack(\"{name}\")")
         }
         LiveCommand::FetchLyrics { title, artist, .. } => {
-            format!("FetchLyrics("{title}" — "{artist}")")
+            format!("FetchLyrics(\"{title}\" — \"{artist}\")")
         }
-        LiveCommand::Search { query } => format!("Search("{query}")"),
+        LiveCommand::Search { query } => format!("Search(\"{query}\")"),
         LiveCommand::ClearSearch => "ClearSearch".to_string(),
         LiveCommand::UpdateEq(eq) => format!(
             "UpdateEq(on={}, preamp={:.1}dB, mono={})",
