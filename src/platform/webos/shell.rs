@@ -1432,7 +1432,7 @@ fn run_webos_inner(
                     snap.avg_frame_ms, snap.live_vram_bytes, snap.last_draw_calls
                 ),
             );
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(600));
             let mut rt = ShellRuntime {
                 window: &mut window,
                 graphics: &mut graphics,
