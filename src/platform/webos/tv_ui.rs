@@ -896,13 +896,30 @@ impl TvUiState {
             if total <= 1 {
                 return None;
             }
-            let cur_idx = self
+            let hinted_idx = self.live.queue_index.min(total - 1);
+            let cur_idx = if let Some(cur_u) = self
                 .live
                 .now_playing
                 .as_ref()
                 .and_then(|np| np.uri.as_deref())
-                .and_then(|u| self.live.queue_tracks.iter().position(|t| t.uri == u))
-                .unwrap_or_else(|| self.live.queue_index.min(total - 1));
+            {
+                if self
+                    .live
+                    .queue_tracks
+                    .get(hinted_idx)
+                    .is_some_and(|t| t.uri == cur_u)
+                {
+                    hinted_idx
+                } else {
+                    self.live
+                        .queue_tracks
+                        .iter()
+                        .position(|t| t.uri == cur_u)
+                        .unwrap_or(hinted_idx)
+                }
+            } else {
+                hinted_idx
+            };
             let next_idx = if cur_idx + 1 < total {
                 Some(cur_idx + 1)
             } else if self.repeat_mode == RepeatMode::Context {
@@ -5523,7 +5540,7 @@ fn render_page_artist(
         Vec2::splat(136.0),
     );
     let art_img = state.live.active_context_image_url.clone();
-    let art_tex = state.resolve_cover(art_img.as_deref(), &covers[3]);
+    let art_tex = state.resolve_cover(art_img.as_deref(), &covers[3 % covers.len()]);
     paint_rounded_cover(ui, avatar_rect, art_tex, 68.0);
 
     let meta_x = avatar_rect.right() + 24.0;
