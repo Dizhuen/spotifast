@@ -38,7 +38,9 @@ use crate::platform::webos::player_engine::{
 };
 use crate::platform::webos::storage_cache::{self, WEBOS_DEFAULT_AUDIO_CACHE_MB};
 use librespot_core::{SpotifyUri, spotify_id::SpotifyId};
-use librespot_metadata::{Metadata as _, Track as SessionTrack, artist::Artist as SessionArtist};
+use librespot_metadata::{
+    Album as SessionAlbum, Metadata as _, Track as SessionTrack, artist::Artist as SessionArtist,
+};
 
 const SPOTIFY_API_BASE: &str = "https://api.spotify.com/v1";
 const RATE_LIMIT_RETRIES: u32 = 3;
@@ -49,8 +51,8 @@ const LIKED_CHECKPOINT_STRIDE: usize = 500;
 const LIKED_PAGE_PACING: Duration = Duration::from_millis(1400);
 const CONNECT_MAX_URIS: usize = 100;
 const MAX_PLAYLIST_TRACKS_PAGINATED: usize = 200;
-const COVER_MAX_SIDE: u32 = 192;
-const COVER_HQ_MAX_SIDE: u32 = 320;
+const COVER_MAX_SIDE: u32 = 128;
+const COVER_HQ_MAX_SIDE: u32 = 256;
 
 /// Kind of catalog card displayed on Home / Library / Sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3285,7 +3287,8 @@ fn run_live_worker(
                             return Ok((*trs).clone());
                         }
                         if let Some(ref session) = session_opt
-                            && let Ok(mapped) = fetch_artist_top_tracks_via_session(session, &id).await
+                            && let Ok(mapped) =
+                                fetch_artist_top_tracks_via_session(session, &id).await
                             && !mapped.is_empty()
                         {
                             return Ok(mapped);
@@ -3325,19 +3328,15 @@ fn run_live_worker(
                     };
 
                     let albums_fut = async {
-                        if let Some(ref token) = web_token {
-                            let mut t = QuotaTransport::new(http_c.clone());
-                            if let Ok(albums_val) = t
-                                .get_json(
-                                    token,
-                                    &format!(
-                                        "/artists/{id}/albums?include_groups=album,single,compilation&limit=50"
-                                    ),
-                                )
-                                .await
-                            {
-                                return parse_artist_discography(&albums_val);
+                        if let Some(ref session) = session_opt {
+                            let via_session =
+                                fetch_artist_discography_via_session(session, &id).await;
+                            if !via_session.is_empty() {
+                                return via_session;
                             }
+                        }
+                        if let Some(ref token) = web_token {
+                            return fetch_artist_discography_web_api(&http_c, token, &id).await;
                         }
                         Vec::new()
                     };
@@ -6813,6 +6812,171 @@ fn parse_artists_array(val: &Value) -> Vec<LiveCardItem> {
         }
     }
     out
+}
+
+fn classify_discography_release(group: &str, name: &str, total_tracks: u64) -> &'static str {
+    let name_lower = name.to_lowercase();
+    let looks_like_ep = name_lower.ends_with(" ep")
+        || name_lower.contains("(ep)")
+        || name_lower.contains("[ep]")
+        || name_lower.contains("- ep")
+        || name_lower.contains("mini-album")
+        || name_lower.contains("mini album")
+        || name_lower.contains("мини-альбом");
+    match group {
+        "single" => {
+            if (2..=6).contains(&total_tracks) || looks_like_ep {
+                "Мини-альбом"
+            } else {
+                "Сингл"
+            }
+        }
+        "compilation" => "Сборник",
+        _ => {
+            if looks_like_ep {
+                "Мини-альбом"
+            } else {
+                "Альбом"
+            }
+        }
+    }
+}
+
+/// Fetches an artist's full discography (albums, singles/EPs, mini-albums, compilations)
+/// directly via zero-quota `librespot` session metadata (`spclient`), bypassing the
+/// Feb 2026 Spotify Web API Dev Mode `limit=10` cap and 400/429 errors.
+async fn fetch_artist_discography_via_session(
+    session: &Session,
+    artist_id: &str,
+) -> Vec<LiveCardItem> {
+    let Ok(id) = SpotifyId::from_base62(artist_id) else {
+        return Vec::new();
+    };
+    let uri = SpotifyUri::Artist { id };
+    let Ok(artist) = SessionArtist::get(session, &uri).await else {
+        return Vec::new();
+    };
+
+    let mut targets: Vec<(SpotifyUri, &'static str)> = Vec::new();
+    let mut seen_uris: HashSet<String> = HashSet::new();
+    for (album_uri, group) in artist
+        .albums_current()
+        .take(18)
+        .map(|u| (u, "album"))
+        .chain(artist.singles_current().take(15).map(|u| (u, "single")))
+        .chain(
+            artist
+                .compilations
+                .current_releases()
+                .take(6)
+                .map(|u| (u, "compilation")),
+        )
+    {
+        if targets.len() >= 35 {
+            break;
+        }
+        if seen_uris.insert(album_uri.to_uri()) {
+            targets.push((album_uri.clone(), group));
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    const MAX_CONCURRENT_ALBUM_META: usize = 12;
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut resolved: Vec<(i32, usize, LiveCardItem)> = Vec::new();
+
+    for (idx, (album_uri, group)) in targets.into_iter().enumerate() {
+        while join_set.len() >= MAX_CONCURRENT_ALBUM_META {
+            if let Some(Ok(Some(item))) = join_set.join_next().await {
+                resolved.push(item);
+            }
+        }
+        let sess = session.clone();
+        join_set.spawn(async move {
+            let alb = SessionAlbum::get(&sess, &album_uri).await.ok()?;
+            let uri_str = album_uri.to_uri();
+            let id_str = uri_str
+                .strip_prefix("spotify:album:")
+                .unwrap_or(&uri_str)
+                .to_string();
+            let total_tracks: u64 = alb.discs.iter().map(|d| d.tracks.len() as u64).sum();
+            let year_num = alb.date.year();
+            let kind_label = classify_discography_release(group, &alb.name, total_tracks);
+            let subtitle = if year_num > 0 {
+                format!("{year_num} · {kind_label}")
+            } else {
+                kind_label.to_string()
+            };
+            let image_url = alb
+                .covers
+                .iter()
+                .chain(alb.cover_group.iter())
+                .next()
+                .map(|c| format!("https://i.scdn.co/image/{}", c.id));
+            Some((
+                year_num,
+                idx,
+                LiveCardItem {
+                    id: id_str,
+                    uri: uri_str,
+                    title: alb.name,
+                    subtitle,
+                    image_url,
+                    kind: LiveItemKind::Album,
+                },
+            ))
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(item)) = res {
+            resolved.push(item);
+        }
+    }
+
+    // Sort newest-first by release year, preserving original order within the same year.
+    resolved.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(resolved.len());
+    for (_, _, item) in resolved {
+        if seen_names.insert(item.title.to_lowercase()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Paginated Web API fallback strictly respecting the Dev Mode `limit=10` ceiling.
+async fn fetch_artist_discography_web_api(
+    http: &reqwest::Client,
+    token: &str,
+    artist_id: &str,
+) -> Vec<LiveCardItem> {
+    let mut transport = QuotaTransport::new(http.clone());
+    let mut all_items: Vec<Value> = Vec::new();
+    for page in 0..3 {
+        let offset = page * 10;
+        let path = format!(
+            "/artists/{artist_id}/albums?include_groups=album,single,compilation&limit=10&offset={offset}"
+        );
+        let Ok(val) = transport.get_json(token, &path).await else {
+            break;
+        };
+        let Some(items) = val.get("items").and_then(Value::as_array) else {
+            break;
+        };
+        let count = items.len();
+        all_items.extend(items.iter().cloned());
+        if count < 10 {
+            break;
+        }
+    }
+    if all_items.is_empty() {
+        return Vec::new();
+    }
+    let combined = serde_json::json!({ "items": all_items });
+    parse_artist_discography(&combined)
 }
 
 fn parse_artist_discography(val: &Value) -> Vec<LiveCardItem> {

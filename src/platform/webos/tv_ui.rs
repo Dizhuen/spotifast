@@ -10,7 +10,7 @@ use egui::epaint::{ColorImage, Mesh, Vertex};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Stroke, TextureHandle, Vec2};
 
 use crate::platform::webos::assets::{
-    WEBOS_COVER_TEXTURE, WebOsShowcaseInfo, generate_sample_album_art, paint_rounded_cover,
+    WEBOS_COVER_TEXTURE, WebOsShowcaseInfo, generate_sample_album_art,
 };
 use crate::platform::webos::input::TvAction;
 use crate::platform::webos::live_bridge::{
@@ -4277,6 +4277,81 @@ fn tick_fluid_focus(dt: f32) {
     });
 }
 
+/// Deferred rounded-cover quad queued during UI layout and flushed in a
+/// `TextureId`-sorted pass so Mali-400 MP GLES 2.0 does not thrash between the
+/// FontAtlas and per-card cover textures on every single card (slashes draw calls 3x-4x).
+#[derive(Clone, Copy)]
+struct DeferredCover {
+    rect: Rect,
+    clip_rect: Rect,
+    texture_id: egui::TextureId,
+    corner_radius: u8,
+    alpha: u8,
+}
+
+thread_local! {
+    static DEFERRED_COVERS: std::cell::RefCell<Vec<DeferredCover>> =
+        std::cell::RefCell::new(Vec::with_capacity(48));
+}
+
+fn begin_deferred_covers() {
+    DEFERRED_COVERS.with(|cell| cell.borrow_mut().clear());
+}
+
+fn paint_tv_cover(ui: &mut egui::Ui, rect: Rect, texture_id: egui::TextureId, corner_radius: f32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let clip_rect = ui.clip_rect();
+    if !rect.intersects(clip_rect) {
+        return;
+    }
+    let alpha = (ui.opacity().clamp(0.0, 1.0) * 255.0).round() as u8;
+    if alpha == 0 {
+        return;
+    }
+    let radius = corner_radius.round().clamp(0.0, 255.0) as u8;
+    DEFERRED_COVERS.with(|cell| {
+        cell.borrow_mut().push(DeferredCover {
+            rect,
+            clip_rect,
+            texture_id,
+            corner_radius: radius,
+            alpha,
+        });
+    });
+}
+
+fn flush_deferred_covers(painter: &egui::Painter) {
+    DEFERRED_COVERS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if list.is_empty() {
+            return;
+        }
+        // Sort by TextureId then clip_rect so identical textures & clips merge into one draw call.
+        list.sort_unstable_by_key(|c| {
+            (
+                c.texture_id,
+                c.clip_rect.min.x.to_bits(),
+                c.clip_rect.min.y.to_bits(),
+                c.clip_rect.max.x.to_bits(),
+                c.clip_rect.max.y.to_bits(),
+            )
+        });
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        for item in list.drain(..) {
+            painter.with_clip_rect(item.clip_rect).add(
+                egui::epaint::RectShape::filled(
+                    item.rect,
+                    CornerRadius::same(item.corner_radius),
+                    Color32::from_white_alpha(item.alpha),
+                )
+                .with_texture(item.texture_id, uv),
+            );
+        }
+    });
+}
+
 fn begin_fluid_focus_frame(page: TvPage, player_open: bool) {
     FLUID_FOCUS.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -4733,6 +4808,7 @@ pub fn render_tv_ui(
         return;
     }
 
+    begin_deferred_covers();
     begin_fluid_focus_frame(state.page, state.player_open);
     let covers = tv_cover_textures(ui.ctx(), state.is_live_active());
     let current_track = state.current_track();
@@ -4794,22 +4870,29 @@ pub fn render_tv_ui(
             }
             TvPage::Settings => render_page_settings(&mut content_ui, palette, state, content_rect),
         }
+        // Flush all browse covers in a single TextureId-sorted batch before player sheet.
+        flush_deferred_covers(ui.painter());
     }
 
     // 3. Slide-Up Full-Screen Player Sheet.
     if state.player_sheet_progress > 0.001 {
         let eased = ease_out_cubic(state.player_sheet_progress);
-        if !player_opaque {
-            let backdrop_alpha = (190.0 * eased).round().clamp(0.0, 255.0) as u8;
-            ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(backdrop_alpha));
-        }
-
         let y_offset = if player_opaque {
             0.0
         } else {
             screen.height() * (1.0 - eased)
         };
+        // Only dim the exposed strip above the opaque sliding sheet (avoids fullscreen overdraw on Mali-400).
+        if !player_opaque && y_offset > 0.5 {
+            let exposed_top = Rect::from_min_max(
+                screen.min,
+                Pos2::new(screen.right(), screen.top() + y_offset),
+            );
+            let backdrop_alpha = (190.0 * eased).round().clamp(0.0, 255.0) as u8;
+            ui.painter()
+                .rect_filled(exposed_top, 0.0, Color32::from_black_alpha(backdrop_alpha));
+        }
+
         let sheet_rect = Rect::from_min_size(
             Pos2::new(screen.left(), screen.top() + y_offset),
             screen.size(),
@@ -4824,6 +4907,7 @@ pub fn render_tv_ui(
             44.0,
             26.0,
         );
+        flush_deferred_covers(ui.painter());
     }
 
     // 4. Top-most Foreground Fluid Focus Ring (strictly above all covers, cards & panels).
@@ -5099,7 +5183,7 @@ fn render_original_sidebar(
             } else {
                 let tex_id =
                     state.resolve_cover(entry.image_url.as_deref(), &covers[idx % covers.len()]);
-                paint_rounded_cover(ui, cover_rect, tex_id, 5.0);
+                paint_tv_cover(ui, cover_rect, tex_id, 5.0);
             }
 
             let text_x = cover_rect.right() + 10.0;
@@ -5154,7 +5238,7 @@ fn render_original_sidebar(
         if entry.liked_gradient {
             paint_liked_songs_tile(ui, cover_rect, CornerRadius::same(5), 16.0);
         } else {
-            paint_rounded_cover(ui, cover_rect, covers[idx % covers.len()].id(), 5.0);
+            paint_tv_cover(ui, cover_rect, covers[idx % covers.len()].id(), 5.0);
         }
 
         let text_x = cover_rect.right() + 10.0;
@@ -5368,7 +5452,7 @@ fn render_player_droplet_tab(
         .as_ref()
         .and_then(|n| n.image_url.clone());
     let droplet_tex = state.resolve_cover(np_img.as_deref(), cover);
-    paint_rounded_cover(ui, cover_rect, droplet_tex, 12.0);
+    paint_tv_cover(ui, cover_rect, droplet_tex, 12.0);
 
     let (title_text, artist_text): (Cow<'_, str>, Cow<'_, str>) =
         if let Some(ref np) = state.live.now_playing {
@@ -5513,7 +5597,7 @@ fn render_page_home(
                 } else {
                     let tex_id = state
                         .resolve_cover(entry.image_url.as_deref(), &covers[idx % covers.len()]);
-                    paint_rounded_cover(ui, art_rect, tex_id, 6.0);
+                    paint_tv_cover(ui, art_rect, tex_id, 6.0);
                 }
                 ui.painter().text(
                     Pos2::new(art_rect.right() + 12.0, tile_rect.center().y),
@@ -5618,7 +5702,7 @@ fn render_page_home(
                 let tex_id =
                     state.resolve_cover(image_url, &covers[(s_idx * 5 + idx) % covers.len()]);
                 let radius = if circular_art { art_side * 0.5 } else { 8.0 };
-                paint_rounded_cover(&mut shelf_ui, art_rect, tex_id, radius);
+                paint_tv_cover(&mut shelf_ui, art_rect, tex_id, radius);
                 let title_align = if circular_art {
                     Align2::CENTER_TOP
                 } else {
@@ -5794,7 +5878,7 @@ fn render_page_home(
         if entry.liked_gradient {
             paint_liked_songs_tile(ui, art_rect, art_r, 24.0);
         } else {
-            paint_rounded_cover(ui, art_rect, covers[idx % covers.len()].id(), 6.0);
+            paint_tv_cover(ui, art_rect, covers[idx % covers.len()].id(), 6.0);
         }
         ui.painter().text(
             Pos2::new(art_rect.right() + 14.0, tile_rect.center().y),
@@ -5840,7 +5924,7 @@ fn render_page_home(
             ),
             Vec2::splat(art_side),
         );
-        paint_rounded_cover(ui, art_rect, covers[*cover_idx % covers.len()].id(), 10.0);
+        paint_tv_cover(ui, art_rect, covers[*cover_idx % covers.len()].id(), 10.0);
         ui.painter().text(
             Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 12.0),
             Align2::LEFT_TOP,
@@ -5987,7 +6071,7 @@ fn render_page_playlist(
     } else {
         let ctx_img = state.live.active_context_image_url.clone();
         let tex_id = state.resolve_cover(ctx_img.as_deref(), &covers[2]);
-        paint_rounded_cover(ui, cover_rect, tex_id, 12.0);
+        paint_tv_cover(ui, cover_rect, tex_id, 12.0);
     }
 
     let meta_x = cover_rect.right() + 24.0;
@@ -6201,7 +6285,7 @@ fn render_page_playlist(
                 Vec2::splat(34.0),
             );
             let tex_id = state.resolve_cover(tr.image_url.as_deref(), &covers[idx % covers.len()]);
-            paint_rounded_cover(ui, art_rect, tex_id, 5.0);
+            paint_tv_cover(ui, art_rect, tex_id, 5.0);
             ui.painter().text(
                 Pos2::new(art_rect.right() + 12.0, row_rect.center().y - 9.0),
                 Align2::LEFT_CENTER,
@@ -6288,7 +6372,7 @@ fn render_page_playlist(
             Pos2::new(row_rect.left() + 52.0, row_rect.center().y - 17.0),
             Vec2::splat(34.0),
         );
-        paint_rounded_cover(ui, art_rect, covers[idx].id(), 5.0);
+        paint_tv_cover(ui, art_rect, covers[idx].id(), 5.0);
 
         ui.painter().text(
             Pos2::new(art_rect.right() + 12.0, row_rect.center().y - 9.0),
@@ -6342,7 +6426,7 @@ fn render_page_album(
     );
     let alb_img = state.live.active_context_image_url.clone();
     let alb_tex = state.resolve_cover(alb_img.as_deref(), &covers[1]);
-    paint_rounded_cover(ui, cover_rect, alb_tex, 12.0);
+    paint_tv_cover(ui, cover_rect, alb_tex, 12.0);
 
     let meta_x = cover_rect.right() + 24.0;
     ui.painter().text(
@@ -6655,7 +6739,7 @@ fn render_page_artist(
             Color32::from_black_alpha(72),
         );
         let art_tex = state.resolve_cover(art_img.as_deref(), &covers[3 % covers.len()]);
-        paint_rounded_cover(&mut page_ui, avatar_rect, art_tex, avatar_side * 0.5);
+        paint_tv_cover(&mut page_ui, avatar_rect, art_tex, avatar_side * 0.5);
 
         let meta_x = avatar_rect.right() + 26.0;
         painter.text(
@@ -6767,7 +6851,7 @@ fn render_page_artist(
             Vec2::splat(30.0),
         );
         let tex_id = state.resolve_cover(tr.image_url.as_deref(), &covers[idx % covers.len()]);
-        paint_rounded_cover(&mut page_ui, art, tex_id, 4.0);
+        paint_tv_cover(&mut page_ui, art, tex_id, 4.0);
         painter.text(
             Pos2::new(art.right() + 12.0, row_rect.center().y),
             Align2::LEFT_CENTER,
@@ -6968,7 +7052,7 @@ fn render_page_artist(
             );
             let tex_id =
                 state.resolve_cover(item.image_url.as_deref(), &covers[idx % covers.len()]);
-            paint_rounded_cover(&mut page_ui, art_rect, tex_id, 8.0);
+            paint_tv_cover(&mut page_ui, art_rect, tex_id, 8.0);
             painter.text(
                 Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 12.0),
                 Align2::LEFT_TOP,
@@ -6981,6 +7065,19 @@ fn render_page_artist(
                 Align2::LEFT_TOP,
                 truncate_chars(&item.subtitle, 20),
                 theme::regular(12.5),
+                palette.secondary,
+            );
+        }
+    }
+
+    if !has_disc_section && state.live.loading {
+        let d_y = rect.top() + disc_top - sy;
+        if d_y + 28.0 >= clip_rect.top() && d_y <= clip_rect.bottom() {
+            painter.text(
+                Pos2::new(rect.left(), d_y),
+                Align2::LEFT_TOP,
+                "Загрузка дискографии…",
+                theme::medium(14.5),
                 palette.secondary,
             );
         }
@@ -7033,7 +7130,7 @@ fn render_page_artist(
                 );
                 let tex_id =
                     state.resolve_cover(item.image_url.as_deref(), &covers[idx % covers.len()]);
-                paint_rounded_cover(&mut page_ui, art_rect, tex_id, art_side * 0.5);
+                paint_tv_cover(&mut page_ui, art_rect, tex_id, art_side * 0.5);
                 painter.text(
                     Pos2::new(card_rect.center().x, art_rect.bottom() + 12.0),
                     Align2::CENTER_TOP,
@@ -7163,7 +7260,7 @@ fn render_search_keyboard_overlay(
             let focused = state.search_kb_row == r && state.search_kb_col == c;
             ui.painter().rect_filled(
                 key_rect,
-                CornerRadius::same(8),
+                CornerRadius::same(if focused { 8 } else { 4 }),
                 if focused {
                     TV_FOCUS_GREEN
                 } else {
@@ -7416,7 +7513,7 @@ fn render_page_search(
                 Vec2::splat(88.0),
             );
             let top_tex = state.resolve_cover(top_img.as_deref(), &covers[0]);
-            paint_rounded_cover(ui, avatar, top_tex, if top_round { 44.0 } else { 10.0 });
+            paint_tv_cover(ui, avatar, top_tex, if top_round { 44.0 } else { 10.0 });
             ui.painter().text(
                 Pos2::new(top_card.left() + 18.0, avatar.bottom() + 14.0),
                 Align2::LEFT_TOP,
@@ -7466,7 +7563,7 @@ fn render_page_search(
                 );
                 let tex_id =
                     state.resolve_cover(tr.image_url.as_deref(), &covers[idx % covers.len()]);
-                paint_rounded_cover(ui, art, tex_id, 5.0);
+                paint_tv_cover(ui, art, tex_id, 5.0);
                 ui.painter().text(
                     Pos2::new(art.right() + 12.0, row_rect.center().y - 8.0),
                     Align2::LEFT_CENTER,
@@ -7541,7 +7638,7 @@ fn render_page_search(
                     );
                     let tex_id =
                         state.resolve_cover(item.image_url.as_deref(), &covers[idx % covers.len()]);
-                    paint_rounded_cover(
+                    paint_tv_cover(
                         ui,
                         art_rect,
                         tex_id,
@@ -7570,6 +7667,7 @@ fn render_page_search(
         }
 
         if state.search_kb_open {
+            flush_deferred_covers(ui.painter());
             render_search_keyboard_overlay(ui, palette, state, rect);
         }
         return;
@@ -7603,7 +7701,7 @@ fn render_page_search(
         Pos2::new(top_card.left() + 18.0, top_card.top() + 18.0),
         Vec2::splat(88.0),
     );
-    paint_rounded_cover(ui, avatar, covers[0].id(), 44.0);
+    paint_tv_cover(ui, avatar, covers[0].id(), 44.0);
     ui.painter().text(
         Pos2::new(top_card.left() + 18.0, avatar.bottom() + 14.0),
         Align2::LEFT_TOP,
@@ -7649,7 +7747,7 @@ fn render_page_search(
             Pos2::new(row_rect.left() + 8.0, row_rect.center().y - 17.0),
             Vec2::splat(34.0),
         );
-        paint_rounded_cover(ui, art, covers[idx].id(), 5.0);
+        paint_tv_cover(ui, art, covers[idx].id(), 5.0);
         ui.painter().text(
             Pos2::new(art.right() + 12.0, row_rect.center().y - 8.0),
             Align2::LEFT_CENTER,
@@ -7714,6 +7812,7 @@ fn render_page_search(
         );
     }
     if state.search_kb_open {
+        flush_deferred_covers(ui.painter());
         render_search_keyboard_overlay(ui, palette, state, rect);
     }
 }
@@ -7835,7 +7934,7 @@ fn render_page_library(
                 } else {
                     10.0
                 };
-                paint_rounded_cover(ui, art_rect, tex_id, radius);
+                paint_tv_cover(ui, art_rect, tex_id, radius);
             }
             ui.painter().text(
                 Pos2::new(card_rect.left() + 14.0, art_rect.bottom() + 10.0),
@@ -7898,7 +7997,7 @@ fn render_page_library(
         if entry.liked_gradient {
             paint_liked_songs_tile(ui, art_rect, CornerRadius::same(10), 34.0);
         } else {
-            paint_rounded_cover(ui, art_rect, covers[idx % covers.len()].id(), 10.0);
+            paint_tv_cover(ui, art_rect, covers[idx % covers.len()].id(), 10.0);
         }
         ui.painter().text(
             Pos2::new(card_rect.left() + 14.0, art_rect.bottom() + 10.0),
@@ -8618,7 +8717,7 @@ fn render_player_queue_panel(
                 Vec2::splat(36.0),
             );
             let tex_id = state.resolve_cover(tr.image_url.as_deref(), fallback_cover);
-            paint_rounded_cover(ui, thumb_rect, tex_id, 7.0);
+            paint_tv_cover(ui, thumb_rect, tex_id, 7.0);
 
             // Title & artist
             let text_x = thumb_rect.right() + 14.0;
@@ -8696,7 +8795,7 @@ fn render_player_queue_panel(
                 Pos2::new(row_rect.left() + 56.0, row_rect.center().y),
                 Vec2::splat(36.0),
             );
-            paint_rounded_cover(ui, thumb_rect, fallback_cover.id(), 7.0);
+            paint_tv_cover(ui, thumb_rect, fallback_cover.id(), 7.0);
             let text_x = thumb_rect.right() + 14.0;
             ui.painter().text(
                 Pos2::new(text_x, row_rect.center().y - 9.0),
@@ -8829,7 +8928,7 @@ fn render_lyrics_big_cover(
         CornerRadius::same((radius + 2.0) as u8),
         Color32::from_black_alpha(90),
     );
-    paint_rounded_cover(ui, cover, cover_tex, radius);
+    paint_tv_cover(ui, cover, cover_tex, radius);
     let words = Rect::from_min_max(Pos2::new(column.left(), cover.bottom() + 18.0), column.max);
     let mut text = ui.new_child(
         egui::UiBuilder::new()
@@ -9897,7 +9996,7 @@ fn paint_up_next_droplet(
         Vec2::splat(38.0),
     );
     let tex_id = state.resolve_cover(next_track.image_url.as_deref(), fallback_cover);
-    paint_rounded_cover(&mut child, thumb_rect, tex_id, 19.0);
+    paint_tv_cover(&mut child, thumb_rect, tex_id, 19.0);
     let text_x = thumb_rect.right() + 12.0;
     child.painter().text(
         Pos2::new(text_x, droplet_rect.center().y - 10.0),
@@ -10339,7 +10438,7 @@ fn render_player_sheet(
                 CornerRadius::same(22),
                 Color32::from_black_alpha(120),
             );
-            paint_rounded_cover(ui, cover_rect, player_tex, 20.0);
+            paint_tv_cover(ui, cover_rect, player_tex, 20.0);
         }
 
         // Right column: Queue / Equalizer panel when open, else track info + seek + transport.
