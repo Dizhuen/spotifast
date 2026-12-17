@@ -6840,10 +6840,6 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
                         .unwrap_or("Проверка обновлений…"),
                 ),
             ),
-            (
-                "Автообновление (Termux)",
-                Cow::Borrowed("scripts/termux-webos-update.sh"),
-            ),
         ],
         _ => vec![(
             "Статус",
