@@ -208,6 +208,8 @@ pub struct LiveCatalogSnapshot {
     pub shuffle: bool,
     pub repeat_mode: RepeatMode,
     pub crossfade_ms: u32,
+    pub crossfade_curve: super::audio::CrossfadeCurve,
+    pub crossfade_smart_silence: bool,
     pub liked_uris: Arc<HashSet<String>>,
     pub lyrics: LiveLyricsState,
     pub eq: EqSettings,
@@ -275,6 +277,8 @@ pub enum LiveCommand {
     SetShuffle(bool),
     SetRepeat(RepeatMode),
     SetCrossfadeMs(u32),
+    SetCrossfadeCurve(super::audio::CrossfadeCurve),
+    SetCrossfadeSmartSilence(bool),
     ToggleSaveActiveContext,
     ToggleLikeTrack {
         uri: String,
@@ -827,7 +831,7 @@ pub fn save_persisted_sleep(config_dir: &Path, settings: &SleepSettings) {
     }
 }
 
-/// Persisted playback preferences (`shuffle`, `repeat_mode`, `crossfade_ms`).
+/// Persisted playback preferences (`shuffle`, `repeat_mode`, `crossfade_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaybackSettings {
     #[serde(default)]
@@ -837,12 +841,20 @@ pub struct PlaybackSettings {
     pub repeat_mode: u8,
     #[serde(default = "default_crossfade_ms")]
     pub crossfade_ms: u32,
+    #[serde(default)]
+    pub crossfade_curve: super::audio::CrossfadeCurve,
+    #[serde(default = "default_crossfade_smart_silence")]
+    pub crossfade_smart_silence: bool,
     #[serde(default = "default_audio_cache_quota_mb")]
     pub audio_cache_quota_mb: u64,
 }
 
 fn default_crossfade_ms() -> u32 {
     super::audio::DEFAULT_CROSSFADE_MS
+}
+
+fn default_crossfade_smart_silence() -> bool {
+    true
 }
 
 fn default_audio_cache_quota_mb() -> u64 {
@@ -855,6 +867,8 @@ impl Default for PlaybackSettings {
             shuffle: false,
             repeat_mode: 0,
             crossfade_ms: super::audio::DEFAULT_CROSSFADE_MS,
+            crossfade_curve: super::audio::CrossfadeCurve::EqualPower,
+            crossfade_smart_silence: true,
             audio_cache_quota_mb: WEBOS_DEFAULT_AUDIO_CACHE_MB,
         }
     }
@@ -1498,11 +1512,15 @@ fn run_live_worker(
         storage_cache::CacheQuotaPolicy::with_mb(playback_settings.audio_cache_quota_mb),
     )));
     super::audio::set_crossfade_ms(playback_settings.crossfade_ms);
+    super::audio::set_crossfade_curve(playback_settings.crossfade_curve);
+    super::audio::set_crossfade_smart_silence(playback_settings.crossfade_smart_silence);
     update_snapshot(&snapshot, &on_change, |s| {
         s.eq = persisted_eq;
         s.shuffle = playback_settings.shuffle;
         s.repeat_mode = playback_settings.repeat_enum();
         s.crossfade_ms = playback_settings.crossfade_ms;
+        s.crossfade_curve = playback_settings.crossfade_curve;
+        s.crossfade_smart_silence = playback_settings.crossfade_smart_silence;
     });
     let lyrics_cache_dir = cache_dir.join("lyrics");
     let _ = std::fs::create_dir_all(&lyrics_cache_dir);
@@ -2084,25 +2102,53 @@ fn run_live_worker(
                         );
                     }
 
-                    // True equal-power crossfade orchestration near the end of a playing track.
+                    // Mathematically optimized crossfade orchestration near the end of a track.
                     // Uses PlaybackCommand::CrossfadeNext / CrossfadeRepeatRestart so SinkBridge
-                    // never flushes the live 500 ms ring cushion or wipes the captured tail, and
-                    // synchronously arms mixing right on PlayerEvent::TrackChanged / Seeked.
+                    // preserves the live 1000 ms ring cushion and captured outgoing tail.
                     let cf_ms = super::audio::crossfade_ms();
+                    let effective_repeat = if st.repeat_mode() != RepeatMode::Off {
+                        st.repeat_mode()
+                    } else {
+                        playback_settings.repeat_enum()
+                    };
+
+                    // Clear leaked capture state immediately if Track A transitioned naturally
+                    // to Track B before our 20 ms poll observed tail_ready.
+                    if let Some((ref cap_uri, _)) = crossfade_capture_state
+                        && st.track_uri.as_deref() != Some(cap_uri.as_str())
+                    {
+                        crossfade_capture_state = None;
+                    }
+
                     if let Some((ref old_uri, issued_at)) = crossfade_handoff_pending {
                         let switched = st.track_uri.as_deref() != Some(old_uri.as_str());
-                        let repeated_restart =
-                            playback_settings.repeat_enum() == RepeatMode::Track && pos < 2_500;
-                        if switched
-                            || repeated_restart
-                            || issued_at.elapsed() >= Duration::from_millis(750)
-                        {
+                        let repeated_restart = effective_repeat == RepeatMode::Track && pos < 2_500;
+                        let handoff_timed_out = issued_at.elapsed() >= Duration::from_millis(2_000);
+                        if switched || repeated_restart || handoff_timed_out {
                             crossfade_handoff_pending = None;
+                            // Clear completed URI on Repeat-One restart so subsequent loops
+                            // crossfade seamlessly instead of only the first loop.
+                            if repeated_restart {
+                                crossfade_completed_uri = None;
+                            } else if !switched && handoff_timed_out {
+                                // Handoff stalled: reopen the write-gate and clear crossfade
+                                // state so audio never deadlocks or suppresses Stopped events.
+                                if let Some(ref eng_ref) = local_engine {
+                                    eng_ref.abort_crossfade_handoff();
+                                } else {
+                                    super::audio::cancel_crossfade();
+                                }
+                            }
                         }
                     } else if cf_ms > 0 && st.playing && st.duration_ms > cf_ms + 3_000 {
                         if let Some(ref uri) = st.track_uri {
+                            // Never crossfade podcasts or ads.
+                            let crossfade_eligible = !uri.starts_with("spotify:episode:")
+                                && !uri.starts_with("spotify:ad:");
                             let rem_ms = st.duration_ms.saturating_sub(pos);
-                            if crossfade_capture_state
+                            if !crossfade_eligible {
+                                crossfade_capture_state = None;
+                            } else if crossfade_capture_state
                                 .as_ref()
                                 .is_some_and(|(u, _)| u == uri)
                             {
@@ -2111,24 +2157,26 @@ fn run_live_worker(
                                     .map(|(_, t)| *t)
                                     .unwrap_or_else(Instant::now);
                                 let tail_ready = super::audio::is_crossfade_tail_ready();
+                                // Scale capture timeout with cf_ms so 10–12 s crossfades never
+                                // truncate prematurely on slower Wi-Fi or dual-core Cortex-A9.
+                                let timeout_ms = 2_500u64 + (cf_ms as u64 / 3);
                                 let timed_out =
-                                    started_at.elapsed() >= Duration::from_millis(2_200);
+                                    started_at.elapsed() >= Duration::from_millis(timeout_ms);
                                 if tail_ready || timed_out {
                                     crossfade_capture_state = None;
                                     crossfade_completed_uri = Some(uri.clone());
                                     if tail_ready || super::audio::has_captured_crossfade_tail() {
                                         crossfade_handoff_pending =
                                             Some((uri.clone(), Instant::now()));
-                                        let rep = playback_settings.repeat_enum();
                                         if let Some(ref mut eng_mut) = local_engine {
-                                            if rep == RepeatMode::Track {
-                                                let _ = eng_mut.execute_command(
-                                                    PlaybackCommand::CrossfadeRepeatRestart,
-                                                );
+                                            let cmd = if effective_repeat == RepeatMode::Track {
+                                                PlaybackCommand::CrossfadeRepeatRestart
                                             } else {
-                                                let _ = eng_mut.execute_command(
-                                                    PlaybackCommand::CrossfadeNext,
-                                                );
+                                                PlaybackCommand::CrossfadeNext
+                                            };
+                                            if eng_mut.execute_command(cmd).is_err() {
+                                                crossfade_handoff_pending = None;
+                                                super::audio::cancel_crossfade();
                                             }
                                         }
                                     } else {
@@ -2142,7 +2190,7 @@ fn run_live_worker(
                             {
                                 let has_next = {
                                     let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                                    playback_settings.repeat_enum() != RepeatMode::Off
+                                    effective_repeat != RepeatMode::Off
                                         || (!g.queue_tracks.is_empty()
                                             && g.queue_index + 1 < g.queue_tracks.len())
                                 };
@@ -2152,7 +2200,7 @@ fn run_live_worker(
                                 }
                             }
                         }
-                    } else if !st.playing {
+                    } else if !st.playing || cf_ms == 0 {
                         crossfade_capture_state = None;
                         crossfade_handoff_pending = None;
                     }
@@ -2268,6 +2316,10 @@ fn run_live_worker(
         );
         match cmd {
             LiveCommand::ClearSession => {
+                super::audio::cancel_crossfade();
+                crossfade_capture_state = None;
+                crossfade_handoff_pending = None;
+                crossfade_completed_uri = None;
                 cover_fail_counts
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2909,6 +2961,7 @@ fn run_live_worker(
             } => {
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
+                crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
 
                 if local_engine.is_none()
@@ -3110,6 +3163,7 @@ fn run_live_worker(
             LiveCommand::JumpToQueueIndex(idx) => {
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
+                crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
                 last_published_pos_ms = u32::MAX;
                 let engine_cur_uri = local_engine
@@ -3239,6 +3293,7 @@ fn run_live_worker(
             LiveCommand::Pause => {
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
+                crossfade_handoff_pending = None;
                 if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
                 {
@@ -3259,6 +3314,11 @@ fn run_live_worker(
                     .now_playing
                     .as_ref()
                     .is_some_and(|np| np.is_playing);
+                if currently_playing {
+                    super::audio::cancel_crossfade();
+                    crossfade_capture_state = None;
+                    crossfade_handoff_pending = None;
+                }
 
                 if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
@@ -3287,6 +3347,7 @@ fn run_live_worker(
             LiveCommand::NextTrack => {
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
+                crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
                 if last_track_switch.is_some_and(|t| t.elapsed() < Duration::from_millis(350)) {
                     continue;
@@ -3328,6 +3389,7 @@ fn run_live_worker(
             LiveCommand::PrevTrack => {
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
+                crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
                 if last_track_switch.is_some_and(|t| t.elapsed() < Duration::from_millis(350)) {
                     continue;
@@ -3404,6 +3466,7 @@ fn run_live_worker(
                 last_published_pos_ms = u32::MAX;
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
+                crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
                 let (cur_pos, max_dur) = snapshot
                     .lock()
@@ -3451,6 +3514,7 @@ fn run_live_worker(
                 last_published_pos_ms = u32::MAX;
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
+                crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
                 let (cur_pos, max_dur) = snapshot
                     .lock()
@@ -3565,8 +3629,37 @@ fn run_live_worker(
                 let clamped = ms.min(super::audio::MAX_CROSSFADE_MS);
                 playback_settings.crossfade_ms = clamped;
                 super::audio::set_crossfade_ms(clamped);
+                if clamped == 0 {
+                    super::audio::cancel_crossfade();
+                    crossfade_capture_state = None;
+                    crossfade_handoff_pending = None;
+                }
                 update_snapshot(&snapshot, &on_change, |s| {
                     s.crossfade_ms = clamped;
+                });
+                let dir_bg = eq_config_dir.clone();
+                let prefs_bg = playback_settings;
+                rt.spawn_blocking(move || {
+                    save_persisted_playback_settings(&dir_bg, &prefs_bg);
+                });
+            }
+            LiveCommand::SetCrossfadeCurve(curve) => {
+                playback_settings.crossfade_curve = curve;
+                super::audio::set_crossfade_curve(curve);
+                update_snapshot(&snapshot, &on_change, |s| {
+                    s.crossfade_curve = curve;
+                });
+                let dir_bg = eq_config_dir.clone();
+                let prefs_bg = playback_settings;
+                rt.spawn_blocking(move || {
+                    save_persisted_playback_settings(&dir_bg, &prefs_bg);
+                });
+            }
+            LiveCommand::SetCrossfadeSmartSilence(enabled) => {
+                playback_settings.crossfade_smart_silence = enabled;
+                super::audio::set_crossfade_smart_silence(enabled);
+                update_snapshot(&snapshot, &on_change, |s| {
+                    s.crossfade_smart_silence = enabled;
                 });
                 let dir_bg = eq_config_dir.clone();
                 let prefs_bg = playback_settings;
@@ -3793,6 +3886,9 @@ fn run_live_worker(
             }
             LiveCommand::RequestCover(_) | LiveCommand::RequestCoverHighRes(_) => {}
             LiveCommand::PauseForBackground => {
+                super::audio::cancel_crossfade();
+                crossfade_capture_state = None;
+                crossfade_handoff_pending = None;
                 if let Some(ref mut engine) = local_engine {
                     let _ = engine.execute_command(PlaybackCommand::PauseForBackground);
                 }
@@ -3803,6 +3899,9 @@ fn run_live_worker(
                 }
             }
             LiveCommand::ReleaseAudioFocus => {
+                super::audio::cancel_crossfade();
+                crossfade_capture_state = None;
+                crossfade_handoff_pending = None;
                 if let Some(ref mut engine) = local_engine {
                     let _ = engine.execute_command(PlaybackCommand::ReleaseFocus);
                 }

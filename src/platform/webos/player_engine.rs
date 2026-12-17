@@ -682,6 +682,15 @@ impl LocalState {
                 set_if_changed(&mut self.play_request_id, Some(*play_request_id))
             }
             PlayerEvent::Stopped { .. } => {
+                // During a seamless crossfade handoff, librespot emits a transient Stopped for
+                // the outgoing track right before Loading/TrackChanged for Track B. Preserve
+                // playing/position state so the UI never flickers to Paused 0:00 and the stall
+                // watchdog stays armed.
+                if super::audio::is_crossfade_capturing_or_ready()
+                    || super::audio::is_crossfade_active()
+                {
+                    return false;
+                }
                 let mut changed = set_if_changed(&mut self.playback, Playback::Stopped);
                 changed |= set_if_changed(&mut self.playing, false);
                 changed |= set_if_changed(&mut self.loading, false);
@@ -1542,6 +1551,15 @@ impl SinkBridge {
     pub fn begin_crossfade_handoff(&self) {
         self.crossfade_handoff_pending.store(true, Ordering::SeqCst);
         self.waiting_for_track.store(true, Ordering::SeqCst);
+    }
+
+    /// Aborts a failed or manually interrupted crossfade handoff, reopening the write-gate
+    /// and cancelling any pending crossfade state so audio never deadlocks.
+    pub fn abort_crossfade_handoff(&self) {
+        self.crossfade_handoff_pending
+            .store(false, Ordering::SeqCst);
+        self.waiting_for_track.store(false, Ordering::SeqCst);
+        super::audio::cancel_crossfade();
     }
 
     /// Opens the write-gate once `librespot` emits `TrackChanged` or `Seeked`.
@@ -3108,6 +3126,11 @@ impl WebOsPlaybackEngine {
         self.runtime.is_some()
     }
 
+    /// Aborts any timed-out or interrupted crossfade handoff, reopening the sink write-gate.
+    pub fn abort_crossfade_handoff(&self) {
+        self.sink_bridge.abort_crossfade_handoff();
+    }
+
     pub fn has_spirc(&self) -> bool {
         self.runtime
             .as_ref()
@@ -3239,6 +3262,7 @@ impl WebOsPlaybackEngine {
             clamped
         };
         let transition = lock_unpoisoned(&self.gapless).manual_seek();
+        self.sink_bridge.abort_crossfade_handoff();
         self.sink_bridge.request_seek_flush();
         if let Some(runtime) = &self.runtime {
             if let Some(spirc) = &runtime.spirc {
@@ -3359,7 +3383,7 @@ impl WebOsPlaybackEngine {
                     if let Err(err) =
                         record_spirc_result(&self.state, &self.notify, "next", spirc.next())
                     {
-                        self.sink_bridge.stopped();
+                        self.sink_bridge.abort_crossfade_handoff();
                         return Err(err);
                     }
                     let mut state = lock_unpoisoned(&self.state);
@@ -3389,7 +3413,7 @@ impl WebOsPlaybackEngine {
                         state.position_updated_at = state.playing.then_some(now);
                     }
                     GaplessAction::QueueExhausted => {
-                        self.sink_bridge.stopped();
+                        self.sink_bridge.abort_crossfade_handoff();
                         state.playback = Playback::Stopped;
                         state.playing = false;
                         state.position_ms = 0;
@@ -3414,7 +3438,7 @@ impl WebOsPlaybackEngine {
                             "seek",
                             spirc.set_position_ms(0),
                         ) {
-                            self.sink_bridge.stopped();
+                            self.sink_bridge.abort_crossfade_handoff();
                             return Err(err);
                         }
                     } else {
@@ -4563,7 +4587,7 @@ mod tests {
                     break;
                 }
                 ring.drain_into(&mut tmp[..even]);
-                for ch in tmp[..even].chunks_exact(2) {
+                for ch in tmp[..even].as_chunks::<2>().0 {
                     mixed.push(f32::from(ch[0]) / 32768.0);
                 }
             }
@@ -4660,7 +4684,7 @@ mod tests {
                     break;
                 }
                 ring.drain_into(&mut tmp[..even]);
-                for pair in tmp[..even].chunks_exact(2) {
+                for pair in tmp[..even].as_chunks::<2>().0 {
                     dst.push(f32::from(pair[0]) / 32768.0);
                 }
             }

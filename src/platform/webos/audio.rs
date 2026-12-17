@@ -113,11 +113,14 @@ const GAIN_SCALE: u32 = 1 << 24;
 /// Default smooth fade-in duration on track transitions (450 ms).
 pub const TRACK_TRANSITION_FADE_IN_MS: u32 = 450;
 
-/// Default equal-power crossfade duration in milliseconds (3 seconds).
-pub const DEFAULT_CROSSFADE_MS: u32 = 3_000;
-
-/// Maximum supported equal-power crossfade duration in milliseconds (12 seconds).
-pub const MAX_CROSSFADE_MS: u32 = 12_000;
+pub use super::crossfade::{
+    CROSSFADE_CUSHION_MS, CrossfadeCurve, DEFAULT_CROSSFADE_MS, MAX_CROSSFADE_MS,
+    arm_crossfade_handoff, begin_crossfade_capture, cancel_crossfade, crossfade_curve,
+    crossfade_ms, crossfade_progress, crossfade_smart_silence, has_captured_crossfade_tail,
+    is_crossfade_active, is_crossfade_capturing_or_ready, is_crossfade_tail_ready,
+    set_crossfade_curve, set_crossfade_ms, set_crossfade_smart_silence,
+};
+use super::crossfade::{CaptureStep, CrossfadeEngine};
 
 /// Global lock-free sleep peak ceiling in fixed-point `0..=GAIN_SCALE` (`0` = disabled).
 static SLEEP_PEAK_CAP_FIXED: AtomicU32 = AtomicU32::new(0);
@@ -127,28 +130,6 @@ static SLEEP_FADE_GAIN_FIXED: AtomicU32 = AtomicU32::new(GAIN_SCALE);
 
 /// Global lock-free track transition fade-in duration in milliseconds.
 static TRACK_TRANSITION_FADE_MS: AtomicU32 = AtomicU32::new(TRACK_TRANSITION_FADE_IN_MS);
-
-/// Global lock-free equal-power crossfade duration in milliseconds (`0` = disabled).
-static CROSSFADE_MS: AtomicU32 = AtomicU32::new(DEFAULT_CROSSFADE_MS);
-static CROSSFADE_CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
-static CROSSFADE_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
-static CROSSFADE_TAIL_READY: AtomicBool = AtomicBool::new(false);
-static CROSSFADE_HANDOFF_ARMED: AtomicBool = AtomicBool::new(false);
-static CROSSFADE_CAPTURE_OR_READY: AtomicBool = AtomicBool::new(false);
-static CROSSFADE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static CROSSFADE_PROGRESS_PER_MILLE: AtomicU32 = AtomicU32::new(0);
-
-/// Pre-fill cushion pushed into the live ring right before tail capture (~1000 ms)
-/// so the audio output never underruns while the outgoing tail decodes and the
-/// incoming track loads over Wi-Fi on webOS.
-pub const CROSSFADE_CUSHION_MS: u32 = 1_000;
-static CROSSFADE_TAIL_CAPTURED_SAMPLES: AtomicU32 = AtomicU32::new(0);
-
-/// Returns `true` if at least 250 ms of outgoing tail audio has been captured.
-#[must_use]
-pub fn has_captured_crossfade_tail() -> bool {
-    CROSSFADE_TAIL_CAPTURED_SAMPLES.load(Ordering::Acquire) >= 22_050
-}
 
 /// Enables or disables the real-time sleep peak volume limiter (`ceiling` in `0.05..=1.0`).
 pub fn set_sleep_peak_cap(enabled: bool, ceiling: f32) {
@@ -194,70 +175,6 @@ pub fn set_track_transition_fade_ms(ms: u32) {
 #[must_use]
 pub fn track_transition_fade_ms() -> u32 {
     TRACK_TRANSITION_FADE_MS.load(Ordering::Acquire)
-}
-
-/// Sets the equal-power crossfade duration in milliseconds (`0..=12_000`).
-pub fn set_crossfade_ms(ms: u32) {
-    CROSSFADE_MS.store(ms.min(MAX_CROSSFADE_MS), Ordering::Release);
-}
-
-/// Returns the configured equal-power crossfade duration in milliseconds.
-#[must_use]
-pub fn crossfade_ms() -> u32 {
-    CROSSFADE_MS.load(Ordering::Acquire)
-}
-
-/// Requests `WebOsAudioSink` to capture the remaining tail of the outgoing track
-/// so it can be equal-power crossfaded with the incoming track.
-pub fn begin_crossfade_capture() {
-    CROSSFADE_TAIL_READY.store(false, Ordering::Release);
-    CROSSFADE_HANDOFF_ARMED.store(false, Ordering::Release);
-    CROSSFADE_CAPTURE_OR_READY.store(true, Ordering::Release);
-    CROSSFADE_CAPTURE_GEN.fetch_add(1, Ordering::AcqRel);
-}
-
-/// Returns `true` once the outgoing crossfade tail has been captured.
-#[must_use]
-pub fn is_crossfade_tail_ready() -> bool {
-    CROSSFADE_TAIL_READY.load(Ordering::Acquire)
-}
-
-/// Returns `true` while the sink is capturing or holding a crossfade tail.
-#[must_use]
-pub fn is_crossfade_capturing_or_ready() -> bool {
-    CROSSFADE_CAPTURE_OR_READY.load(Ordering::Acquire)
-}
-
-/// Returns `true` while equal-power crossfade mixing is actively blending two tracks.
-#[must_use]
-pub fn is_crossfade_active() -> bool {
-    CROSSFADE_ACTIVE.load(Ordering::Acquire)
-}
-
-/// Returns the current equal-power crossfade mix progress in `0.0..=1.0`.
-#[must_use]
-pub fn crossfade_progress() -> f32 {
-    (CROSSFADE_PROGRESS_PER_MILLE
-        .load(Ordering::Acquire)
-        .min(1_000) as f32)
-        / 1_000.0
-}
-
-/// Arms crossfade handoff right when the incoming track takes over so `start()` or
-/// `write()` transitions directly into equal-power mixing without flushing the ring.
-pub fn arm_crossfade_handoff() {
-    CROSSFADE_HANDOFF_ARMED.store(true, Ordering::Release);
-}
-
-/// Cancels any active or armed crossfade capture/mix (used on manual seek/pause/stop).
-pub fn cancel_crossfade() {
-    CROSSFADE_TAIL_READY.store(false, Ordering::Release);
-    CROSSFADE_HANDOFF_ARMED.store(false, Ordering::Release);
-    CROSSFADE_CAPTURE_OR_READY.store(false, Ordering::Release);
-    CROSSFADE_ACTIVE.store(false, Ordering::Release);
-    CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
-    CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
-    CROSSFADE_CANCEL_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 #[repr(C)]
@@ -1045,27 +962,32 @@ impl AudioFocusController {
     }
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct SpscRingInner {
     buf: UnsafeCell<Box<[i16]>>,
     capacity: usize,
     mask: usize,
     channels: AtomicUsize,
-    /// Owned EXCLUSIVELY by the consumer (`drain_into` / `drain_into_with_rt`).
-    /// The producer NEVER mutates `read_pos`.
-    read_pos: AtomicUsize,
-    /// Owned EXCLUSIVELY by the producer (`push_s16`).
-    write_pos: AtomicUsize,
-    /// Target write position recorded at `request_flush()` so post-seek pushes are never wiped.
-    flush_target_pos: AtomicUsize,
-    /// Monotonic epoch incremented by the producer to request a lock-free flush.
-    flush_generation: AtomicU64,
-    /// Last flush epoch acknowledged by the consumer.
+    /// Consumer-owned cache line (`drain_into` / `drain_into_with_rt`).
+    read_pos: CachePadded<AtomicUsize>,
     consumed_flush_generation: AtomicU64,
-    /// Cumulative audio frames pushed by the producer.
-    written_frames: AtomicU64,
-    /// Cumulative audio frames consumed by the RT callback.
     played_frames: AtomicU64,
     underrun_callbacks: AtomicU64,
+    /// Producer-owned cache line (`push_s16` / `request_flush`).
+    write_pos: CachePadded<AtomicUsize>,
+    flush_target_pos: AtomicUsize,
+    flush_generation: AtomicU64,
+    written_frames: AtomicU64,
     dropped_samples: AtomicU64,
 }
 
@@ -1103,8 +1025,8 @@ impl AudioRingBuffer {
                 capacity,
                 mask: capacity - 1,
                 channels: AtomicUsize::new(WEBOS_CHANNELS),
-                read_pos: AtomicUsize::new(0),
-                write_pos: AtomicUsize::new(0),
+                read_pos: CachePadded(AtomicUsize::new(0)),
+                write_pos: CachePadded(AtomicUsize::new(0)),
                 flush_target_pos: AtomicUsize::new(0),
                 flush_generation: AtomicU64::new(0),
                 consumed_flush_generation: AtomicU64::new(0),
@@ -1220,9 +1142,14 @@ impl AudioRingBuffer {
                 .write_pos
                 .store(w.wrapping_add(to_write), Ordering::Release);
             let ch = self.inner.channels.load(Ordering::Relaxed).max(1);
+            let frames = if ch == 2 {
+                to_write >> 1
+            } else {
+                to_write / ch
+            };
             self.inner
                 .written_frames
-                .fetch_add((to_write / ch) as u64, Ordering::Relaxed);
+                .fetch_add(frames as u64, Ordering::Relaxed);
         }
 
         to_write
@@ -1276,9 +1203,10 @@ impl AudioRingBuffer {
                 .read_pos
                 .store(r.wrapping_add(to_read), Ordering::Release);
             let ch = self.inner.channels.load(Ordering::Relaxed).max(1);
+            let frames = if ch == 2 { to_read >> 1 } else { to_read / ch };
             self.inner
                 .played_frames
-                .fetch_add((to_read / ch) as u64, Ordering::Relaxed);
+                .fetch_add(frames as u64, Ordering::Relaxed);
         }
 
         if to_read < out.len() {
@@ -1820,7 +1748,7 @@ unsafe extern "C" fn sdl_audio_callback(userdata: *mut c_void, stream: *mut u8, 
     unsafe {
         fill_sdl_audio_stream(&ctx.ring, &ctx.rt, shutting_down, stream, len);
     }
-    ctx.in_callback.store(false, Ordering::SeqCst);
+    ctx.in_callback.store(false, Ordering::Release);
 }
 
 struct SdlAudioHandle {
@@ -2755,16 +2683,7 @@ pub struct WebOsAudioSink {
     volume: Arc<AtomicU32>,
     normalisation_factor: Arc<AtomicU32>,
     volume_ramp: VolumeRamp,
-    crossfade_capture_seen: u64,
-    crossfade_cancel_seen: u64,
-    crossfade_capturing: bool,
-    crossfade_cushion_remaining: usize,
-    crossfade_waiting_handoff: bool,
-    crossfade_target_samples: usize,
-    crossfade_tail: Vec<i16>,
-    crossfade_capture_packets: u32,
-    crossfade_mixing: bool,
-    crossfade_mix_pos: usize,
+    crossfade: CrossfadeEngine,
 }
 
 impl WebOsAudioSink {
@@ -2787,16 +2706,7 @@ impl WebOsAudioSink {
             volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             normalisation_factor: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             volume_ramp: VolumeRamp::new(1.0),
-            crossfade_capture_seen: CROSSFADE_CAPTURE_GEN.load(Ordering::Acquire),
-            crossfade_cancel_seen: CROSSFADE_CANCEL_GEN.load(Ordering::Acquire),
-            crossfade_capturing: false,
-            crossfade_cushion_remaining: 0,
-            crossfade_waiting_handoff: false,
-            crossfade_target_samples: 0,
-            crossfade_tail: Vec::new(),
-            crossfade_capture_packets: 0,
-            crossfade_mixing: false,
-            crossfade_mix_pos: 0,
+            crossfade: CrossfadeEngine::new(),
         }
     }
 
@@ -2924,22 +2834,72 @@ impl WebOsAudioSink {
     }
 
     fn clear_crossfade_state(&mut self) {
-        self.crossfade_capturing = false;
-        self.crossfade_cushion_remaining = 0;
-        self.crossfade_waiting_handoff = false;
-        self.crossfade_mixing = false;
-        self.crossfade_mix_pos = 0;
-        self.crossfade_target_samples = 0;
-        self.crossfade_tail.clear();
-        if crossfade_ms() == 0 {
-            self.crossfade_tail.shrink_to(0);
+        self.crossfade.clear();
+    }
+
+    fn reset_dsp_for_new_track(&mut self) {
+        self.eq.reset();
+        self.limiter.reset();
+        self.reset_resampler();
+    }
+
+    /// Applies live volume ramp, sleep fade, and sleep peak ceiling to stereo `f32` samples
+    /// at `rate` Hz. Running this AFTER crossfade mixing guarantees live volume/sleep changes
+    /// affect both tracks equally and the combined sum obeys `sleep_peak_cap`.
+    fn apply_volume_and_sleep(&mut self, buf: &mut [f32], vol: f32, rate: u32) {
+        let peak_cap = sleep_peak_cap();
+        let sleep_fade = sleep_fade_gain();
+        if let Some(cap) = peak_cap {
+            let safe_rate = rate.max(1);
+            if self.sleep_peak_rate != safe_rate {
+                self.sleep_peak_rate = safe_rate;
+                self.sleep_peak_attack = 1.0 - (-1.0 / (0.002 * safe_rate as f32)).exp();
+                self.sleep_peak_release = 1.0 - (-1.0 / (0.160 * safe_rate as f32)).exp();
+            }
+            let attack = self.sleep_peak_attack;
+            let release = self.sleep_peak_release;
+            let stationary = self.volume_ramp.is_stationary_at(vol, safe_rate);
+            let flat_gain = self.volume_ramp.current * sleep_fade;
+            for frame in buf.as_chunks_mut::<WEBOS_CHANNELS>().0 {
+                let gain = if stationary {
+                    flat_gain
+                } else {
+                    self.volume_ramp.next_gain(vol, safe_rate) * sleep_fade
+                };
+                frame[0] *= gain;
+                frame[1] *= gain;
+                let peak = frame[0].abs().max(frame[1].abs());
+                let coeff = if peak > self.sleep_peak_env {
+                    attack
+                } else {
+                    release
+                };
+                self.sleep_peak_env += (peak - self.sleep_peak_env) * coeff;
+                if self.sleep_peak_env > cap {
+                    let lim_gain = cap / self.sleep_peak_env.max(1e-6);
+                    frame[0] *= lim_gain;
+                    frame[1] *= lim_gain;
+                }
+                frame[0] = frame[0].clamp(-cap, cap);
+                frame[1] = frame[1].clamp(-cap, cap);
+            }
+        } else {
+            self.sleep_peak_env = 0.0;
+            if self.volume_ramp.is_stationary_at(vol, rate) {
+                let total_gain = self.volume_ramp.current * sleep_fade;
+                if (total_gain - 1.0).abs() > 1e-6 {
+                    for sample in buf.iter_mut() {
+                        *sample *= total_gain;
+                    }
+                }
+            } else {
+                for frame in buf.as_chunks_mut::<WEBOS_CHANNELS>().0 {
+                    let gain = self.volume_ramp.next_gain(vol, rate) * sleep_fade;
+                    frame[0] *= gain;
+                    frame[1] *= gain;
+                }
+            }
         }
-        CROSSFADE_TAIL_READY.store(false, Ordering::Release);
-        CROSSFADE_HANDOFF_ARMED.store(false, Ordering::Release);
-        CROSSFADE_CAPTURE_OR_READY.store(false, Ordering::Release);
-        CROSSFADE_ACTIVE.store(false, Ordering::Release);
-        CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
-        CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
     }
 
     fn reset_resampler(&mut self) {
@@ -3012,61 +2972,38 @@ impl Sink for WebOsAudioSink {
         if let Err(err) = self.output.reopen_if_needed() {
             log::debug!("webOS audio output not open at start: {err}");
         }
-        if self.crossfade_mixing && !self.crossfade_tail.is_empty() {
-            // Duplicate `start()` call from librespot while equal-power crossfade is already
-            // active: keep mixing intact instead of wiping `crossfade_tail`.
+        let out_rate = self.output.output_sample_rate();
+        let underruns = self.output.ring().underrun_callbacks();
+        if self.crossfade.is_mixing() && self.crossfade.has_tail() {
+            // Duplicate `start()` call from librespot while crossfade is already active:
+            // keep mixing intact instead of wiping the outgoing tail.
             self.fade = TransportFade::Full;
-        } else if (CROSSFADE_HANDOFF_ARMED.swap(false, Ordering::AcqRel)
-            || self.crossfade_waiting_handoff
-            || self.crossfade_capturing
-            || CROSSFADE_CAPTURE_OR_READY.load(Ordering::Acquire))
-            && !self.crossfade_tail.is_empty()
-        {
-            self.crossfade_capturing = false;
-            self.crossfade_cushion_remaining = 0;
-            self.crossfade_waiting_handoff = false;
-            self.crossfade_mixing = true;
-            self.crossfade_mix_pos = 0;
-            CROSSFADE_TAIL_READY.store(false, Ordering::Release);
-            CROSSFADE_CAPTURE_OR_READY.store(false, Ordering::Release);
-            CROSSFADE_ACTIVE.store(true, Ordering::Release);
-            CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
-            // Equal-power sin() curve handles the incoming fade-in cleanly.
+        } else if self.crossfade.try_activate_on_start(out_rate, underruns) {
+            // Reset EQ, limiter look-ahead delay line (~8 ms), and resampler FIR state so
+            // zero stale Track A samples leak into the start of Track B.
+            self.reset_dsp_for_new_track();
             self.fade = TransportFade::Full;
         } else {
             self.clear_crossfade_state();
             let fade_ms = track_transition_fade_ms().max(TRANSPORT_FADE_MS);
-            self.fade
-                .fade_in_ms(self.output.output_sample_rate(), fade_ms);
+            self.fade.fade_in_ms(out_rate, fade_ms);
         }
         self.output.acquire_focus();
         Ok(())
     }
 
     fn stop(&mut self) -> SinkResult<()> {
-        if (CROSSFADE_HANDOFF_ARMED.load(Ordering::Acquire)
-            || CROSSFADE_TAIL_READY.load(Ordering::Acquire)
-            || CROSSFADE_CAPTURE_OR_READY.load(Ordering::Acquire)
-            || self.crossfade_capturing
-            || self.crossfade_waiting_handoff)
-            && !self.crossfade_tail.is_empty()
-        {
+        if self.crossfade.should_preserve_on_stop() {
             // Preserve the captured outgoing tail and live ring buffer across the
             // brief track load so the next `start()` or `write()` overlaps seamlessly.
-            self.crossfade_capturing = false;
-            self.crossfade_cushion_remaining = 0;
-            self.crossfade_waiting_handoff = true;
-            CROSSFADE_TAIL_READY.store(true, Ordering::Release);
             return Ok(());
         }
         self.clear_crossfade_state();
         self.output.stop_and_flush();
         // Reset producer fade to Silent so the next `start()` always ramps 0.0 -> 1.0.
         self.fade = TransportFade::Silent;
-        self.eq.reset();
-        self.limiter.reset();
+        self.reset_dsp_for_new_track();
         self.sleep_peak_env = 0.0;
-        self.reset_resampler();
         Ok(())
     }
 
@@ -3111,75 +3048,33 @@ impl Sink for WebOsAudioSink {
             }
         }
 
-        // Check crossfade cancel/capture/handoff triggers BEFORE DSP & resampling so
-        // post-tail frames dropped in `crossfade_waiting_handoff` burn ~0% CPU instead
-        // of running EQ/limiter/resampler in an unpaced spin loop while Track B loads.
-        let cancel_gen = CROSSFADE_CANCEL_GEN.load(Ordering::Acquire);
-        if cancel_gen != self.crossfade_cancel_seen {
-            self.crossfade_cancel_seen = cancel_gen;
-            self.clear_crossfade_state();
-        }
-        let cap_gen = CROSSFADE_CAPTURE_GEN.load(Ordering::Acquire);
-        if cap_gen != self.crossfade_capture_seen {
-            self.crossfade_capture_seen = cap_gen;
-            let cf_ms = crossfade_ms();
-            if cf_ms > 0 {
-                let out_rate = self.output.output_sample_rate();
-                let target_frames = fade_frames_for_rate(out_rate, cf_ms);
-                let cushion_frames = fade_frames_for_rate(out_rate, CROSSFADE_CUSHION_MS);
-                self.crossfade_target_samples = target_frames * WEBOS_CHANNELS;
-                self.crossfade_cushion_remaining = cushion_frames * WEBOS_CHANNELS;
-                self.crossfade_tail.clear();
-                self.crossfade_capture_packets = 0;
-                CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
-                let wanted = self
-                    .crossfade_target_samples
-                    .min(MAX_CROSSFADE_MS as usize * 96 * 2);
-                if self.crossfade_tail.capacity() < wanted {
-                    self.crossfade_tail
-                        .reserve(wanted - self.crossfade_tail.len());
-                }
-                self.crossfade_capturing = true;
-                self.crossfade_waiting_handoff = false;
-                self.crossfade_mixing = false;
-                self.crossfade_mix_pos = 0;
-                CROSSFADE_TAIL_READY.store(false, Ordering::Release);
-                CROSSFADE_CAPTURE_OR_READY.store(true, Ordering::Release);
-            }
-        }
+        let out_rate = self.output.output_sample_rate();
 
-        // Activate equal-power crossfade mixing directly in `write()` as well as `start()`,
-        // because librespot keeps the audio sink started across consecutive track loads.
-        if CROSSFADE_HANDOFF_ARMED.swap(false, Ordering::AcqRel) {
-            self.crossfade_capturing = false;
-            self.crossfade_cushion_remaining = 0;
-            self.crossfade_waiting_handoff = false;
-            CROSSFADE_TAIL_READY.store(false, Ordering::Release);
-            CROSSFADE_CAPTURE_OR_READY.store(false, Ordering::Release);
-            if !self.crossfade_tail.is_empty() {
-                self.crossfade_mixing = true;
-                self.crossfade_mix_pos = 0;
+        // Zero-overhead fast path when crossfade is idle: single Relaxed load, zero RMWs.
+        if !self.crossfade.is_idle_fast() {
+            let buffered = self.output.ring().len();
+            let underruns = self.output.ring().underrun_callbacks();
+            self.crossfade
+                .poll_capture_trigger(out_rate, buffered, underruns);
+            if self.crossfade.try_activate_handoff(out_rate, underruns) {
+                // Reset EQ, limiter look-ahead delay line, and resampler FIR state so zero
+                // stale Track A samples leak into the start of Track B.
+                self.reset_dsp_for_new_track();
                 self.fade = TransportFade::Full;
-                CROSSFADE_ACTIVE.store(true, Ordering::Release);
-                CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
             }
-        }
-
-        if self.crossfade_waiting_handoff {
-            // Outgoing tail is already captured: discard leftover Track A frames without
-            // running DSP/resampling and sleep briefly so the decoder thread drops to ~0% CPU
-            // and never freezes the UI while Track B loads over Wi-Fi.
-            if !self.output.headless {
-                std::thread::sleep(Duration::from_millis(4));
+            if self.crossfade.is_waiting_handoff() {
+                // Outgoing tail is already captured: discard leftover Track A frames before
+                // DSP/resampling so CPU drops to ~0% while Track B loads over Wi-Fi.
+                if !self.output.headless {
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                return Ok(());
             }
-            return Ok(());
         }
 
         let start_flush_gen = self.output.ring().flush_generation();
         let norm = self.normalisation_factor();
         let vol = self.volume();
-        let full_scale = (1.0 / vol.max(1e-4)).min(1e4);
-        let src_rate = self.output.source_sample_rate();
 
         self.output.scratch_in_f32.clear();
         if (norm - 1.0).abs() > 1e-6 {
@@ -3192,74 +3087,14 @@ impl Sink for WebOsAudioSink {
                 .extend(samples.iter().map(|&s| s as f32));
         }
 
-        // Upstream ordering: EQ -> Limiter(full_scale = 1/vol) -> VolumeRamp -> Tap -> Resampler.
+        // Per-track DSP: EQ -> Limiter(full_scale = 1.0) -> Resampler -> Crossfade -> Volume/Sleep.
+        // Keeping Limiter at 1.0 and applying Volume/Sleep AFTER Crossfade guarantees:
+        // 1. Live volume & sleep-fade changes affect BOTH tracks seamlessly during a 1–12 s fade.
+        // 2. Pre-volume tail storage never clips in symmetric i16.
+        // 3. Sleep peak ceiling applies cleanly to the combined mixed output.
         self.eq.process_f32(&mut self.output.scratch_in_f32);
         self.limiter
-            .process_f32(&mut self.output.scratch_in_f32, full_scale);
-
-        let peak_cap = sleep_peak_cap();
-        let sleep_fade = sleep_fade_gain();
-        if let Some(cap) = peak_cap {
-            let rate = src_rate.max(1);
-            if self.sleep_peak_rate != rate {
-                self.sleep_peak_rate = rate;
-                self.sleep_peak_attack = 1.0 - (-1.0 / (0.002 * rate as f32)).exp();
-                self.sleep_peak_release = 1.0 - (-1.0 / (0.160 * rate as f32)).exp();
-            }
-            let attack = self.sleep_peak_attack;
-            let release = self.sleep_peak_release;
-            let stationary = self.volume_ramp.is_stationary_at(vol, src_rate);
-            let flat_gain = self.volume_ramp.current * sleep_fade;
-            for frame in self
-                .output
-                .scratch_in_f32
-                .as_chunks_mut::<WEBOS_CHANNELS>()
-                .0
-            {
-                let gain = if stationary {
-                    flat_gain
-                } else {
-                    self.volume_ramp.next_gain(vol, src_rate) * sleep_fade
-                };
-                frame[0] *= gain;
-                frame[1] *= gain;
-                let peak = frame[0].abs().max(frame[1].abs());
-                let coeff = if peak > self.sleep_peak_env {
-                    attack
-                } else {
-                    release
-                };
-                self.sleep_peak_env += (peak - self.sleep_peak_env) * coeff;
-                if self.sleep_peak_env > cap {
-                    let lim_gain = cap / self.sleep_peak_env.max(1e-6);
-                    frame[0] *= lim_gain;
-                    frame[1] *= lim_gain;
-                }
-                frame[0] = frame[0].clamp(-cap, cap);
-                frame[1] = frame[1].clamp(-cap, cap);
-            }
-        } else {
-            self.sleep_peak_env = 0.0;
-            if self.volume_ramp.is_stationary_at(vol, src_rate) {
-                let total_gain = self.volume_ramp.current * sleep_fade;
-                if (total_gain - 1.0).abs() > 1e-6 {
-                    for sample in &mut self.output.scratch_in_f32 {
-                        *sample *= total_gain;
-                    }
-                }
-            } else {
-                for frame in self
-                    .output
-                    .scratch_in_f32
-                    .as_chunks_mut::<WEBOS_CHANNELS>()
-                    .0
-                {
-                    let gain = self.volume_ramp.next_gain(vol, src_rate) * sleep_fade;
-                    frame[0] *= gain;
-                    frame[1] *= gain;
-                }
-            }
-        }
+            .process_f32(&mut self.output.scratch_in_f32, 1.0);
 
         self.output.scratch_f32.clear();
         if let Some(resampler) = &mut self.output.resampler {
@@ -3270,103 +3105,74 @@ impl Sink for WebOsAudioSink {
                 .extend_from_slice(&self.output.scratch_in_f32);
         }
 
-        if self.crossfade_capturing {
-            let mut offset = 0usize;
-            if self.crossfade_cushion_remaining > 0 {
-                let cushion_take = self
-                    .crossfade_cushion_remaining
-                    .min(self.output.scratch_f32.len());
-                let cushion_slice = &self.output.scratch_f32[..cushion_take];
-                if let Some(tap) = &self.output.tap {
-                    tap.push_stereo_f32(cushion_slice, 1.0);
+        // Capture branch (active only during the ~1 s cushion + tail capture window).
+        if self.crossfade.is_capturing() {
+            let underruns = self.output.ring().underrun_callbacks();
+            match self
+                .crossfade
+                .process_capture_packet(&self.output.scratch_f32, underruns)
+            {
+                CaptureStep::PassThrough => {}
+                CaptureStep::DropWaitingHandoff => {
+                    if !self.output.headless {
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    return Ok(());
                 }
-                self.output.scratch_i16.clear();
-                if self.output.output_channels == 1 {
-                    self.output.scratch_i16.extend(
-                        cushion_slice
-                            .as_chunks::<WEBOS_CHANNELS>()
-                            .0
-                            .iter()
-                            .map(|frame| f32_to_s16((frame[0] + frame[1]) * 0.5)),
-                    );
-                } else {
-                    self.output
-                        .scratch_i16
-                        .extend(cushion_slice.iter().copied().map(f32_to_s16));
+                CaptureStep::AbsorbedIntoTail { should_yield } => {
+                    if should_yield && !self.output.headless {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    return Ok(());
                 }
-                if !self.output.scratch_i16.is_empty() {
-                    self.output.ring().push_s16(&self.output.scratch_i16);
+                CaptureStep::CushionSlice { cushion_len } => {
+                    let mut cushion_buf = std::mem::take(&mut self.output.scratch_f32);
+                    self.apply_volume_and_sleep(&mut cushion_buf[..cushion_len], vol, out_rate);
+                    if let Some(tap) = &self.output.tap
+                        && (!Arc::ptr_eq(tap, shared_audio_tap_ref()) || is_visualizer_active())
+                    {
+                        tap.push_stereo_f32(&cushion_buf[..cushion_len], 1.0);
+                    }
+                    self.output.scratch_i16.clear();
+                    if self.output.output_channels == 1 {
+                        self.output.scratch_i16.extend(
+                            cushion_buf[..cushion_len]
+                                .as_chunks::<WEBOS_CHANNELS>()
+                                .0
+                                .iter()
+                                .map(|frame| f32_to_s16((frame[0] + frame[1]) * 0.5)),
+                        );
+                    } else {
+                        self.output
+                            .scratch_i16
+                            .extend(cushion_buf[..cushion_len].iter().copied().map(f32_to_s16));
+                    }
+                    self.output.scratch_f32 = cushion_buf;
+                    if !self.output.scratch_i16.is_empty() {
+                        self.output.ring().push_s16(&self.output.scratch_i16);
+                    }
+                    return Ok(());
                 }
-                self.crossfade_cushion_remaining -= cushion_take;
-                offset = cushion_take;
             }
-            if offset < self.output.scratch_f32.len() {
-                let tail_src = &self.output.scratch_f32[offset..];
-                let remaining = self
-                    .crossfade_target_samples
-                    .saturating_sub(self.crossfade_tail.len());
-                let take = remaining.min(tail_src.len());
-                self.crossfade_tail
-                    .extend(tail_src[..take].iter().copied().map(f32_to_s16));
-                CROSSFADE_TAIL_CAPTURED_SAMPLES.store(
-                    self.crossfade_tail.len().min(u32::MAX as usize) as u32,
-                    Ordering::Release,
-                );
-                if self.crossfade_tail.len() >= self.crossfade_target_samples {
-                    self.crossfade_capturing = false;
-                    self.crossfade_waiting_handoff = true;
-                    CROSSFADE_TAIL_READY.store(true, Ordering::Release);
-                }
-            }
-            // Pace the fast decode burst with a real 2 ms sleep every 4 packets so dual-core
-            // ARMv7 keeps the 60 fps UI render thread, Tokio, and SDL2 audio callback completely
-            // stutter-free while still capturing the tail well inside the 1 s live cushion.
-            self.crossfade_capture_packets = self.crossfade_capture_packets.wrapping_add(1);
-            if !self.output.headless && self.crossfade_capture_packets.is_multiple_of(4) {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            return Ok(());
         }
 
-        if self.crossfade_mixing {
-            const INV_S16: f32 = 1.0 / 32768.0;
-            let tail_len = self.crossfade_tail.len();
-            let total_frames = (tail_len / WEBOS_CHANNELS).max(1);
-            let d_theta = std::f32::consts::FRAC_PI_2 / total_frames as f32;
-            let (sin_step, cos_step) = d_theta.sin_cos();
-            let start_frame = self.crossfade_mix_pos / WEBOS_CHANNELS;
-            let start_angle = (start_frame as f32 * d_theta).min(std::f32::consts::FRAC_PI_2);
-            let (mut in_g, mut out_g) = start_angle.sin_cos();
-            let mut pos = self.crossfade_mix_pos;
-            for frame in self.output.scratch_f32.as_chunks_mut::<WEBOS_CHANNELS>().0 {
-                if pos + 1 < tail_len {
-                    let tail_l = self.crossfade_tail[pos] as f32 * INV_S16;
-                    let tail_r = self.crossfade_tail[pos + 1] as f32 * INV_S16;
-                    frame[0] = (tail_l * out_g + frame[0] * in_g).clamp(-1.0, 1.0);
-                    frame[1] = (tail_r * out_g + frame[1] * in_g).clamp(-1.0, 1.0);
-                    pos += WEBOS_CHANNELS;
-                    let next_out = (out_g * cos_step - in_g * sin_step).max(0.0);
-                    let next_in = (in_g * cos_step + out_g * sin_step).min(1.0);
-                    out_g = next_out;
-                    in_g = next_in;
-                } else {
-                    self.crossfade_mixing = false;
-                    self.crossfade_tail.clear();
-                    CROSSFADE_ACTIVE.store(false, Ordering::Release);
-                    CROSSFADE_PROGRESS_PER_MILLE.store(1_000, Ordering::Release);
-                    break;
-                }
-            }
-            self.crossfade_mix_pos = pos;
-            if self.crossfade_mixing {
-                let done_frames = self.crossfade_mix_pos / WEBOS_CHANNELS;
-                let permille =
-                    ((done_frames as u64 * 1_000) / total_frames as u64).min(1_000) as u32;
-                CROSSFADE_PROGRESS_PER_MILLE.store(permille, Ordering::Release);
+        // Mix / TransportFade branch.
+        if self.crossfade.is_mixing() {
+            if self
+                .crossfade
+                .mix_incoming_in_place(&mut self.output.scratch_f32)
+            {
+                // Smart Silence skipped pure leading digital silence on Track B.
+                return Ok(());
             }
         } else {
             self.fade.apply_stereo(&mut self.output.scratch_f32);
         }
+
+        // Apply live volume ramp, sleep fade, and sleep peak ceiling to final output.
+        let mut mix_buf = std::mem::take(&mut self.output.scratch_f32);
+        self.apply_volume_and_sleep(&mut mix_buf, vol, out_rate);
+        self.output.scratch_f32 = mix_buf;
 
         if let Some(tap) = &self.output.tap
             && (!Arc::ptr_eq(tap, shared_audio_tap_ref()) || is_visualizer_active())
@@ -3689,12 +3495,12 @@ mod tests {
         arm_crossfade_handoff();
         sink.stop().unwrap();
         sink.start().unwrap();
-        assert!(sink.crossfade_mixing);
+        assert!(sink.crossfade.is_mixing());
 
         let in_pkt = AudioPacket::Samples(vec![-0.5_f64; 44_100 * 2]);
         sink.write(in_pkt, &mut conv).unwrap();
-        assert!(!sink.crossfade_mixing);
-        assert!(sink.output.ring().len() > 0);
+        assert!(!sink.crossfade.is_mixing());
+        assert!(!sink.output.ring().is_empty());
         set_crossfade_ms(DEFAULT_CROSSFADE_MS);
     }
 }

@@ -484,6 +484,8 @@ pub struct TvUiState {
     pub shuffle: bool,
     pub repeat_mode: RepeatMode,
     pub crossfade_ms: u32,
+    pub crossfade_curve: super::audio::CrossfadeCurve,
+    pub crossfade_smart_silence: bool,
     pub liked: bool,
     pub queue_open: bool,
     pub lyrics_open: bool,
@@ -522,6 +524,9 @@ pub struct TvUiState {
     nav_forward: Vec<TvPage>,
     pending_shuffle_sync: Option<bool>,
     pending_repeat_sync: Option<RepeatMode>,
+    pending_crossfade_ms_sync: Option<u32>,
+    pending_crossfade_curve_sync: Option<super::audio::CrossfadeCurve>,
+    pending_crossfade_silence_sync: Option<bool>,
     pub lyrics_scroll: usize,
     pub lyrics_following: bool,
     pub lyrics_focus_follow: bool,
@@ -588,6 +593,8 @@ impl Default for TvUiState {
             shuffle: false,
             repeat_mode: RepeatMode::Off,
             crossfade_ms: crate::platform::webos::audio::DEFAULT_CROSSFADE_MS,
+            crossfade_curve: crate::platform::webos::audio::CrossfadeCurve::EqualPower,
+            crossfade_smart_silence: true,
             liked: true,
             queue_open: false,
             lyrics_open: false,
@@ -626,6 +633,9 @@ impl Default for TvUiState {
             nav_forward: Vec::new(),
             pending_shuffle_sync: None,
             pending_repeat_sync: None,
+            pending_crossfade_ms_sync: None,
+            pending_crossfade_curve_sync: None,
+            pending_crossfade_silence_sync: None,
             lyrics_scroll: 0,
             lyrics_following: true,
             lyrics_focus_follow: false,
@@ -840,6 +850,8 @@ impl TvUiState {
             self.shuffle = self.live.shuffle;
             self.repeat_mode = self.live.repeat_mode;
             self.crossfade_ms = self.live.crossfade_ms;
+            self.crossfade_curve = self.live.crossfade_curve;
+            self.crossfade_smart_silence = self.live.crossfade_smart_silence;
             self.playback_prefs_synced = true;
             return;
         }
@@ -857,7 +869,27 @@ impl TvUiState {
         } else {
             self.repeat_mode = self.live.repeat_mode;
         }
-        self.crossfade_ms = self.live.crossfade_ms;
+        if let Some(pending) = self.pending_crossfade_ms_sync {
+            if self.live.crossfade_ms == pending {
+                self.pending_crossfade_ms_sync = None;
+            }
+        } else {
+            self.crossfade_ms = self.live.crossfade_ms;
+        }
+        if let Some(pending) = self.pending_crossfade_curve_sync {
+            if self.live.crossfade_curve == pending {
+                self.pending_crossfade_curve_sync = None;
+            }
+        } else {
+            self.crossfade_curve = self.live.crossfade_curve;
+        }
+        if let Some(pending) = self.pending_crossfade_silence_sync {
+            if self.live.crossfade_smart_silence == pending {
+                self.pending_crossfade_silence_sync = None;
+            }
+        } else {
+            self.crossfade_smart_silence = self.live.crossfade_smart_silence;
+        }
     }
 
     fn up_next_live_ref(&self) -> Option<&LiveTrackItem> {
@@ -2819,28 +2851,30 @@ impl TvUiState {
         self.progress_secs = 0;
     }
 
-    /// Interactive Settings → «Воспроизведение» panel handler (Shuffle, 3-state Repeat, Crossfade).
+    /// Interactive Settings → «Воспроизведение» panel handler (Shuffle, Repeat, Crossfade, Curve, Smart Silence).
     fn handle_playback_panel_action(&mut self, action: TvAction) -> bool {
-        const CROSSFADE_PRESETS_MS: [u32; 7] = [0, 2_000, 4_000, 6_000, 8_000, 10_000, 12_000];
+        const CROSSFADE_PRESETS_MS: [u32; 9] =
+            [0, 1_000, 2_000, 3_000, 4_000, 6_000, 8_000, 10_000, 12_000];
         match action {
             TvAction::Up => {
                 self.playback_focus_idx = self.playback_focus_idx.saturating_sub(1);
                 true
             }
             TvAction::Down => {
-                if self.playback_focus_idx < 2 {
+                if self.playback_focus_idx < 4 {
                     self.playback_focus_idx += 1;
                 }
                 true
             }
-            TvAction::Left => {
-                if self.playback_focus_idx == 2 {
+            TvAction::Left => match self.playback_focus_idx {
+                2 => {
                     let cur = CROSSFADE_PRESETS_MS
                         .iter()
                         .position(|&ms| ms >= self.crossfade_ms)
                         .unwrap_or(CROSSFADE_PRESETS_MS.len() - 1);
                     if cur > 0 {
                         self.crossfade_ms = CROSSFADE_PRESETS_MS[cur - 1];
+                        self.pending_crossfade_ms_sync = Some(self.crossfade_ms);
                         crate::platform::webos::audio::set_crossfade_ms(self.crossfade_ms);
                         if self.is_live_active() {
                             self.pending_live_commands
@@ -2848,13 +2882,28 @@ impl TvUiState {
                         }
                         return true;
                     }
+                    false
                 }
-                false
-            }
+                3 => {
+                    if self.crossfade_curve != super::audio::CrossfadeCurve::EqualPower {
+                        self.crossfade_curve = self.crossfade_curve.prev();
+                        self.pending_crossfade_curve_sync = Some(self.crossfade_curve);
+                        crate::platform::webos::audio::set_crossfade_curve(self.crossfade_curve);
+                        if self.is_live_active() {
+                            self.pending_live_commands
+                                .push(LiveCommand::SetCrossfadeCurve(self.crossfade_curve));
+                        }
+                        return true;
+                    }
+                    false
+                }
+                _ => false,
+            },
             TvAction::Right | TvAction::Select => {
                 match self.playback_focus_idx {
                     0 => {
                         self.shuffle = !self.shuffle;
+                        self.pending_shuffle_sync = Some(self.shuffle);
                         if self.is_live_active() {
                             self.pending_live_commands
                                 .push(LiveCommand::SetShuffle(self.shuffle));
@@ -2862,12 +2911,13 @@ impl TvUiState {
                     }
                     1 => {
                         self.repeat_mode = self.repeat_mode.next();
+                        self.pending_repeat_sync = Some(self.repeat_mode);
                         if self.is_live_active() {
                             self.pending_live_commands
                                 .push(LiveCommand::SetRepeat(self.repeat_mode));
                         }
                     }
-                    _ => {
+                    2 => {
                         let cur = CROSSFADE_PRESETS_MS
                             .iter()
                             .position(|&ms| ms >= self.crossfade_ms)
@@ -2878,10 +2928,33 @@ impl TvUiState {
                             (cur + 1).min(CROSSFADE_PRESETS_MS.len() - 1)
                         };
                         self.crossfade_ms = CROSSFADE_PRESETS_MS[next];
+                        self.pending_crossfade_ms_sync = Some(self.crossfade_ms);
                         crate::platform::webos::audio::set_crossfade_ms(self.crossfade_ms);
                         if self.is_live_active() {
                             self.pending_live_commands
                                 .push(LiveCommand::SetCrossfadeMs(self.crossfade_ms));
+                        }
+                    }
+                    3 => {
+                        self.crossfade_curve = self.crossfade_curve.next();
+                        self.pending_crossfade_curve_sync = Some(self.crossfade_curve);
+                        crate::platform::webos::audio::set_crossfade_curve(self.crossfade_curve);
+                        if self.is_live_active() {
+                            self.pending_live_commands
+                                .push(LiveCommand::SetCrossfadeCurve(self.crossfade_curve));
+                        }
+                    }
+                    _ => {
+                        self.crossfade_smart_silence = !self.crossfade_smart_silence;
+                        self.pending_crossfade_silence_sync = Some(self.crossfade_smart_silence);
+                        crate::platform::webos::audio::set_crossfade_smart_silence(
+                            self.crossfade_smart_silence,
+                        );
+                        if self.is_live_active() {
+                            self.pending_live_commands
+                                .push(LiveCommand::SetCrossfadeSmartSilence(
+                                    self.crossfade_smart_silence,
+                                ));
                         }
                     }
                 }
@@ -8333,7 +8406,7 @@ fn render_settings_playback_panel(
     } else {
         format!("{} с", state.crossfade_ms / 1000)
     };
-    let rows: [(&str, &str, String, bool); 3] = [
+    let rows: [(&str, &str, String, bool); 5] = [
         (
             "Перемешивание",
             "Случайный порядок треков в очереди",
@@ -8348,17 +8421,35 @@ fn render_settings_playback_panel(
         ),
         (
             "Плавный переход (кроссфейд)",
-            "← / → или OK: Выкл, 2, 4, 6, 8, 10, 12 с",
+            "← / → или OK: Выкл, 1, 2, 3, 4, 6, 8, 10, 12 с",
             crossfade_label,
             state.crossfade_ms > 0,
         ),
+        (
+            "Кривая перехода",
+            state.crossfade_curve.short_hint_ru(),
+            state.crossfade_curve.label_ru().to_string(),
+            state.crossfade_ms > 0,
+        ),
+        (
+            "Умный пропуск тишины",
+            "Убирает пустую тишину в конце и начале треков для бесшовного микса",
+            if state.crossfade_smart_silence {
+                "Вкл"
+            } else {
+                "Выкл"
+            }
+            .to_string(),
+            state.crossfade_ms > 0 && state.crossfade_smart_silence,
+        ),
     ];
 
-    let row_top = inner.top() + 72.0;
-    let row_h = 68.0;
+    let row_top = inner.top() + 64.0;
+    let row_h = 56.0;
+    let row_gap = 9.0;
     for (idx, (title, sub, val, active)) in rows.iter().enumerate() {
         let r = Rect::from_min_size(
-            Pos2::new(inner.left(), row_top + idx as f32 * (row_h + 12.0)),
+            Pos2::new(inner.left(), row_top + idx as f32 * (row_h + row_gap)),
             Vec2::new(inner.width(), row_h),
         );
         let focused = panel_focused && state.playback_focus_idx == idx;
@@ -8379,22 +8470,23 @@ fn render_settings_playback_panel(
             ("playback-row", idx),
         );
         ui.painter().text(
-            Pos2::new(r.left() + 18.0, r.center().y - 10.0),
+            Pos2::new(r.left() + 18.0, r.center().y - 9.0),
             Align2::LEFT_CENTER,
             *title,
-            theme::semibold(15.5),
+            theme::semibold(15.0),
             palette.text,
         );
         ui.painter().text(
-            Pos2::new(r.left() + 18.0, r.center().y + 11.0),
+            Pos2::new(r.left() + 18.0, r.center().y + 10.0),
             Align2::LEFT_CENTER,
             *sub,
-            theme::regular(12.0),
+            theme::regular(11.5),
             palette.secondary,
         );
+        let pill_w = 168.0;
         let pill_rect = Rect::from_min_size(
-            Pos2::new(r.right() - 156.0, r.center().y - 16.0),
-            Vec2::new(138.0, 32.0),
+            Pos2::new(r.right() - pill_w - 16.0, r.center().y - 15.0),
+            Vec2::new(pill_w, 30.0),
         );
         ui.painter().rect_filled(
             pill_rect,
