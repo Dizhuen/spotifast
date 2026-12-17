@@ -12,7 +12,8 @@ use crate::platform::webos::assets::{
 };
 use crate::platform::webos::input::TvAction;
 use crate::platform::webos::live_bridge::{
-    LiveCardItem, LiveCatalogSnapshot, LiveCommand, LiveItemKind, LiveLibrarySection, LiveTrackItem,
+    LiveCardItem, LiveCatalogSnapshot, LiveCommand, LiveItemKind, LiveLibrarySection,
+    LiveTrackItem, SleepSettings,
 };
 use crate::platform::webos::tv_auth::{
     AUTH_SERVER_PORT, AuthUiSnapshot, QrMatrix, TvAuthCommand, detect_lan_ip_or_loopback,
@@ -93,7 +94,7 @@ pub enum TvFocusId {
     PlayerLike,
     PlayerQueue,
     PlayerLyrics,
-    PlayerEq,
+    PlayerSleep,
     PlayerClose,
 }
 
@@ -137,7 +138,7 @@ impl TvFocusId {
         Self::PlayerLike,
         Self::PlayerQueue,
         Self::PlayerLyrics,
-        Self::PlayerEq,
+        Self::PlayerSleep,
         Self::PlayerClose,
     ];
 
@@ -153,7 +154,7 @@ impl TvFocusId {
         Self::PlayerLike,
         Self::PlayerQueue,
         Self::PlayerLyrics,
-        Self::PlayerEq,
+        Self::PlayerSleep,
         Self::PlayerClose,
     ];
 
@@ -184,7 +185,7 @@ impl TvFocusId {
                 | Self::PlayerLike
                 | Self::PlayerQueue
                 | Self::PlayerLyrics
-                | Self::PlayerEq
+                | Self::PlayerSleep
                 | Self::PlayerClose
         )
     }
@@ -205,7 +206,7 @@ impl TvFocusId {
             Self::PlayerLike => Some(0),
             Self::PlayerQueue => Some(1),
             Self::PlayerLyrics => Some(2),
-            Self::PlayerEq => Some(3),
+            Self::PlayerSleep => Some(3),
             Self::PlayerClose => Some(4),
             _ => None,
         }
@@ -402,23 +403,38 @@ pub struct TvUiState {
     pub library_chip: LibraryChip,
     pub active_lib_item: usize,
     pub settings_category: usize,
+    pub settings_eq_focused: bool,
+    pub settings_sleep_focused: bool,
     pub player_open: bool,
     pub player_sheet_progress: f32,
     pub target_progress: f32,
+    pub idle_secs: f32,
+    pub idle_fade: f32,
     pub is_playing: bool,
     pub shuffle: bool,
     pub repeat: bool,
     pub liked: bool,
     pub queue_open: bool,
     pub lyrics_open: bool,
-    pub eq_open: bool,
+    pub sleep_open: bool,
+    pub sleep_settings: SleepSettings,
+    pub sleep_active: bool,
+    pub sleep_screen_blanked: bool,
+    pub sleep_remaining_secs: f32,
+    pub sleep_focus_idx: usize,
+    pub sleep_peak_preview_secs: f32,
     pub current_track_idx: usize,
     pub progress_secs: u32,
     pub track_scroll_offset: usize,
     pub queue_cursor: usize,
     pub lyrics_scroll: usize,
     pub lyrics_following: bool,
+    pub lyrics_focus_follow: bool,
     pub lyrics_line_shown: Option<Option<usize>>,
+    pub lyrics_manual_line_shown: Option<usize>,
+    pub lyrics_unsynced_scroll_y: f32,
+    pub lyrics_unsynced_content_h: f32,
+    pub lyrics_unsynced_track_key: Option<String>,
     pub lyrics_sync_anchor_ms: u32,
     pub lyrics_sync_anchor_time: f64,
     pub lyrics_sync_anchor_uri: Option<String>,
@@ -439,7 +455,9 @@ pub struct TvUiState {
     pub auth_action_pending: Option<TvAuthCommand>,
     pub live: LiveCatalogSnapshot,
     pub live_covers: CoverTextureMap,
+    pub live_cover_colors: HashMap<String, [[u8; 3]; 2]>,
     pub requested_covers: HashSet<String>,
+    pub requested_hq_covers: HashSet<String>,
     pub pending_live_commands: Vec<LiveCommand>,
 }
 
@@ -452,23 +470,38 @@ impl Default for TvUiState {
             library_chip: LibraryChip::Playlists,
             active_lib_item: 2, // "Late night focus" actively playing
             settings_category: 0,
+            settings_eq_focused: false,
+            settings_sleep_focused: false,
             player_open: false,
             player_sheet_progress: 0.0,
             target_progress: 0.0,
+            idle_secs: 0.0,
+            idle_fade: 0.0,
             is_playing: true,
             shuffle: false,
             repeat: false,
             liked: true,
             queue_open: false,
             lyrics_open: false,
-            eq_open: false,
+            sleep_open: false,
+            sleep_settings: SleepSettings::default(),
+            sleep_active: false,
+            sleep_screen_blanked: false,
+            sleep_remaining_secs: 0.0,
+            sleep_focus_idx: 0,
+            sleep_peak_preview_secs: 0.0,
             current_track_idx: 0, // Rosewood — Bonobo
             progress_secs: 83,    // 01:23 / 03:00
             track_scroll_offset: 0,
             queue_cursor: 0,
             lyrics_scroll: 0,
             lyrics_following: true,
+            lyrics_focus_follow: false,
             lyrics_line_shown: None,
+            lyrics_manual_line_shown: None,
+            lyrics_unsynced_scroll_y: 0.0,
+            lyrics_unsynced_content_h: 0.0,
+            lyrics_unsynced_track_key: None,
             lyrics_sync_anchor_ms: 0,
             lyrics_sync_anchor_time: 0.0,
             lyrics_sync_anchor_uri: None,
@@ -489,7 +522,9 @@ impl Default for TvUiState {
             auth_action_pending: None,
             live: LiveCatalogSnapshot::default(),
             live_covers: CoverTextureMap::default(),
+            live_cover_colors: HashMap::new(),
             requested_covers: HashSet::new(),
+            requested_hq_covers: HashSet::new(),
             pending_live_commands: Vec::new(),
         }
     }
@@ -564,13 +599,118 @@ impl TvUiState {
         state
     }
 
+    /// Loads persisted equalizer settings from the webOS config directory
+    /// and syncs `eq_preset_idx` if the saved bands match a built-in preset.
+    pub fn load_saved_eq(&mut self) {
+        let dirs = crate::platform::webos::paths::discover();
+        let saved = crate::platform::webos::live_bridge::load_persisted_eq(&dirs.config);
+        self.eq_settings = saved;
+        if let Some(idx) = crate::eq::PRESETS.iter().position(|p| {
+            p.bands_db
+                .iter()
+                .zip(saved.bands_db.iter())
+                .all(|(a, b)| (a - b).abs() < 0.05)
+        }) {
+            self.eq_preset_idx = idx;
+        }
+    }
+
+    /// Loads persisted Sleep Mode settings from the webOS config directory.
+    pub fn load_saved_sleep(&mut self) {
+        let dirs = crate::platform::webos::paths::discover();
+        self.sleep_settings =
+            crate::platform::webos::live_bridge::load_persisted_sleep(&dirs.config);
+    }
+
+    fn persist_and_sync_eq(&mut self) {
+        let dirs = crate::platform::webos::paths::discover();
+        crate::platform::webos::live_bridge::save_persisted_eq(&dirs.config, &self.eq_settings);
+        if self.is_live_active() {
+            self.pending_live_commands
+                .push(LiveCommand::UpdateEq(self.eq_settings));
+        }
+    }
+
+    fn persist_and_sync_sleep(&mut self) {
+        let dirs = crate::platform::webos::paths::discover();
+        crate::platform::webos::live_bridge::save_persisted_sleep(
+            &dirs.config,
+            &self.sleep_settings,
+        );
+        self.sync_sleep_peak_limiter();
+    }
+
+    fn sync_sleep_peak_limiter(&self) {
+        let active = self.sleep_peak_preview_secs > 0.0
+            || (self.sleep_active && self.sleep_settings.peak_limit_on);
+        crate::platform::webos::audio::set_sleep_peak_cap(
+            active,
+            self.sleep_settings.peak_ceiling_linear(),
+        );
+    }
+
+    pub fn note_user_activity(&mut self) {
+        self.idle_secs = 0.0;
+    }
+
+    pub fn start_sleep_mode(&mut self) {
+        self.sleep_active = true;
+        self.sleep_remaining_secs = (self.sleep_settings.timer_minutes as f32) * 60.0;
+        self.sync_sleep_peak_limiter();
+        if self.sleep_settings.screen_off {
+            self.sleep_screen_blanked = true;
+            crate::platform::webos::live_bridge::webos_turn_screen(false);
+        }
+    }
+
+    pub fn stop_sleep_mode(&mut self) {
+        let was_blanked = self.sleep_screen_blanked;
+        self.sleep_active = false;
+        self.sleep_screen_blanked = false;
+        self.sleep_remaining_secs = 0.0;
+        self.sync_sleep_peak_limiter();
+        if was_blanked {
+            crate::platform::webos::live_bridge::webos_turn_screen(true);
+        }
+    }
+
+    fn current_playback_pos_ms(&self) -> u32 {
+        self.live
+            .now_playing
+            .as_ref()
+            .map(|n| n.position_ms)
+            .unwrap_or_else(|| self.progress_secs.saturating_mul(1000))
+    }
+
+    fn current_lyrics_active_line(&self) -> usize {
+        let pos_ms = self.current_playback_pos_ms();
+        self.live
+            .lyrics
+            .active_line(pos_ms)
+            .unwrap_or(self.lyrics_scroll)
+            .min(self.live.lyrics.lines.len().saturating_sub(1))
+    }
+
     #[must_use]
     pub fn is_animating(&self) -> bool {
-        (self.player_sheet_progress - self.target_progress).abs() > 0.001
+        let sheet_moving = (self.player_sheet_progress - self.target_progress).abs() > 0.001;
+        let idle_target = if self.should_idle_fade() { 1.0 } else { 0.0 };
+        let idle_moving = (self.idle_fade - idle_target).abs() > 0.001;
+        sheet_moving || idle_moving || self.sleep_peak_preview_secs > 0.0
+    }
+
+    #[must_use]
+    fn should_idle_fade(&self) -> bool {
+        const IDLE_FADE_DELAY_SECS: f32 = 15.0;
+        self.player_open
+            && !self.queue_open
+            && !self.sleep_open
+            && !self.sleep_screen_blanked
+            && self.idle_secs >= IDLE_FADE_DELAY_SECS
     }
 
     pub fn tick(&mut self, dt_secs: f32) {
-        let dt = dt_secs.clamp(0.0, 0.1);
+        let dt = dt_secs.clamp(0.0, 0.25);
         let diff = self.target_progress - self.player_sheet_progress;
         if diff.abs() <= 0.001 {
             self.player_sheet_progress = self.target_progress;
@@ -582,6 +722,45 @@ impl TvUiState {
             } else {
                 self.player_sheet_progress =
                     (self.player_sheet_progress - step).max(self.target_progress);
+            }
+        }
+
+        // Smooth idle UI fade-out after 15 seconds of inactivity in the player / lyrics view.
+        if self.player_open && !self.queue_open && !self.sleep_open && !self.sleep_screen_blanked {
+            self.idle_secs = (self.idle_secs + dt).min(3600.0);
+        } else {
+            self.idle_secs = 0.0;
+        }
+        let idle_target = if self.should_idle_fade() { 1.0 } else { 0.0 };
+        if (self.idle_fade - idle_target).abs() <= 0.001 {
+            self.idle_fade = idle_target;
+        } else if idle_target > self.idle_fade {
+            self.idle_fade = (self.idle_fade + dt / 1.2).min(1.0);
+        } else {
+            self.idle_fade = (self.idle_fade - dt / 0.22).max(0.0);
+        }
+
+        // Live peak-limit preview countdown (4 seconds).
+        if self.sleep_peak_preview_secs > 0.0 {
+            self.sleep_peak_preview_secs = (self.sleep_peak_preview_secs - dt).max(0.0);
+            if self.sleep_peak_preview_secs <= 0.0 {
+                self.sync_sleep_peak_limiter();
+            }
+        }
+
+        // Active sleep timer countdown -> pause playback and optionally power off TV.
+        if self.sleep_active && self.sleep_settings.timer_minutes > 0 {
+            self.sleep_remaining_secs = (self.sleep_remaining_secs - dt).max(0.0);
+            if self.sleep_remaining_secs <= 0.0 {
+                self.is_playing = false;
+                if self.is_live_active() {
+                    self.pending_live_commands.push(LiveCommand::Pause);
+                }
+                let power_off = self.sleep_settings.power_off_tv;
+                self.stop_sleep_mode();
+                if power_off {
+                    crate::platform::webos::live_bridge::webos_power_off_tv();
+                }
             }
         }
     }
@@ -660,6 +839,25 @@ impl TvUiState {
         fallback.id()
     }
 
+    /// Resolves a high-resolution (512x512) album cover for the active full-screen
+    /// player and lyrics view, progressively upgrading any cached 256px thumbnail.
+    pub fn resolve_cover_hq(
+        &mut self,
+        url: Option<&str>,
+        fallback: &TextureHandle,
+    ) -> egui::TextureId {
+        if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
+            if self.requested_hq_covers.insert(u.to_string()) {
+                self.pending_live_commands
+                    .push(LiveCommand::RequestCoverHighRes(u.to_string()));
+            }
+            if let Some(handle) = self.live_covers.get(u) {
+                return handle.id();
+            }
+        }
+        fallback.id()
+    }
+
     pub fn trigger_lyrics_fetch(&mut self) {
         if !self.is_live_active() {
             return;
@@ -670,7 +868,10 @@ impl TvUiState {
                 .clone()
                 .unwrap_or_else(|| format!("{}:{}", np.artist, np.title));
             if self.last_lyrics_uri.as_deref() == Some(uri.as_str())
-                && (self.live.lyrics.loading || !self.live.lyrics.lines.is_empty())
+                && (self.live.lyrics.loading
+                    || self.live.lyrics.instrumental
+                    || !self.live.lyrics.lines.is_empty()
+                    || self.live.lyrics.error.is_some())
             {
                 return;
             }
@@ -842,17 +1043,32 @@ impl TvUiState {
     }
 
     pub fn handle_action(&mut self, action: TvAction) {
+        const PREVIOUS_RESTART_MS: u32 = 3_000;
+        self.note_user_activity();
+        // If Sleep Mode has blanked the screen, the first remote press wakes the screen
+        // cleanly without triggering unintended navigation.
+        if self.sleep_screen_blanked {
+            self.sleep_screen_blanked = false;
+            crate::platform::webos::live_bridge::webos_turn_screen(true);
+            return;
+        }
         match action {
-            TvAction::PlayPause => {
-                self.is_playing = !self.is_playing;
+            TvAction::Play => {
+                self.is_playing = true;
                 if self.is_live_active() {
-                    self.pending_live_commands
-                        .push(LiveCommand::TogglePlayPause);
+                    self.pending_live_commands.push(LiveCommand::Play);
                 }
                 return;
             }
-            TvAction::Stop => {
+            TvAction::Pause | TvAction::Stop => {
                 self.is_playing = false;
+                if self.is_live_active() {
+                    self.pending_live_commands.push(LiveCommand::Pause);
+                }
+                return;
+            }
+            TvAction::PlayPause => {
+                self.is_playing = !self.is_playing;
                 if self.is_live_active() {
                     self.pending_live_commands
                         .push(LiveCommand::TogglePlayPause);
@@ -864,12 +1080,23 @@ impl TvUiState {
                 self.progress_secs = 0;
                 if self.is_live_active() {
                     self.pending_live_commands.push(LiveCommand::NextTrack);
+                    if self.lyrics_open {
+                        self.last_lyrics_uri = None;
+                    }
                 }
                 return;
             }
             TvAction::Previous => {
-                self.current_track_idx = (self.current_track_idx + GRID_COUNT - 1) % GRID_COUNT;
-                self.progress_secs = 0;
+                let pos_ms = self.current_playback_pos_ms();
+                if pos_ms > PREVIOUS_RESTART_MS {
+                    self.progress_secs = 0;
+                } else {
+                    self.current_track_idx = (self.current_track_idx + GRID_COUNT - 1) % GRID_COUNT;
+                    self.progress_secs = 0;
+                    if self.lyrics_open {
+                        self.last_lyrics_uri = None;
+                    }
+                }
                 if self.is_live_active() {
                     self.pending_live_commands.push(LiveCommand::PrevTrack);
                 }
@@ -1035,7 +1262,168 @@ impl TvUiState {
         }
     }
 
+    fn handle_sleep_panel_action(&mut self, action: TvAction) -> bool {
+        const TIMER_PRESETS: [u32; 6] = [0, 15, 30, 45, 60, 90];
+        match action {
+            TvAction::Up => {
+                self.sleep_focus_idx = self.sleep_focus_idx.saturating_sub(1);
+                true
+            }
+            TvAction::Down => {
+                if self.sleep_focus_idx < 5 {
+                    self.sleep_focus_idx += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            TvAction::Left => match self.sleep_focus_idx {
+                1 => {
+                    let cur = TIMER_PRESETS
+                        .iter()
+                        .position(|&m| m == self.sleep_settings.timer_minutes)
+                        .unwrap_or(2);
+                    self.sleep_settings.timer_minutes =
+                        TIMER_PRESETS[(cur + TIMER_PRESETS.len() - 1) % TIMER_PRESETS.len()];
+                    if self.sleep_active {
+                        self.sleep_remaining_secs =
+                            (self.sleep_settings.timer_minutes as f32) * 60.0;
+                    }
+                    self.persist_and_sync_sleep();
+                    true
+                }
+                4 => {
+                    self.sleep_settings.peak_limit_pct =
+                        self.sleep_settings.peak_limit_pct.saturating_sub(5).max(10);
+                    self.persist_and_sync_sleep();
+                    true
+                }
+                _ => false,
+            },
+            TvAction::Right => match self.sleep_focus_idx {
+                1 => {
+                    let cur = TIMER_PRESETS
+                        .iter()
+                        .position(|&m| m == self.sleep_settings.timer_minutes)
+                        .unwrap_or(2);
+                    self.sleep_settings.timer_minutes =
+                        TIMER_PRESETS[(cur + 1) % TIMER_PRESETS.len()];
+                    if self.sleep_active {
+                        self.sleep_remaining_secs =
+                            (self.sleep_settings.timer_minutes as f32) * 60.0;
+                    }
+                    self.persist_and_sync_sleep();
+                    true
+                }
+                4 => {
+                    self.sleep_settings.peak_limit_pct =
+                        (self.sleep_settings.peak_limit_pct + 5).min(100);
+                    self.persist_and_sync_sleep();
+                    true
+                }
+                _ => true,
+            },
+            TvAction::Select => {
+                match self.sleep_focus_idx {
+                    0 => {
+                        if self.sleep_active {
+                            self.stop_sleep_mode();
+                        } else {
+                            self.start_sleep_mode();
+                        }
+                    }
+                    1 => {
+                        let cur = TIMER_PRESETS
+                            .iter()
+                            .position(|&m| m == self.sleep_settings.timer_minutes)
+                            .unwrap_or(2);
+                        self.sleep_settings.timer_minutes =
+                            TIMER_PRESETS[(cur + 1) % TIMER_PRESETS.len()];
+                        if self.sleep_active {
+                            self.sleep_remaining_secs =
+                                (self.sleep_settings.timer_minutes as f32) * 60.0;
+                        }
+                        self.persist_and_sync_sleep();
+                    }
+                    2 => {
+                        self.sleep_settings.screen_off = !self.sleep_settings.screen_off;
+                        self.persist_and_sync_sleep();
+                    }
+                    3 => {
+                        self.sleep_settings.power_off_tv = !self.sleep_settings.power_off_tv;
+                        self.persist_and_sync_sleep();
+                    }
+                    4 => {
+                        self.sleep_settings.peak_limit_on = !self.sleep_settings.peak_limit_on;
+                        self.persist_and_sync_sleep();
+                    }
+                    _ => {
+                        // Row 5: live 4-second preview of the configured peak ceiling
+                        self.sleep_peak_preview_secs = 4.0;
+                        self.sync_sleep_peak_limiter();
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_browse_action(&mut self, action: TvAction) {
+        if self.page == TvPage::Settings && self.settings_eq_focused {
+            match action {
+                TvAction::Back => {
+                    self.settings_eq_focused = false;
+                    self.focus = TvFocusId::GridCard(6);
+                }
+                TvAction::Left => {
+                    if self.eq_focus_idx > 0 {
+                        self.eq_focus_idx -= 1;
+                    } else {
+                        self.settings_eq_focused = false;
+                        self.focus = TvFocusId::GridCard(6);
+                    }
+                }
+                TvAction::Right => {
+                    if self.eq_focus_idx < 11 {
+                        self.eq_focus_idx += 1;
+                    }
+                }
+                TvAction::Up => {
+                    if self.eq_focus_idx == 0 {
+                        let n = crate::eq::PRESETS.len();
+                        self.apply_eq_preset((self.eq_preset_idx + n - 1) % n);
+                    } else {
+                        self.adjust_eq_band(1.5);
+                    }
+                }
+                TvAction::Down => {
+                    if self.eq_focus_idx == 0 {
+                        self.apply_eq_preset(self.eq_preset_idx + 1);
+                    } else {
+                        self.adjust_eq_band(-1.5);
+                    }
+                }
+                TvAction::Select => {
+                    if self.eq_focus_idx == 0 {
+                        self.apply_eq_preset(self.eq_preset_idx + 1);
+                    } else {
+                        self.eq_settings.on = !self.eq_settings.on;
+                        self.persist_and_sync_eq();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.page == TvPage::Settings && self.settings_sleep_focused {
+            if matches!(action, TvAction::Back) || !self.handle_sleep_panel_action(action) {
+                self.settings_sleep_focused = false;
+                self.focus = TvFocusId::GridCard(7);
+            }
+            return;
+        }
+
         match action {
             TvAction::Back => {
                 if !self.focus.is_sidebar() {
@@ -1055,7 +1443,7 @@ impl TvUiState {
                 TvFocusId::RailLibItem(i) => self.focus = TvFocusId::RailLibItem(i - 1),
                 TvFocusId::GridCard(idx) => match self.page {
                     TvPage::Settings => {
-                        if idx == 0 || idx == 5 {
+                        if idx == 0 || idx == 8 {
                             self.focus = TvFocusId::TopSettings;
                         } else {
                             self.focus = TvFocusId::GridCard(idx - 1);
@@ -1150,7 +1538,7 @@ impl TvUiState {
                 }
                 TvFocusId::TopSettings => {
                     self.focus = if self.page == TvPage::Settings {
-                        TvFocusId::GridCard(self.settings_category.min(4) as u8)
+                        TvFocusId::GridCard(self.settings_category.min(7) as u8)
                     } else if matches!(self.page, TvPage::Playlist | TvPage::Album | TvPage::Artist)
                     {
                         TvFocusId::ActionPlay
@@ -1175,7 +1563,7 @@ impl TvUiState {
                 }
                 TvFocusId::GridCard(idx) => match self.page {
                     TvPage::Settings => {
-                        if idx < 4 {
+                        if idx < 7 {
                             self.focus = TvFocusId::GridCard(idx + 1);
                         }
                     }
@@ -1251,7 +1639,7 @@ impl TvUiState {
                 TvFocusId::ActionLike => self.focus = TvFocusId::ActionShuffle,
                 TvFocusId::GridCard(idx) => match self.page {
                     TvPage::Settings => {
-                        if idx == 5 {
+                        if idx == 8 {
                             self.focus = TvFocusId::GridCard(3);
                         } else {
                             self.focus = TvFocusId::RailHome;
@@ -1348,8 +1736,12 @@ impl TvUiState {
                 TvFocusId::ActionLike => self.focus = TvFocusId::TopPlayerDroplet,
                 TvFocusId::GridCard(idx) => match self.page {
                     TvPage::Settings => {
-                        if self.settings_category == 3 && idx <= 4 {
-                            self.focus = TvFocusId::GridCard(5);
+                        if self.settings_category == 3 && idx <= 7 {
+                            self.focus = TvFocusId::GridCard(8);
+                        } else if self.settings_category == 6 && idx == 6 {
+                            self.settings_eq_focused = true;
+                        } else if self.settings_category == 7 && idx == 7 {
+                            self.settings_sleep_focused = true;
                         } else {
                             self.focus = TvFocusId::TopPlayerDroplet;
                         }
@@ -1452,9 +1844,15 @@ impl TvUiState {
                 }
                 TvFocusId::GridCard(idx) => {
                     if self.page == TvPage::Settings {
-                        if idx < 5 {
-                            self.settings_category = idx as usize;
-                        } else if idx == 5 && self.settings_category == 3 {
+                        if idx <= 7 {
+                            if idx == 6 && self.settings_category == 6 {
+                                self.settings_eq_focused = true;
+                            } else if idx == 7 && self.settings_category == 7 {
+                                self.settings_sleep_focused = true;
+                            } else {
+                                self.settings_category = idx as usize;
+                            }
+                        } else if idx == 8 && self.settings_category == 3 {
                             if self.auth_snapshot.can_sign_out() {
                                 self.auth_action_pending = Some(TvAuthCommand::SignOut);
                             } else if self.auth_snapshot.is_waiting_oauth() {
@@ -1622,16 +2020,17 @@ impl TvUiState {
     }
 
     fn any_player_panel_open(&self) -> bool {
-        self.queue_open || self.lyrics_open || self.eq_open
+        self.queue_open || self.lyrics_open || self.sleep_open
     }
 
     fn return_from_player_panel(&mut self) {
+        self.lyrics_focus_follow = false;
         self.focus = if self.queue_open {
             TvFocusId::PlayerQueue
         } else if self.lyrics_open {
             TvFocusId::PlayerLyrics
-        } else if self.eq_open {
-            TvFocusId::PlayerEq
+        } else if self.sleep_open {
+            TvFocusId::PlayerSleep
         } else {
             TvFocusId::PlayerPlayPause
         };
@@ -1643,10 +2042,7 @@ impl TvUiState {
         let preset = crate::eq::PRESETS[self.eq_preset_idx];
         self.eq_settings.bands_db = preset.bands_db;
         self.eq_settings.on = true;
-        if self.is_live_active() {
-            self.pending_live_commands
-                .push(LiveCommand::UpdateEq(self.eq_settings));
-        }
+        self.persist_and_sync_eq();
     }
 
     fn adjust_eq_band(&mut self, delta_db: f32) {
@@ -1659,28 +2055,32 @@ impl TvUiState {
             self.eq_settings.bands_db[b] = (self.eq_settings.bands_db[b] + delta_db)
                 .clamp(-crate::eq::RANGE_DB, crate::eq::RANGE_DB);
         }
-        if self.is_live_active() {
-            self.pending_live_commands
-                .push(LiveCommand::UpdateEq(self.eq_settings));
-        }
+        self.persist_and_sync_eq();
     }
 
     fn handle_player_action(&mut self, action: TvAction) {
         if self.focus == TvFocusId::PlayerPanel {
+            if self.sleep_open {
+                if matches!(action, TvAction::Back) || !self.handle_sleep_panel_action(action) {
+                    self.return_from_player_panel();
+                }
+                return;
+            }
             match action {
                 TvAction::Back => self.return_from_player_panel(),
                 TvAction::Up => {
                     if self.queue_open {
                         self.queue_cursor = self.queue_cursor.saturating_sub(1);
                     } else if self.lyrics_open {
-                        self.lyrics_following = false;
-                        self.lyrics_scroll = self.lyrics_scroll.saturating_sub(1);
-                    } else if self.eq_open {
-                        if self.eq_focus_idx == 0 {
-                            let n = crate::eq::PRESETS.len();
-                            self.apply_eq_preset((self.eq_preset_idx + n - 1) % n);
-                        } else {
-                            self.adjust_eq_band(1.5);
+                        if self.lyrics_focus_follow {
+                            self.lyrics_focus_follow = false;
+                        } else if !self.live.lyrics.lines.is_empty() {
+                            if self.lyrics_following {
+                                self.lyrics_scroll = self.current_lyrics_active_line();
+                                self.lyrics_following = false;
+                            }
+                            self.lyrics_scroll = self.lyrics_scroll.saturating_sub(1);
+                            self.lyrics_manual_line_shown = None;
                         }
                     }
                 }
@@ -1697,31 +2097,37 @@ impl TvUiState {
                             self.return_from_player_panel();
                         }
                     } else if self.lyrics_open {
-                        let total_lines = self.live.lyrics.lines.len().max(1);
-                        if self.lyrics_scroll + 1 < total_lines {
-                            self.lyrics_following = false;
-                            self.lyrics_scroll += 1;
+                        if self.lyrics_focus_follow {
+                            self.lyrics_focus_follow = false;
+                        } else if !self.live.lyrics.lines.is_empty() {
+                            if self.lyrics_following {
+                                self.lyrics_scroll = self.current_lyrics_active_line();
+                                self.lyrics_following = false;
+                            }
+                            if self.lyrics_scroll + 1 < self.live.lyrics.lines.len() {
+                                self.lyrics_scroll += 1;
+                                self.lyrics_manual_line_shown = None;
+                            } else {
+                                self.return_from_player_panel();
+                            }
                         } else {
                             self.return_from_player_panel();
-                        }
-                    } else if self.eq_open {
-                        if self.eq_focus_idx == 0 {
-                            self.apply_eq_preset(self.eq_preset_idx + 1);
-                        } else {
-                            self.adjust_eq_band(-1.5);
                         }
                     }
                 }
                 TvAction::Left => {
-                    if self.eq_open && self.eq_focus_idx > 0 {
-                        self.eq_focus_idx -= 1;
+                    if self.lyrics_open && self.lyrics_focus_follow {
+                        self.lyrics_focus_follow = false;
                     } else {
                         self.return_from_player_panel();
                     }
                 }
                 TvAction::Right => {
-                    if self.eq_open && self.eq_focus_idx < 11 {
-                        self.eq_focus_idx += 1;
+                    if self.lyrics_open
+                        && !self.live.lyrics.lines.is_empty()
+                        && !self.live.lyrics.instrumental
+                    {
+                        self.lyrics_focus_follow = true;
                     }
                 }
                 TvAction::Select => {
@@ -1748,25 +2154,44 @@ impl TvUiState {
                             self.is_playing = true;
                         }
                     } else if self.lyrics_open {
-                        if !self.lyrics_following
-                            && !self.live.lyrics.lines.is_empty()
+                        if self.lyrics_focus_follow {
+                            self.lyrics_following = true;
+                            self.lyrics_focus_follow = false;
+                            self.lyrics_line_shown = None;
+                            self.lyrics_manual_line_shown = None;
+                        } else if !self.live.lyrics.lines.is_empty()
                             && !self.live.lyrics.instrumental
                         {
-                            self.lyrics_following = true;
-                            self.lyrics_line_shown = None;
+                            if !self.lyrics_following {
+                                if let Some(at_ms) = self
+                                    .live
+                                    .lyrics
+                                    .lines
+                                    .get(self.lyrics_scroll)
+                                    .and_then(|l| l.at_ms)
+                                {
+                                    self.progress_secs = at_ms / 1000;
+                                    self.lyrics_sync_anchor_ms = at_ms;
+                                    self.lyrics_following = true;
+                                    self.lyrics_line_shown = None;
+                                    self.lyrics_manual_line_shown = None;
+                                    if self.is_live_active() {
+                                        self.pending_live_commands
+                                            .push(LiveCommand::SeekToMs(at_ms));
+                                    }
+                                } else {
+                                    self.lyrics_following = true;
+                                    self.lyrics_line_shown = None;
+                                    self.lyrics_manual_line_shown = None;
+                                }
+                            } else {
+                                self.lyrics_scroll = self.current_lyrics_active_line();
+                                self.lyrics_following = false;
+                                self.lyrics_manual_line_shown = None;
+                            }
                         } else {
                             self.last_lyrics_uri = None;
                             self.trigger_lyrics_fetch();
-                        }
-                    } else if self.eq_open {
-                        if self.eq_focus_idx == 0 {
-                            self.apply_eq_preset(self.eq_preset_idx + 1);
-                        } else {
-                            self.eq_settings.on = !self.eq_settings.on;
-                            if self.is_live_active() {
-                                self.pending_live_commands
-                                    .push(LiveCommand::UpdateEq(self.eq_settings));
-                            }
                         }
                     }
                 }
@@ -1780,7 +2205,8 @@ impl TvUiState {
                 if self.any_player_panel_open() {
                     self.queue_open = false;
                     self.lyrics_open = false;
-                    self.eq_open = false;
+                    self.sleep_open = false;
+                    self.lyrics_focus_follow = false;
                 } else {
                     self.close_player();
                 }
@@ -1863,13 +2289,20 @@ impl TvUiState {
                     }
                 }
                 TvFocusId::PlayerPrev => {
-                    self.current_track_idx = (self.current_track_idx + GRID_COUNT - 1) % GRID_COUNT;
-                    self.progress_secs = 0;
-                    if self.is_live_active() {
-                        self.pending_live_commands.push(LiveCommand::PrevTrack);
+                    const PREVIOUS_RESTART_MS: u32 = 3_000;
+                    let pos_ms = self.current_playback_pos_ms();
+                    if pos_ms > PREVIOUS_RESTART_MS {
+                        self.progress_secs = 0;
+                    } else {
+                        self.current_track_idx =
+                            (self.current_track_idx + GRID_COUNT - 1) % GRID_COUNT;
+                        self.progress_secs = 0;
                         if self.lyrics_open {
                             self.last_lyrics_uri = None;
                         }
+                    }
+                    if self.is_live_active() {
+                        self.pending_live_commands.push(LiveCommand::PrevTrack);
                     }
                 }
                 TvFocusId::PlayerNext => {
@@ -1912,7 +2345,8 @@ impl TvUiState {
                 TvFocusId::PlayerQueue => {
                     self.queue_open = !self.queue_open;
                     self.lyrics_open = false;
-                    self.eq_open = false;
+                    self.sleep_open = false;
+                    self.lyrics_focus_follow = false;
                     if self.queue_open {
                         self.queue_cursor = self.live.queue_index;
                         self.focus = TvFocusId::PlayerPanel;
@@ -1921,19 +2355,24 @@ impl TvUiState {
                 TvFocusId::PlayerLyrics => {
                     self.lyrics_open = !self.lyrics_open;
                     self.queue_open = false;
-                    self.eq_open = false;
+                    self.sleep_open = false;
+                    self.lyrics_focus_follow = false;
                     if self.lyrics_open {
                         self.lyrics_following = true;
                         self.lyrics_line_shown = None;
+                        self.lyrics_manual_line_shown = None;
+                        self.lyrics_unsynced_scroll_y = 0.0;
                         self.trigger_lyrics_fetch();
                         self.focus = TvFocusId::PlayerPanel;
                     }
                 }
-                TvFocusId::PlayerEq => {
-                    self.eq_open = !self.eq_open;
+                TvFocusId::PlayerSleep => {
+                    self.sleep_open = !self.sleep_open;
                     self.queue_open = false;
                     self.lyrics_open = false;
-                    if self.eq_open {
+                    self.lyrics_focus_follow = false;
+                    if self.sleep_open {
+                        self.sleep_focus_idx = 0;
                         self.focus = TvFocusId::PlayerPanel;
                     }
                 }
@@ -2281,32 +2720,193 @@ fn paint_vertical_gradient_sheet(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-fn paint_player_atmosphere_mesh(painter: &egui::Painter, rect: Rect, accent: [u8; 3]) {
-    let base_dark = Color32::from_rgb(0x0B, 0x0D, 0x11);
-    painter.rect_filled(rect, CornerRadius::ZERO, base_dark);
+/// Extracts two dominant, contrast-safe colors from an album cover image for the
+/// shared player and fullscreen lyrics gradient backdrop.
+#[must_use]
+pub fn extract_cover_gradient_colors(img: &ColorImage) -> [[u8; 3]; 2] {
+    let [w, h] = img.resolution();
+    if w == 0 || h == 0 || img.pixels().is_empty() {
+        return [[0x24, 0x4A, 0x4E], [0x17, 0x26, 0x36]];
+    }
 
-    // Emerald-blue halo around the cover in the upper-left third, fading smoothly
-    // into velvety #12171D and #0B0D11 with no banding.
-    let halo = Color32::from_rgb(
-        (u16::from(accent[0]) / 4 + 14).min(255) as u8,
-        (u16::from(accent[1]) / 3 + 38).min(255) as u8,
-        (u16::from(accent[2]) / 3 + 42).min(255) as u8,
-    );
-    let halo_soft = Color32::from_rgb(
-        (u16::from(accent[0]) / 6 + 14).min(255) as u8,
-        (u16::from(accent[1]) / 5 + 26).min(255) as u8,
-        (u16::from(accent[2]) / 4 + 34).min(255) as u8,
-    );
-    let velvet = Color32::from_rgb(0x12, 0x17, 0x1D);
-    let deep = Color32::from_rgb(0x0E, 0x12, 0x17);
+    const BUCKETS: usize = 12;
+    let mut bucket_r = [0.0_f64; BUCKETS];
+    let mut bucket_g = [0.0_f64; BUCKETS];
+    let mut bucket_b = [0.0_f64; BUCKETS];
+    let mut bucket_w = [0.0_f64; BUCKETS];
 
-    let xs = [0.0_f32, 0.30, 0.68, 1.0];
-    let ys = [0.0_f32, 0.34, 0.72, 1.0];
+    let mut avg_r = 0.0_f64;
+    let mut avg_g = 0.0_f64;
+    let mut avg_b = 0.0_f64;
+    let mut avg_n = 0.0_f64;
+
+    let step_x = (w / 24).max(1);
+    let step_y = (h / 24).max(1);
+
+    for y in (0..h).step_by(step_y) {
+        for x in (0..w).step_by(step_x) {
+            let px = img.pixels()[y * w + x];
+            if px.a() < 128 {
+                continue;
+            }
+            let r = f64::from(px.r()) / 255.0;
+            let g = f64::from(px.g()) / 255.0;
+            let b = f64::from(px.b()) / 255.0;
+            avg_r += r;
+            avg_g += g;
+            avg_b += b;
+            avg_n += 1.0;
+
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let delta = max_c - min_c;
+            let sat = if max_c > 0.001 { delta / max_c } else { 0.0 };
+            if max_c < 0.14 || (max_c > 0.94 && sat < 0.12) {
+                continue;
+            }
+            let hue = if delta < 0.001 {
+                0.0
+            } else if (max_c - r).abs() < 1e-6 {
+                60.0 * (((g - b) / delta).rem_euclid(6.0))
+            } else if (max_c - g).abs() < 1e-6 {
+                60.0 * (((b - r) / delta) + 2.0)
+            } else {
+                60.0 * (((r - g) / delta) + 4.0)
+            };
+            let idx = ((hue / 30.0).floor() as usize) % BUCKETS;
+            let mid_val = 1.0 - (max_c - 0.55).abs();
+            let weight = (0.20 + sat * 1.6) * mid_val.max(0.25);
+            bucket_r[idx] += r * weight;
+            bucket_g[idx] += g * weight;
+            bucket_b[idx] += b * weight;
+            bucket_w[idx] += weight;
+        }
+    }
+
+    let bucket_rgb = |idx: usize| -> [u8; 3] {
+        let w = bucket_w[idx].max(1e-6);
+        [
+            ((bucket_r[idx] / w) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((bucket_g[idx] / w) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((bucket_b[idx] / w) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]
+    };
+
+    let primary_idx = (0..BUCKETS)
+        .max_by(|&a, &b| bucket_w[a].total_cmp(&bucket_w[b]))
+        .unwrap_or(0);
+
+    if bucket_w[primary_idx] <= 0.05 {
+        let n = avg_n.max(1.0);
+        let base = [
+            ((avg_r / n) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((avg_g / n) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((avg_b / n) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ];
+        return fallback_cover_gradient_from_accent(base);
+    }
+
+    let c1 = clamp_backdrop_color(bucket_rgb(primary_idx), 0.56);
+    let secondary_idx = (0..BUCKETS)
+        .filter(|&i| {
+            let d = primary_idx.abs_diff(i);
+            d.min(BUCKETS - d) >= 2 && bucket_w[i] > 0.05
+        })
+        .max_by(|&a, &b| bucket_w[a].total_cmp(&bucket_w[b]));
+
+    let c2 = match secondary_idx {
+        Some(idx) => clamp_backdrop_color(bucket_rgb(idx), 0.44),
+        None => [
+            (f32::from(c1[0]) * 0.62 + 8.0).min(255.0) as u8,
+            (f32::from(c1[1]) * 0.62 + 10.0).min(255.0) as u8,
+            (f32::from(c1[2]) * 0.72 + 14.0).min(255.0) as u8,
+        ],
+    };
+
+    [c1, c2]
+}
+
+fn clamp_backdrop_color(rgb: [u8; 3], scale: f32) -> [u8; 3] {
+    let mut r = f32::from(rgb[0]) * scale;
+    let mut g = f32::from(rgb[1]) * scale;
+    let mut b = f32::from(rgb[2]) * scale;
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if lum > 108.0 {
+        let k = 108.0 / lum;
+        r *= k;
+        g *= k;
+        b *= k;
+    }
+    [
+        r.round().clamp(14.0, 148.0) as u8,
+        g.round().clamp(16.0, 148.0) as u8,
+        b.round().clamp(20.0, 158.0) as u8,
+    ]
+}
+
+fn fallback_cover_gradient_from_accent(accent: [u8; 3]) -> [[u8; 3]; 2] {
+    let c1 = clamp_backdrop_color(accent, 0.52);
+    let c2 = clamp_backdrop_color(
+        [
+            accent[0].saturating_mul(2) / 3 + 12,
+            accent[1].saturating_mul(2) / 3 + 14,
+            accent[2].saturating_mul(3) / 4 + 22,
+        ],
+        0.42,
+    );
+    [c1, c2]
+}
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgb(
+        (f32::from(a[0]) * inv + f32::from(b[0]) * t).round() as u8,
+        (f32::from(a[1]) * inv + f32::from(b[1]) * t).round() as u8,
+        (f32::from(a[2]) * inv + f32::from(b[2]) * t).round() as u8,
+    )
+}
+
+/// Shared gradient backdrop for both the fullscreen player and fullscreen lyrics:
+/// smooth blend between the cover's two dominant colors, darkening toward the bottom
+/// for crisp white-text readability.
+fn paint_cover_gradient_backdrop(painter: &egui::Painter, rect: Rect, colors: [[u8; 3]; 2]) {
+    let deep = [0x08, 0x0A, 0x0E];
+    let bottom = [0x06, 0x08, 0x0B];
+    let [c1, c2] = colors;
+    let mid_top = [
+        ((u16::from(c1[0]) + u16::from(c2[0])) / 2) as u8,
+        ((u16::from(c1[1]) + u16::from(c2[1])) / 2) as u8,
+        ((u16::from(c1[2]) + u16::from(c2[2])) / 2) as u8,
+    ];
+
+    let xs = [0.0_f32, 0.34, 0.68, 1.0];
+    let ys = [0.0_f32, 0.36, 0.72, 1.0];
     let grid_colors: [[Color32; 4]; 4] = [
-        [halo, halo, velvet, deep],
-        [halo, halo_soft, velvet, deep],
-        [deep, velvet, base_dark, base_dark],
-        [base_dark, base_dark, base_dark, base_dark],
+        [
+            mix_rgb(c1, deep, 0.08),
+            mix_rgb(c1, mid_top, 0.45),
+            mix_rgb(mid_top, c2, 0.60),
+            mix_rgb(c2, deep, 0.16),
+        ],
+        [
+            mix_rgb(c1, deep, 0.28),
+            mix_rgb(mid_top, deep, 0.34),
+            mix_rgb(c2, deep, 0.38),
+            mix_rgb(c2, deep, 0.44),
+        ],
+        [
+            mix_rgb(c1, deep, 0.72),
+            mix_rgb(mid_top, deep, 0.76),
+            mix_rgb(c2, deep, 0.78),
+            mix_rgb(deep, bottom, 0.40),
+        ],
+        [
+            Color32::from_rgb(bottom[0], bottom[1], bottom[2]),
+            Color32::from_rgb(bottom[0], bottom[1], bottom[2]),
+            Color32::from_rgb(bottom[0], bottom[1], bottom[2]),
+            Color32::from_rgb(bottom[0], bottom[1], bottom[2]),
+        ],
     ];
 
     let mut mesh = Mesh::default();
@@ -2331,6 +2931,26 @@ fn paint_player_atmosphere_mesh(painter: &egui::Painter, rect: Rect, accent: [u8
         }
     }
     painter.add(egui::Shape::mesh(mesh));
+
+    // Subtle dark readability scrim toward the bottom half.
+    let mut scrim = Mesh::default();
+    let scrim_top = Color32::from_black_alpha(28);
+    let scrim_bot = Color32::from_black_alpha(150);
+    for (pos, color) in [
+        (rect.left_top(), scrim_top),
+        (rect.right_top(), scrim_top),
+        (rect.right_bottom(), scrim_bot),
+        (rect.left_bottom(), scrim_bot),
+    ] {
+        scrim.vertices.push(Vertex {
+            pos,
+            uv: Pos2::ZERO,
+            color,
+        });
+    }
+    scrim.add_triangle(0, 1, 2);
+    scrim.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(scrim));
 }
 
 /// Renders the complete 10-foot LG webOS 3.5 TV UI:
@@ -4932,6 +5552,8 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
         "Аккаунт",
         "Хранилище",
         "О приложении",
+        "Эквалайзер",
+        "Режим сна",
     ];
     for (idx, cat) in categories.iter().enumerate() {
         let r = Rect::from_min_size(
@@ -4979,6 +5601,20 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
 
     if state.settings_category == 3 {
         render_account_auth_panel(ui, palette, state, detail_rect);
+        return;
+    }
+    if state.settings_category == 6 {
+        render_settings_eq_panel(ui, palette, state, detail_rect);
+        return;
+    }
+    if state.settings_category == 7 {
+        render_sleep_mode_panel(
+            ui,
+            palette,
+            state,
+            detail_rect,
+            !state.player_open && state.settings_sleep_focused,
+        );
         return;
     }
 
@@ -5201,7 +5837,7 @@ fn render_account_auth_panel(
             Pos2::new(lp.left(), lp.bottom() - 44.0),
             Vec2::new(220.0, 44.0),
         );
-        let focused = !state.player_open && state.focus == TvFocusId::GridCard(5);
+        let focused = !state.player_open && state.focus == TvFocusId::GridCard(8);
         ui.painter().rect_filled(
             btn_rect,
             CornerRadius::same(10),
@@ -5452,8 +6088,6 @@ const LYRICS_UNSYNCED_END_ROOM: f32 = 60.0;
 const LYRICS_BESIDE_WIDTH: f32 = 640.0;
 const LYRICS_LIGHT_UP_SECONDS: f32 = 0.3;
 const LYRICS_SCROLL_SECONDS: f32 = 0.45;
-const LYRICS_BACKDROP_LIGHT: [f32; 2] = [135.0 / 255.0, 135.0 / 255.0 * 160.0 / 255.0];
-const LYRICS_BACKDROP_ART: u8 = 180;
 
 fn lyrics_above_sung_line(viewport: f32, line_height: f32) -> f32 {
     (viewport * LYRICS_SUNG_LINE_AT - line_height / 2.0).max(0.0)
@@ -5537,82 +6171,6 @@ fn lyrics_scaled(galley: std::sync::Arc<egui::Galley>, scale: f32) -> std::sync:
     shape.galley
 }
 
-fn lyrics_cover_uv(view: Vec2, image: Vec2) -> Rect {
-    let ratio = (view.x / view.y.max(1.0)) / (image.x / image.y.max(1.0));
-    let size = if ratio > 1.0 {
-        Vec2::new(1.0, 1.0 / ratio)
-    } else {
-        Vec2::new(ratio, 1.0)
-    };
-    Rect::from_center_size(Pos2::new(0.5, 0.5), size)
-}
-
-fn lyrics_backdrop_layers(art: Option<bool>) -> (Option<[u8; 2]>, Option<[u8; 2]>) {
-    let black = LYRICS_BACKDROP_LIGHT.map(|light| (255.0 * (1.0 - light)).round() as u8);
-    match art {
-        Some(true) => {
-            let tint = |light: f32| (f32::from(LYRICS_BACKDROP_ART) * light).round() as u8;
-            (Some(LYRICS_BACKDROP_LIGHT.map(tint)), None)
-        }
-        Some(false) => (Some([LYRICS_BACKDROP_ART; 2]), Some(black)),
-        None => (None, Some(black)),
-    }
-}
-
-fn lyrics_shaded_image(
-    texture: egui::TextureId,
-    rect: Rect,
-    uv: Rect,
-    [top, bottom]: [Color32; 2],
-) -> egui::Shape {
-    let mut mesh = Mesh::with_texture(texture);
-    for (pos, uv, color) in [
-        (rect.left_top(), uv.left_top(), top),
-        (rect.right_top(), uv.right_top(), top),
-        (rect.right_bottom(), uv.right_bottom(), bottom),
-        (rect.left_bottom(), uv.left_bottom(), bottom),
-    ] {
-        mesh.vertices.push(Vertex { pos, uv, color });
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    egui::Shape::mesh(mesh)
-}
-
-fn lyrics_paint_backdrop(painter: &egui::Painter, sheet_rect: Rect, cover_tex: egui::TextureId) {
-    painter.rect_filled(
-        sheet_rect,
-        CornerRadius::ZERO,
-        theme::Palette::dark().window,
-    );
-    let (tint, veil) = lyrics_backdrop_layers(Some(true));
-    if let Some(tint) = tint {
-        let uv = lyrics_cover_uv(sheet_rect.size(), Vec2::splat(1.0));
-        let tint_colors = tint.map(Color32::from_gray);
-        painter.add(lyrics_shaded_image(cover_tex, sheet_rect, uv, tint_colors));
-    }
-    if let Some([top_a, bottom_a]) = veil {
-        let mut mesh = Mesh::default();
-        let top = Color32::from_black_alpha(top_a);
-        let bottom = Color32::from_black_alpha(bottom_a);
-        for (pos, color) in [
-            (sheet_rect.left_top(), top),
-            (sheet_rect.right_top(), top),
-            (sheet_rect.right_bottom(), bottom),
-            (sheet_rect.left_bottom(), bottom),
-        ] {
-            mesh.vertices.push(Vertex {
-                pos,
-                uv: Pos2::ZERO,
-                color,
-            });
-        }
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        painter.add(egui::Shape::mesh(mesh));
-    }
-}
-
 fn lyrics_interpolated_pos_ms(
     state: &mut TvUiState,
     track_key: &str,
@@ -5688,11 +6246,12 @@ fn render_lyrics_big_cover(
 
 fn render_fullscreen_spotifast_lyrics(
     ui: &mut egui::Ui,
-    palette: &Palette,
+    _palette: &Palette,
     state: &mut TvUiState,
     track: TvTrackItem,
     cover_tex: egui::TextureId,
     rect: Rect,
+    chrome_alpha: f32,
 ) {
     let dark_palette = theme::Palette::dark();
     let (track_key, title, artist, dur_ms, is_playing, reported_ms) =
@@ -5718,35 +6277,73 @@ fn render_fullscreen_spotifast_lyrics(
             )
         };
 
-    // Upstream fullscreen header
-    let mut header = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(
-        rect.min,
-        Pos2::new(rect.right(), rect.top() + 36.0),
-    )));
-    header.horizontal(|ui| {
-        theme::text(ui, "Текст", theme::bold(18.0), dark_palette.text);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let loaded = !state.live.lyrics.loading
-                && !state.live.lyrics.instrumental
-                && !state.live.lyrics.lines.is_empty();
-            if loaded
-                && !state.lyrics_following
-                && theme::pill_button(ui, &dark_palette, "Следовать", false).clicked()
-            {
-                state.lyrics_following = true;
-                state.lyrics_line_shown = None;
-            }
-            if let Some(ref src) = state.live.lyrics.source {
-                ui.add_space(12.0);
-                theme::text(
-                    ui,
-                    src.as_str(),
-                    theme::regular(13.0),
-                    Color32::from_gray(200),
-                );
-            }
+    // Fullscreen header with D-pad accessible "Отследить" button (Right from lyrics),
+    // fading out smoothly after 15 seconds of inactivity.
+    if chrome_alpha > 0.01 {
+        let mut header = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.right(), rect.top() + 36.0),
+        )));
+        header.multiply_opacity(chrome_alpha);
+        header.horizontal(|ui| {
+            theme::text(ui, "Текст", theme::bold(18.0), Color32::WHITE);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let loaded = !state.live.lyrics.loading
+                    && !state.live.lyrics.instrumental
+                    && !state.live.lyrics.lines.is_empty();
+                if loaded {
+                    let follow_focused =
+                        state.focus == TvFocusId::PlayerPanel && state.lyrics_focus_follow;
+                    let pill_w = 128.0;
+                    let pill_h = 30.0;
+                    let (pill_rect, pill_resp) =
+                        ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::click());
+                    let fill = if follow_focused {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 52)
+                    } else if state.lyrics_following {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                    };
+                    ui.painter()
+                        .rect_filled(pill_rect, CornerRadius::same(15), fill);
+                    paint_focus_ring(
+                        ui.painter(),
+                        pill_rect,
+                        CornerRadius::same(15),
+                        follow_focused,
+                    );
+                    let fg = if follow_focused || !state.lyrics_following {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_gray(205)
+                    };
+                    ui.painter().text(
+                        pill_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Отследить",
+                        theme::semibold(13.0),
+                        fg,
+                    );
+                    if pill_resp.clicked() {
+                        state.lyrics_following = true;
+                        state.lyrics_focus_follow = false;
+                        state.lyrics_line_shown = None;
+                        state.lyrics_manual_line_shown = None;
+                    }
+                }
+                if let Some(ref src) = state.live.lyrics.source {
+                    ui.add_space(12.0);
+                    theme::text(
+                        ui,
+                        src.as_str(),
+                        theme::regular(13.0),
+                        Color32::from_gray(200),
+                    );
+                }
+            });
         });
-    });
+    }
 
     let below = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 48.0), rect.max);
     let has_words = !state.live.lyrics.loading
@@ -5856,150 +6453,350 @@ fn render_fullscreen_spotifast_lyrics(
             input.smooth_scroll_delta.y != 0.0
                 || (input.pointer.primary_down() && input.pointer.delta().y != 0.0)
         });
+    if state.lyrics_unsynced_track_key.as_deref() != Some(track_key.as_str()) {
+        state.lyrics_unsynced_track_key = Some(track_key.clone());
+        state.lyrics_unsynced_scroll_y = 0.0;
+        state.lyrics_unsynced_content_h = 0.0;
+    }
+
     let following = state.lyrics_following && !manual_scroll;
     let follow = following && prev_shown != Some(active);
     let animation = crate::motion::scroll(content.ctx(), LYRICS_SCROLL_SECONDS);
     let size = (content.available_width() * 0.046).clamp(28.0, 42.0);
-    let quiet = dark_palette.text.gamma_multiply(0.42);
-    let accent = palette.accent;
+    let quiet = Color32::WHITE.gamma_multiply(0.42);
+    let active_white = Color32::WHITE;
     let lines = state.live.lyrics.lines.clone();
     let mut seek_to_ms: Option<u32> = None;
 
-    content.spacing_mut().scroll.fade.strength = 0.0;
-    egui::ScrollArea::vertical()
-        .id_salt(("fullscreen-lyrics-scroll", &track_key))
-        .auto_shrink([false, false])
-        .show(&mut content, |ui| {
-            if follow && synced && active.is_none() {
-                let top = ui.cursor().min;
-                ui.scroll_to_rect_animation(
-                    Rect::from_min_size(top, Vec2::new(1.0, 1.0)),
-                    Some(egui::Align::Min),
-                    animation,
-                );
-            }
-            let padding = if synced {
-                (viewport.height() * LYRICS_SUNG_LINE_AT - size).max(12.0)
-            } else {
-                12.0
-            };
-            ui.add_space(padding);
-            let mut sung_center = None;
-            let mut sung_height = 0.0;
-            let mut last_bottom = 0.0;
-            let manual_target = (!following).then_some(state.lyrics_scroll);
+    // Smooth lag-free auto-scroll for unsynced lyrics: advance scroll offset directly
+    // instead of restarting egui's 450 ms scroll animation every frame.
+    let unsynced_auto = following && !synced && dur_ms > 0;
+    if unsynced_auto {
+        let max_scroll = (state.lyrics_unsynced_content_h - viewport.height()).max(0.0);
+        let fraction = (f64::from(pos_ms) / f64::from(dur_ms)).clamp(0.0, 1.0) as f32;
+        let target_y = max_scroll * fraction;
+        let dt = content.ctx().input(|i| i.stable_dt).clamp(0.004, 0.1);
+        let alpha = (dt * 4.5).clamp(0.0, 1.0);
+        state.lyrics_unsynced_scroll_y += (target_y - state.lyrics_unsynced_scroll_y) * alpha;
+    }
 
-            for (index, line) in lines.iter().enumerate() {
-                let is_active = active == Some(index);
-                let lit = ui.ctx().animate_bool_with_time(
-                    egui::Id::unique("tv-lyric-line").with((&track_key, index)),
-                    is_active,
-                    crate::motion::seconds(ui.ctx(), LYRICS_LIGHT_UP_SECONDS),
-                );
-                let color = if synced {
-                    lyrics_blend(quiet, accent, lit)
-                } else {
-                    dark_palette.text
-                };
-                let grown = if synced {
-                    1.0 + (LYRICS_SUNG_LINE_GROWTH - 1.0) * lit
-                } else {
-                    1.0
-                };
-                let (drawn, scale) = lyrics_drawn_from(grown);
-                let wrap = ui.available_width() / LYRICS_SUNG_LINE_GROWTH * drawn;
-                let font = theme::bold(size * drawn);
-                let text = if line.text.is_empty() && synced {
-                    "\u{266a}"
-                } else {
-                    line.text.as_str()
-                };
-                let galley =
-                    crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None);
-                let galley = lyrics_scaled(galley, scale);
-                let center = ui.cursor().top() + galley.size().y * 0.5;
-                let edge = ((center - viewport.top()).min(viewport.bottom() - center)
-                    / (size * 2.0))
-                    .clamp(0.0, 1.0);
-                let response = ui
-                    .scope(|ui| {
-                        ui.multiply_opacity(edge * edge * (3.0 - 2.0 * edge));
-                        ui.add(egui::Label::new(galley).sense(egui::Sense::click()))
-                    })
-                    .inner;
-                let line_rect = response.rect;
-                if is_active {
-                    sung_center = Some(line_rect.center().y);
-                    sung_height = line_rect.height();
-                }
-                last_bottom = line_rect.bottom();
-                if synced
-                    && response.clicked()
-                    && let Some(at_ms) = line.at_ms
-                {
-                    seek_to_ms = Some(at_ms);
-                }
-                if (is_active && follow) || manual_target == Some(index) {
-                    lyrics_show_sung_line(ui, line_rect, Some(animation));
-                }
-                ui.add_space(LYRICS_FULLSCREEN_LINE_GAP);
-            }
-            if following && !synced && dur_ms > 0 {
-                let fraction = (f64::from(pos_ms) / f64::from(dur_ms)).clamp(0.0, 1.0);
-                let content_rect = ui.min_rect();
-                let y = content_rect.top() + content_rect.height() * fraction as f32;
-                ui.scroll_to_rect_animation(
-                    Rect::from_min_max(
-                        Pos2::new(content_rect.left(), y),
-                        Pos2::new(content_rect.right(), y + 1.0),
+    let manual_target = (!following).then_some(state.lyrics_scroll);
+    let should_scroll_manual =
+        manual_target.is_some() && state.lyrics_manual_line_shown != manual_target;
+    let dpad_line_focus = chrome_alpha > 0.01
+        && state.focus == TvFocusId::PlayerPanel
+        && !following
+        && !state.lyrics_focus_follow;
+
+    content.spacing_mut().scroll.fade.strength = 0.0;
+    let mut scroll_area = egui::ScrollArea::vertical()
+        .id_salt(("fullscreen-lyrics-scroll", &track_key))
+        .auto_shrink([false, false]);
+    if unsynced_auto {
+        scroll_area = scroll_area.vertical_scroll_offset(state.lyrics_unsynced_scroll_y);
+    }
+
+    let scroll_out = scroll_area.show(&mut content, |ui| {
+        if follow && synced && active.is_none() {
+            let top = ui.cursor().min;
+            ui.scroll_to_rect_animation(
+                Rect::from_min_size(top, Vec2::new(1.0, 1.0)),
+                Some(egui::Align::Min),
+                animation,
+            );
+        }
+        let padding = if synced {
+            (viewport.height() * LYRICS_SUNG_LINE_AT - size).max(12.0)
+        } else {
+            16.0
+        };
+        ui.add_space(padding);
+        let mut sung_center = None;
+        let mut sung_height = 0.0;
+        let mut last_bottom = 0.0;
+
+        for (index, line) in lines.iter().enumerate() {
+            let is_active = active == Some(index);
+            let is_dpad_selected = dpad_line_focus && manual_target == Some(index);
+            let lit = ui.ctx().animate_bool_with_time(
+                egui::Id::unique("tv-lyric-line").with((&track_key, index)),
+                is_active,
+                crate::motion::seconds(ui.ctx(), LYRICS_LIGHT_UP_SECONDS),
+            );
+            let color = if is_dpad_selected {
+                Color32::WHITE
+            } else if synced {
+                lyrics_blend(quiet, active_white, lit)
+            } else {
+                Color32::WHITE.gamma_multiply(0.92)
+            };
+            let grown = if synced {
+                1.0 + (LYRICS_SUNG_LINE_GROWTH - 1.0) * lit
+            } else {
+                1.0
+            };
+            let (drawn, scale) = lyrics_drawn_from(grown);
+            let wrap = (ui.available_width() - 24.0).max(120.0) / LYRICS_SUNG_LINE_GROWTH * drawn;
+            let font = theme::bold(size * drawn);
+            let text = if line.text.is_empty() && synced {
+                "\u{266a}"
+            } else {
+                line.text.as_str()
+            };
+            let galley =
+                crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None);
+            let galley = lyrics_scaled(galley, scale);
+            let line_size = galley.size();
+            let center = ui.cursor().top() + line_size.y * 0.5;
+            let edge = ((center - viewport.top()).min(viewport.bottom() - center) / (size * 2.0))
+                .clamp(0.0, 1.0);
+            if is_dpad_selected {
+                let highlight_rect = Rect::from_min_size(
+                    Pos2::new(ui.cursor().left() - 10.0, ui.cursor().top() - 4.0),
+                    Vec2::new(
+                        (ui.available_width() - 4.0).max(line_size.x + 20.0),
+                        line_size.y + 8.0,
                     ),
-                    Some(egui::Align::Center),
-                    animation,
                 );
+                ui.painter().rect_filled(
+                    highlight_rect,
+                    CornerRadius::same(10),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * chrome_alpha) as u8),
+                );
+                paint_focus_ring(ui.painter(), highlight_rect, CornerRadius::same(10), true);
             }
-            ui.add_space(lyrics_end_room(
-                viewport.height(),
-                synced,
-                sung_height,
-                lyrics_content_below_sung_line(
-                    sung_center,
-                    last_bottom,
-                    LYRICS_FULLSCREEN_LINE_GAP,
-                ),
-            ));
-        });
+            let response = ui
+                .scope(|ui| {
+                    if !is_dpad_selected {
+                        ui.multiply_opacity(edge * edge * (3.0 - 2.0 * edge));
+                    }
+                    ui.add(egui::Label::new(galley).sense(egui::Sense::click()))
+                })
+                .inner;
+            let line_rect = response.rect;
+            if is_active {
+                sung_center = Some(line_rect.center().y);
+                sung_height = line_rect.height();
+            }
+            last_bottom = line_rect.bottom();
+            if synced
+                && response.clicked()
+                && let Some(at_ms) = line.at_ms
+            {
+                seek_to_ms = Some(at_ms);
+            }
+            if (is_active && follow) || (should_scroll_manual && manual_target == Some(index)) {
+                lyrics_show_sung_line(ui, line_rect, Some(animation));
+            }
+            ui.add_space(LYRICS_FULLSCREEN_LINE_GAP);
+        }
+        ui.add_space(lyrics_end_room(
+            viewport.height(),
+            synced,
+            sung_height,
+            lyrics_content_below_sung_line(sung_center, last_bottom, LYRICS_FULLSCREEN_LINE_GAP),
+        ));
+    });
+
+    if !synced {
+        state.lyrics_unsynced_content_h = scroll_out.content_size.y;
+        if !following {
+            state.lyrics_unsynced_scroll_y = scroll_out.state.clamped_offset().y;
+        }
+    }
+    if should_scroll_manual {
+        state.lyrics_manual_line_shown = manual_target;
+    }
 
     if let Some(at_ms) = seek_to_ms {
-        let delta = i64::from(at_ms) - i64::from(pos_ms);
         state
             .pending_live_commands
-            .push(LiveCommand::SeekRelativeMs(delta));
+            .push(LiveCommand::SeekToMs(at_ms));
+        state.progress_secs = at_ms / 1000;
         state.lyrics_following = true;
+        state.lyrics_focus_follow = false;
         state.lyrics_line_shown = None;
+        state.lyrics_manual_line_shown = None;
         state.lyrics_sync_anchor_ms = at_ms;
         state.lyrics_sync_anchor_time = now_time;
     }
     if manual_scroll && state.lyrics_following {
         state.lyrics_following = false;
     }
-    if is_playing
-        && synced
-        && let Some(next) = state
-            .live
-            .lyrics
-            .lines
-            .iter()
-            .filter_map(|line| line.at_ms)
-            .find(|at| *at > pos_ms)
-    {
-        content
-            .ctx()
-            .request_repaint_after(std::time::Duration::from_millis(u64::from(next - pos_ms)));
+    if is_playing {
+        if synced {
+            if let Some(next) = state
+                .live
+                .lyrics
+                .lines
+                .iter()
+                .filter_map(|line| line.at_ms)
+                .find(|at| *at > pos_ms)
+            {
+                content
+                    .ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(u64::from(
+                        next - pos_ms,
+                    )));
+            }
+        } else if following {
+            content
+                .ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
     }
 }
 
-fn render_player_eq_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState, rect: Rect) {
-    let focused_panel = state.focus == TvFocusId::PlayerPanel;
+fn render_sleep_mode_panel(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &TvUiState,
+    rect: Rect,
+    focused_panel: bool,
+) {
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(16),
+        Color32::from_rgba_unmultiplied(14, 18, 24, 220),
+    );
+    paint_focus_ring(ui.painter(), rect, CornerRadius::same(16), focused_panel);
+
+    let inner = rect.shrink(20.0);
+    ui.painter().text(
+        inner.min,
+        Align2::LEFT_TOP,
+        "Режим сна",
+        theme::bold(20.0),
+        palette.text,
+    );
+    let status_text = if state.sleep_active {
+        if state.sleep_settings.timer_minutes > 0 {
+            let mins = (state.sleep_remaining_secs / 60.0).ceil() as u32;
+            format!("Активен · осталось ~{mins} мин")
+        } else {
+            "Активен · без таймера".to_string()
+        }
+    } else {
+        "↑↓ выбор · ←→ значение · OK применить".to_string()
+    };
+    ui.painter().text(
+        Pos2::new(inner.right(), inner.top() + 4.0),
+        Align2::RIGHT_TOP,
+        status_text,
+        theme::regular(12.5),
+        if state.sleep_active {
+            TV_FOCUS_GREEN
+        } else {
+            palette.secondary
+        },
+    );
+
+    let timer_label = if state.sleep_settings.timer_minutes == 0 {
+        "Выкл".to_string()
+    } else {
+        format!("{} мин", state.sleep_settings.timer_minutes)
+    };
+    let screen_label = if state.sleep_settings.screen_off {
+        "Вкл"
+    } else {
+        "Выкл"
+    };
+    let power_label = if state.sleep_settings.power_off_tv {
+        "Вкл"
+    } else {
+        "Выкл"
+    };
+    let peak_label = if state.sleep_settings.peak_limit_on {
+        format!("Вкл ({}%)", state.sleep_settings.peak_limit_pct)
+    } else {
+        format!("Выкл ({}%)", state.sleep_settings.peak_limit_pct)
+    };
+    let preview_label = if state.sleep_peak_preview_secs > 0.0 {
+        format!(
+            "Прослушивание… ({:.0} с)",
+            state.sleep_peak_preview_secs.ceil()
+        )
+    } else {
+        "Нажмите OK (4 сек)".to_string()
+    };
+    let primary_title = if state.sleep_active {
+        "Остановить режим сна"
+    } else {
+        "Включить режим сна"
+    };
+    let primary_val = if state.sleep_active {
+        "Активен"
+    } else {
+        "Старт"
+    };
+
+    let rows: [(&str, String); 6] = [
+        (primary_title, primary_val.to_string()),
+        ("Таймер сна", timer_label),
+        (
+            "Выключать экран при воспроизведении",
+            screen_label.to_string(),
+        ),
+        ("Выключить телевизор по таймеру", power_label.to_string()),
+        ("Ограничение пиковой громкости", peak_label),
+        ("Прослушать пиковую громкость", preview_label),
+    ];
+
+    let row_h = ((inner.height() - 46.0) / 6.0).clamp(38.0, 52.0);
+    let top_y = inner.top() + 38.0;
+    for (idx, (label, val)) in rows.iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(inner.left(), top_y + idx as f32 * (row_h + 6.0)),
+            Vec2::new(inner.width(), row_h),
+        );
+        let is_sel = focused_panel && state.sleep_focus_idx == idx;
+        let bg = if idx == 0 {
+            if state.sleep_active {
+                Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 48)
+            } else if is_sel {
+                TV_FOCUS_GREEN
+            } else {
+                Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 34)
+            }
+        } else if is_sel {
+            palette.surface_active
+        } else {
+            palette.panel
+        };
+        ui.painter().rect_filled(r, CornerRadius::same(10), bg);
+        paint_focus_ring(ui.painter(), r, CornerRadius::same(10), is_sel);
+
+        let fg = if idx == 0 && is_sel && !state.sleep_active {
+            Color32::from_rgb(0x0A, 0x14, 0x0E)
+        } else {
+            palette.text
+        };
+        ui.painter().text(
+            Pos2::new(r.left() + 16.0, r.center().y),
+            Align2::LEFT_CENTER,
+            *label,
+            theme::semibold(14.0),
+            fg,
+        );
+        let val_color = if idx == 0 && is_sel && !state.sleep_active {
+            Color32::from_rgb(0x0A, 0x14, 0x0E)
+        } else if (idx == 5 && state.sleep_peak_preview_secs > 0.0) || is_sel {
+            TV_FOCUS_GREEN
+        } else {
+            palette.secondary
+        };
+        ui.painter().text(
+            Pos2::new(r.right() - 16.0, r.center().y),
+            Align2::RIGHT_CENTER,
+            val.as_str(),
+            theme::medium(13.5),
+            val_color,
+        );
+    }
+}
+
+fn render_settings_eq_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiState, rect: Rect) {
+    let focused_panel = !state.player_open && state.settings_eq_focused;
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(16),
@@ -6165,11 +6962,27 @@ fn render_player_sheet(
         .now_playing
         .as_ref()
         .and_then(|n| n.image_url.clone());
-    let player_tex = state.resolve_cover(np_img.as_deref(), cover);
-    if state.lyrics_open {
-        lyrics_paint_backdrop(ui.painter(), sheet_rect, player_tex);
-    } else {
-        paint_player_atmosphere_mesh(ui.painter(), sheet_rect, track.accent_rgb);
+    let player_tex = state.resolve_cover_hq(np_img.as_deref(), cover);
+    let cover_colors = np_img
+        .as_deref()
+        .and_then(|u| state.live_cover_colors.get(u).copied())
+        .unwrap_or_else(|| fallback_cover_gradient_from_accent(track.accent_rgb));
+    paint_cover_gradient_backdrop(ui.painter(), sheet_rect, cover_colors);
+
+    // Smoothly fade out non-essential UI chrome after 15 seconds of inactivity.
+    let chrome_alpha = (1.0 - ease_out_cubic(state.idle_fade)).clamp(0.0, 1.0);
+    if state.player_open && !state.queue_open && !state.sleep_open && !state.sleep_screen_blanked {
+        if state.idle_secs < 15.0 {
+            let wait_ms = ((15.0 - state.idle_secs).max(0.05) * 1000.0) as u64;
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(wait_ms.min(1000)));
+        } else if state.idle_fade < 1.0 {
+            ui.ctx().request_repaint();
+        }
+    }
+    if state.sleep_active && state.sleep_settings.timer_minutes > 0 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
     }
 
     let pad_x = 72.0;
@@ -6193,7 +7006,15 @@ fn render_player_sheet(
             Pos2::new(inner.left(), main_top),
             Pos2::new(inner.right(), main_bottom),
         );
-        render_fullscreen_spotifast_lyrics(ui, palette, state, track, player_tex, fs_rect);
+        render_fullscreen_spotifast_lyrics(
+            ui,
+            palette,
+            state,
+            track,
+            player_tex,
+            fs_rect,
+            chrome_alpha,
+        );
     } else {
         // Left column: clean rounded album cover with subtle drop shadow.
         let left_col_w = 384.0;
@@ -6217,8 +7038,14 @@ fn render_player_sheet(
         );
         if state.queue_open {
             render_player_queue_panel(ui, palette, state, panel_rect);
-        } else if state.eq_open {
-            render_player_eq_panel(ui, palette, state, panel_rect);
+        } else if state.sleep_open {
+            render_sleep_mode_panel(
+                ui,
+                palette,
+                state,
+                panel_rect,
+                state.focus == TvFocusId::PlayerPanel,
+            );
         } else {
             let content_h = 252.0;
             let right_top = cover_center.y - content_h * 0.5;
@@ -6307,7 +7134,7 @@ fn render_player_sheet(
                 ui.painter(),
                 bar_rect.expand2(Vec2::new(6.0, 9.0)),
                 CornerRadius::same(10),
-                seek_focused,
+                seek_focused && chrome_alpha > 0.05,
             );
 
             ui.painter().text(
@@ -6368,7 +7195,7 @@ fn render_player_sheet(
                     ui.painter(),
                     rect,
                     CornerRadius::same(radius as u8),
-                    focused,
+                    focused && chrome_alpha > 0.05,
                 );
                 let fg = if *is_primary {
                     Color32::from_rgb(0x0A, 0x14, 0x0E)
@@ -6416,10 +7243,10 @@ fn render_player_sheet(
             state.lyrics_open,
         ),
         (
-            TvFocusId::PlayerEq,
-            Icon::AudioLines,
-            "Эквалайзер",
-            state.eq_open,
+            TvFocusId::PlayerSleep,
+            Icon::Moon,
+            "Сон",
+            state.sleep_open || state.sleep_active,
         ),
         (TvFocusId::PlayerClose, Icon::ChevronDown, "Свернуть", false),
     ];
@@ -6431,55 +7258,79 @@ fn render_player_sheet(
         Pos2::new(inner.center().x, options_y),
         Vec2::new(total_w2 + 16.0, btn_h + 12.0),
     );
-    ui.painter().rect_filled(
-        bar_container,
-        CornerRadius::same(27),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-    );
-    ui.painter().rect_stroke(
-        bar_container,
-        CornerRadius::same(27),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-        egui::StrokeKind::Inside,
-    );
-
-    let start_x2 = inner.center().x - total_w2 * 0.5;
-    for (idx, (id, icon, label, active)) in actions.iter().enumerate() {
-        let btn_rect = Rect::from_min_size(
-            Pos2::new(
-                start_x2 + idx as f32 * (btn_w + btn_gap),
-                options_y - btn_h * 0.5,
-            ),
-            Vec2::new(btn_w, btn_h),
+    if chrome_alpha > 0.01 {
+        let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_container.expand(6.0)));
+        bar_ui.multiply_opacity(chrome_alpha);
+        bar_ui.painter().rect_filled(
+            bar_container,
+            CornerRadius::same(27),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
         );
-        let focused = state.focus == *id;
-        let fill = if focused {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 44)
-        } else if *active {
-            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 28)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-        };
+        bar_ui.painter().rect_stroke(
+            bar_container,
+            CornerRadius::same(27),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+            egui::StrokeKind::Inside,
+        );
+
+        let start_x2 = inner.center().x - total_w2 * 0.5;
+        for (idx, (id, icon, label, active)) in actions.iter().enumerate() {
+            let btn_rect = Rect::from_min_size(
+                Pos2::new(
+                    start_x2 + idx as f32 * (btn_w + btn_gap),
+                    options_y - btn_h * 0.5,
+                ),
+                Vec2::new(btn_w, btn_h),
+            );
+            let focused = state.focus == *id;
+            let fill = if focused {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 44)
+            } else if *active {
+                Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 28)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+            };
+            bar_ui
+                .painter()
+                .rect_filled(btn_rect, CornerRadius::same(21), fill);
+            paint_focus_ring(bar_ui.painter(), btn_rect, CornerRadius::same(21), focused);
+
+            let fg = if *active {
+                TV_FOCUS_GREEN
+            } else {
+                palette.text
+            };
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(btn_rect.left() + 24.0, btn_rect.center().y),
+                Vec2::splat(17.0),
+            );
+            theme::paint_icon(&bar_ui, *icon, icon_rect, 16.0, fg);
+            bar_ui.painter().text(
+                Pos2::new(btn_rect.left() + 42.0, btn_rect.center().y),
+                Align2::LEFT_CENTER,
+                *label,
+                theme::medium(14.0),
+                fg,
+            );
+        }
+    }
+
+    // Pure-black screen blanking overlay for Sleep Mode (fallback when panel backlight API is unavailable).
+    if state.sleep_screen_blanked {
         ui.painter()
-            .rect_filled(btn_rect, CornerRadius::same(21), fill);
-        paint_focus_ring(ui.painter(), btn_rect, CornerRadius::same(21), focused);
-
-        let fg = if *active {
-            TV_FOCUS_GREEN
+            .rect_filled(sheet_rect, CornerRadius::ZERO, Color32::BLACK);
+        let hint = if state.sleep_settings.timer_minutes > 0 {
+            let mins = (state.sleep_remaining_secs / 60.0).ceil() as u32;
+            format!("Режим сна · осталось ~{mins} мин · нажмите любую кнопку")
         } else {
-            palette.text
+            "Режим сна · нажмите любую кнопку, чтобы включить экран".to_string()
         };
-        let icon_rect = Rect::from_center_size(
-            Pos2::new(btn_rect.left() + 24.0, btn_rect.center().y),
-            Vec2::splat(17.0),
-        );
-        theme::paint_icon(ui, *icon, icon_rect, 16.0, fg);
         ui.painter().text(
-            Pos2::new(btn_rect.left() + 42.0, btn_rect.center().y),
-            Align2::LEFT_CENTER,
-            *label,
-            theme::medium(14.0),
-            fg,
+            Pos2::new(sheet_rect.center().x, sheet_rect.bottom() - 28.0),
+            Align2::CENTER_BOTTOM,
+            hint,
+            theme::regular(12.0),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 42),
         );
     }
 }
@@ -6661,25 +7512,110 @@ mod tests {
     }
 
     #[test]
-    fn player_panels_queue_lyrics_and_eq_are_interactive() {
-        let mut s = TvUiState::default();
-        s.open_player();
-        s.focus = TvFocusId::PlayerEq;
+    fn settings_eq_sleep_idle_fade_and_lyrics_dpad_work() {
+        // Equalizer is in Settings category 6 and responds to D-pad navigation.
+        let mut s = TvUiState {
+            page: TvPage::Settings,
+            focus: TvFocusId::GridCard(6),
+            ..TvUiState::default()
+        };
         s.handle_action(TvAction::Select);
-        assert!(s.eq_open);
-        assert_eq!(s.focus, TvFocusId::PlayerPanel);
-        s.handle_action(TvAction::Right); // select Preamp
+        assert_eq!(s.settings_category, 6);
+        s.handle_action(TvAction::Right);
+        assert!(s.settings_eq_focused);
+        s.handle_action(TvAction::Right); // Preamp
         s.handle_action(TvAction::Up); // +1.5 dB
         assert!(s.eq_settings.on);
         assert!((s.eq_settings.preamp_db - 1.5).abs() < 0.01);
-
         s.handle_action(TvAction::Back);
-        assert_eq!(s.focus, TvFocusId::PlayerEq);
-        s.focus = TvFocusId::PlayerQueue;
+        assert!(!s.settings_eq_focused);
+        assert_eq!(s.focus, TvFocusId::GridCard(6));
+
+        // Sleep Mode button in Player opens Sleep panel & peak preview works.
+        s.open_player();
+        s.focus = TvFocusId::PlayerSleep;
         s.handle_action(TvAction::Select);
-        assert!(s.queue_open);
-        assert!(!s.eq_open);
+        assert!(s.sleep_open);
         assert_eq!(s.focus, TvFocusId::PlayerPanel);
+        s.sleep_focus_idx = 5; // Preview peak
+        s.handle_action(TvAction::Select);
+        assert!(s.sleep_peak_preview_secs > 3.5);
+        s.handle_action(TvAction::Back);
+        assert_eq!(s.focus, TvFocusId::PlayerSleep);
+        s.sleep_open = false;
+
+        // Idle fade triggers after 15 seconds of inactivity in the player.
+        for _ in 0..80 {
+            s.tick(0.25);
+        }
+        assert!(s.idle_fade > 0.9);
+        s.note_user_activity();
+        s.tick(0.25);
+        assert!(s.idle_fade < 0.05);
+
+        // Instrumental lyrics do not trigger an infinite re-fetch loop.
+        s.live.signed_in = true;
+        s.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+            uri: Some("spotify:track:inst".to_string()),
+            title: "Instrumental".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            duration_ms: 120_000,
+            position_ms: 5_000,
+            is_playing: true,
+            local_audio_active: true,
+            status_hint: None,
+            image_url: None,
+        });
+        s.last_lyrics_uri = Some("spotify:track:inst".to_string());
+        s.live.lyrics.instrumental = true;
+        s.live.lyrics.loading = false;
+        s.pending_live_commands.clear();
+        s.trigger_lyrics_fetch();
+        assert!(s.pending_live_commands.is_empty());
+
+        // Lyrics line-by-line D-pad navigation, OK seek, and Right -> "Отследить".
+        s.live.lyrics.instrumental = false;
+        s.live.lyrics.synced = true;
+        if let Some(np) = s.live.now_playing.as_mut() {
+            np.position_ms = 1_500;
+        }
+        s.live.lyrics.lines = vec![
+            crate::lyrics::Line {
+                at_ms: Some(1_000),
+                text: "First line".to_string(),
+            },
+            crate::lyrics::Line {
+                at_ms: Some(5_000),
+                text: "Second line".to_string(),
+            },
+            crate::lyrics::Line {
+                at_ms: Some(10_000),
+                text: "Third line".to_string(),
+            },
+        ];
+        s.focus = TvFocusId::PlayerLyrics;
+        s.handle_action(TvAction::Select);
+        assert!(s.lyrics_open);
+        assert_eq!(s.focus, TvFocusId::PlayerPanel);
+        s.lyrics_scroll = 0;
+        s.handle_action(TvAction::Down);
+        assert!(!s.lyrics_following);
+        assert_eq!(s.lyrics_scroll, 1);
+        s.handle_action(TvAction::Right);
+        assert!(s.lyrics_focus_follow);
+        s.handle_action(TvAction::Select);
+        assert!(s.lyrics_following);
+        assert!(!s.lyrics_focus_follow);
+        s.lyrics_scroll = 0;
+        s.handle_action(TvAction::Down);
+        s.pending_live_commands.clear();
+        s.handle_action(TvAction::Select);
+        assert!(
+            s.pending_live_commands
+                .iter()
+                .any(|c| matches!(c, LiveCommand::SeekToMs(5_000)))
+        );
     }
 
     #[test]

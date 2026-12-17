@@ -447,6 +447,9 @@ fn run_webos_inner(
     let mut ev = SdlEvent { padding: [0u8; 64] };
     let mut last_telemetry_publish = Instant::now();
     let mut tv_ui = TvUiState::from_env();
+    tv_ui.load_saved_eq();
+    tv_ui.load_saved_sleep();
+    let mut cover_tex_seq: u64 = 0;
     let (auth_companion, live_bridge) = if std::env::var("SPOTIFAST_DISABLE_AUTH_SERVER").as_deref()
         == Ok("1")
     {
@@ -629,7 +632,7 @@ fn run_webos_inner(
                     SDL_KEYDOWN | SDL_KEYUP => {
                         let key = DecodedSdlKey::from_sdl_event(&ev);
                         let pressed = unsafe { ev.r#type } == SDL_KEYDOWN;
-                        let mapped = TvInputAdapter::map_scancode(key.scancode, false);
+                        let mapped = TvInputAdapter::map_key(key.scancode, key.sym, false);
                         let egui_key = mapped.and_then(TvInputAdapter::to_egui_key);
                         let kind = if pressed { "KEY_DOWN" } else { "KEY_UP" };
                         let abi = if key.webos_shifted_abi {
@@ -684,6 +687,7 @@ fn run_webos_inner(
                         let m = unsafe { ev.motion };
                         let pos = map_pointer_to_egui(m.x, m.y, current_win_size, &current_metrics);
                         events_buf.push(egui::Event::PointerMoved(pos));
+                        tv_ui.note_user_activity();
                         got_input_or_wake = true;
                     }
                     SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
@@ -706,6 +710,7 @@ fn run_webos_inner(
                                 pressed,
                                 modifiers: egui::Modifiers::NONE,
                             });
+                            tv_ui.note_user_activity();
                             got_input_or_wake = true;
                         }
                     }
@@ -722,6 +727,7 @@ fn run_webos_inner(
                             source: egui::MouseWheelSource::Unknown,
                             modifiers: egui::Modifiers::NONE,
                         });
+                        tv_ui.note_user_activity();
                         got_input_or_wake = true;
                     }
                     ev_type
@@ -850,15 +856,22 @@ fn run_webos_inner(
         if let Some(ref bridge) = live_bridge {
             for (url, img) in bridge.drain_decoded_covers() {
                 if tv_ui.live_covers.len() >= 96
+                    && !tv_ui.live_covers.contains_key(&url)
                     && let Some(oldest_key) = tv_ui.live_covers.keys().next().cloned()
                 {
                     tv_ui.live_covers.remove(&oldest_key);
+                    tv_ui.live_cover_colors.remove(&oldest_key);
+                    tv_ui.requested_covers.remove(&oldest_key);
+                    tv_ui.requested_hq_covers.remove(&oldest_key);
                 }
+                let colors = crate::platform::webos::tv_ui::extract_cover_gradient_colors(&img);
+                cover_tex_seq = cover_tex_seq.wrapping_add(1);
                 let handle = egui_ctx.load_texture(
-                    format!("webos-live-cover-{}", tv_ui.live_covers.len()),
+                    format!("webos-live-cover-{cover_tex_seq}"),
                     img,
                     crate::images::COVER_TEXTURE,
                 );
+                tv_ui.live_cover_colors.insert(url.clone(), colors);
                 tv_ui.live_covers.insert(url, handle);
             }
             tv_ui.live = bridge.snapshot();

@@ -83,6 +83,48 @@ const SDL_AUDIO_STOPPED: c_int = 0;
 /// Fixed-point gain scale for lock-free real-time envelopes (matches upstream `src/sink.rs`).
 const GAIN_SCALE: u32 = 1 << 24;
 
+/// Default smooth fade-in duration on track transitions (450 ms).
+pub const TRACK_TRANSITION_FADE_IN_MS: u32 = 450;
+
+/// Global lock-free sleep peak ceiling in fixed-point `0..=GAIN_SCALE` (`0` = disabled).
+static SLEEP_PEAK_CAP_FIXED: AtomicU32 = AtomicU32::new(0);
+
+/// Global lock-free track transition fade-in duration in milliseconds.
+static TRACK_TRANSITION_FADE_MS: AtomicU32 = AtomicU32::new(TRACK_TRANSITION_FADE_IN_MS);
+
+/// Enables or disables the real-time sleep peak volume limiter (`ceiling` in `0.05..=1.0`).
+pub fn set_sleep_peak_cap(enabled: bool, ceiling: f32) {
+    if !enabled {
+        SLEEP_PEAK_CAP_FIXED.store(0, Ordering::Release);
+    } else {
+        let clamped = ceiling.clamp(0.05, 1.0);
+        let fixed = ((clamped * GAIN_SCALE as f32).round() as u32).clamp(1, GAIN_SCALE);
+        SLEEP_PEAK_CAP_FIXED.store(fixed, Ordering::Release);
+    }
+}
+
+/// Returns the active sleep peak ceiling (`0.05..=1.0`) if enabled.
+#[must_use]
+pub fn sleep_peak_cap() -> Option<f32> {
+    let raw = SLEEP_PEAK_CAP_FIXED.load(Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        Some((raw as f32 / GAIN_SCALE as f32).clamp(0.05, 1.0))
+    }
+}
+
+/// Sets the smooth track transition fade-in duration in milliseconds (`0..=4000`).
+pub fn set_track_transition_fade_ms(ms: u32) {
+    TRACK_TRANSITION_FADE_MS.store(ms.min(4_000), Ordering::Release);
+}
+
+/// Returns the configured track transition fade-in duration in milliseconds.
+#[must_use]
+pub fn track_transition_fade_ms() -> u32 {
+    TRACK_TRANSITION_FADE_MS.load(Ordering::Acquire)
+}
+
 #[repr(C)]
 struct SdlAudioSpec {
     freq: c_int,
@@ -1299,12 +1341,18 @@ impl TransportFade {
 
     /// Starts a 10 ms fade-in at `sample_rate`, preserving current gain on reversal.
     pub fn fade_in_at_rate(&mut self, sample_rate: u32) {
+        self.fade_in_ms(sample_rate, TRANSPORT_FADE_MS);
+    }
+
+    /// Starts a smooth linear fade-in of `duration_ms` at `sample_rate`,
+    /// preserving current gain on reversal.
+    pub fn fade_in_ms(&mut self, sample_rate: u32, duration_ms: u32) {
         let cur = self.current_gain();
         if cur >= 1.0 - 1e-6 {
             *self = Self::Full;
             return;
         }
-        let full_frames = fade_frames_for_rate(sample_rate, TRANSPORT_FADE_MS);
+        let full_frames = fade_frames_for_rate(sample_rate, duration_ms.max(TRANSPORT_FADE_MS));
         let remaining = ((full_frames as f32 * (1.0 - cur)).ceil() as usize).max(1);
         *self = Self::FadingIn {
             pos: 0,
@@ -2383,6 +2431,7 @@ pub struct WebOsAudioSink {
     eq_shared: SharedEq,
     eq: EqProcessor,
     limiter: LimiterF32,
+    sleep_peak_env: f32,
     fade: TransportFade,
     volume: Arc<AtomicU32>,
     normalisation_factor: Arc<AtomicU32>,
@@ -2401,6 +2450,7 @@ impl WebOsAudioSink {
             eq: EqProcessor::at_rate(Arc::clone(&eq), source_rate),
             eq_shared: eq,
             limiter: LimiterF32::new(source_rate as f32),
+            sleep_peak_env: 0.0,
             fade: TransportFade::Silent,
             volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             normalisation_factor: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
@@ -2600,7 +2650,9 @@ impl Sink for WebOsAudioSink {
         if let Err(err) = self.output.reopen_if_needed() {
             log::debug!("webOS audio output not open at start: {err}");
         }
-        self.fade.fade_in_at_rate(self.output.output_sample_rate());
+        let fade_ms = track_transition_fade_ms().max(TRANSPORT_FADE_MS);
+        self.fade
+            .fade_in_ms(self.output.output_sample_rate(), fade_ms);
         self.output.acquire_focus();
         Ok(())
     }
@@ -2611,6 +2663,7 @@ impl Sink for WebOsAudioSink {
         self.fade = TransportFade::Silent;
         self.eq.reset();
         self.limiter.reset();
+        self.sleep_peak_env = 0.0;
         self.reset_resampler();
         Ok(())
     }
@@ -2678,6 +2731,9 @@ impl Sink for WebOsAudioSink {
         self.limiter
             .process_f32(&mut self.output.scratch_in_f32, full_scale);
 
+        let peak_cap = sleep_peak_cap();
+        let attack = 1.0 - (-1.0 / (0.002 * src_rate.max(1) as f32)).exp();
+        let release = 1.0 - (-1.0 / (0.160 * src_rate.max(1) as f32)).exp();
         for frame in self
             .output
             .scratch_in_f32
@@ -2687,6 +2743,24 @@ impl Sink for WebOsAudioSink {
             let gain = self.volume_ramp.next_gain(vol, src_rate);
             frame[0] *= gain;
             frame[1] *= gain;
+            if let Some(cap) = peak_cap {
+                let peak = frame[0].abs().max(frame[1].abs());
+                let coeff = if peak > self.sleep_peak_env {
+                    attack
+                } else {
+                    release
+                };
+                self.sleep_peak_env += (peak - self.sleep_peak_env) * coeff;
+                if self.sleep_peak_env > cap {
+                    let lim_gain = cap / self.sleep_peak_env.max(1e-6);
+                    frame[0] *= lim_gain;
+                    frame[1] *= lim_gain;
+                }
+                frame[0] = frame[0].clamp(-cap, cap);
+                frame[1] = frame[1].clamp(-cap, cap);
+            } else {
+                self.sleep_peak_env = 0.0;
+            }
         }
 
         if let Some(tap) = &self.output.tap {

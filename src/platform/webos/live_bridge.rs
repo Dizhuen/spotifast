@@ -48,6 +48,7 @@ const LIKED_PAGE_PACING: Duration = Duration::from_millis(1400);
 const CONNECT_MAX_URIS: usize = 100;
 const MAX_PLAYLIST_TRACKS_PAGINATED: usize = 200;
 const COVER_MAX_SIDE: u32 = 256;
+const COVER_HQ_MAX_SIDE: u32 = 512;
 
 /// Kind of catalog card displayed on Home / Library / Sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,10 +253,13 @@ pub enum LiveCommand {
         is_liked_context: bool,
         shuffle: bool,
     },
+    Play,
+    Pause,
     TogglePlayPause,
     NextTrack,
     PrevTrack,
     SeekRelativeMs(i64),
+    SeekToMs(u32),
     SetShuffle(bool),
     SetRepeat(bool),
     ToggleSaveActiveContext,
@@ -276,6 +280,7 @@ pub enum LiveCommand {
     ClearSearch,
     UpdateEq(EqSettings),
     RequestCover(String),
+    RequestCoverHighRes(String),
     PauseForBackground,
     ResumeFromForeground,
     ReleaseAudioFocus,
@@ -617,11 +622,193 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
         .unwrap_or(Duration::from_secs(3))
 }
 
+#[derive(Serialize, Deserialize)]
+struct PersistedEq {
+    on: bool,
+    preamp_db: f32,
+    bands_db: [f32; 10],
+    #[serde(default)]
+    balance: f32,
+    #[serde(default)]
+    mono: bool,
+}
+
+/// Persists the user's 10-band equalizer settings to `<config_dir>/webos_eq.json`.
+pub fn save_persisted_eq(config_dir: &std::path::Path, settings: &EqSettings) {
+    if let Err(e) = std::fs::create_dir_all(config_dir) {
+        log_server::push_log("WARN", &format!("[EQ] Failed to create config dir: {e}"));
+        return;
+    }
+    let path = config_dir.join("webos_eq.json");
+    let tmp = config_dir.join("webos_eq.json.tmp");
+    let payload = PersistedEq {
+        on: settings.on,
+        preamp_db: settings.preamp_db,
+        bands_db: settings.bands_db,
+        balance: settings.balance,
+        mono: settings.mono,
+    };
+    match serde_json::to_vec_pretty(&payload) {
+        Ok(bytes) => {
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+        Err(e) => log_server::push_log("WARN", &format!("[EQ] Failed to serialize EQ: {e}")),
+    }
+}
+
+/// Loads persisted equalizer settings from `<config_dir>/webos_eq.json`, or returns defaults.
+#[must_use]
+pub fn load_persisted_eq(config_dir: &std::path::Path) -> EqSettings {
+    let path = config_dir.join("webos_eq.json");
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PersistedEq>(&bytes).ok())
+        .map(|p| {
+            EqSettings {
+                on: p.on,
+                preamp_db: p.preamp_db,
+                bands_db: p.bands_db,
+                balance: p.balance,
+                mono: p.mono,
+            }
+            .clamped()
+        })
+        .unwrap_or_default()
+}
+
+/// Persisted Sleep Mode settings for LG webOS 3.5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepSettings {
+    /// Sleep timer duration in minutes (`0` = off, `15`, `30`, `45`, `60`, `90`).
+    pub timer_minutes: u32,
+    /// Turn TV screen off while sleep mode is active.
+    pub screen_off: bool,
+    /// Power off the TV when the sleep timer expires.
+    pub power_off_tv: bool,
+    /// Limit peak audio volume while sleep mode is active.
+    pub peak_limit_on: bool,
+    /// Peak volume ceiling percentage (`10..=100`, default `35`).
+    pub peak_limit_pct: u8,
+}
+
+impl Default for SleepSettings {
+    fn default() -> Self {
+        Self {
+            timer_minutes: 30,
+            screen_off: true,
+            power_off_tv: true,
+            peak_limit_on: true,
+            peak_limit_pct: 35,
+        }
+    }
+}
+
+impl SleepSettings {
+    /// Converts `peak_limit_pct` (`10..=100`) to linear amplitude ceiling (`0.05..=1.0`)
+    /// using a perceptual curve so low percentages sound gently quiet.
+    #[must_use]
+    pub fn peak_ceiling_linear(&self) -> f32 {
+        let p = (f32::from(self.peak_limit_pct.clamp(10, 100)) / 100.0).clamp(0.1, 1.0);
+        (p * p).clamp(0.05, 1.0)
+    }
+}
+
+fn sleep_settings_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("webos_sleep.json")
+}
+
+#[must_use]
+pub fn load_persisted_sleep(config_dir: &Path) -> SleepSettings {
+    let path = sleep_settings_path(config_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return SleepSettings::default();
+    };
+    serde_json::from_str::<SleepSettings>(&raw).unwrap_or_default()
+}
+
+pub fn save_persisted_sleep(config_dir: &Path, settings: &SleepSettings) {
+    let _ = std::fs::create_dir_all(config_dir);
+    let path = sleep_settings_path(config_dir);
+    let tmp = config_dir.join("webos_sleep.json.tmp");
+    if let Ok(json) = serde_json::to_string_pretty(settings)
+        && std::fs::write(&tmp, json).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Best-effort LG webOS 3.5 screen power control via `luna-send` (non-blocking).
+pub fn webos_turn_screen(on: bool) {
+    let uri = if on {
+        "luna://com.webos.service.tvpower/power/turnOnScreen"
+    } else {
+        "luna://com.webos.service.tvpower/power/turnOffScreen"
+    };
+    let payload = r#"{"standbyMode":"active"}"#;
+    let _ = thread::Builder::new()
+        .name("webos-luna-screen".to_string())
+        .spawn(move || {
+            let _ = std::process::Command::new("luna-send")
+                .args(["-n", "1", uri, payload])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+}
+
+/// Best-effort LG webOS 3.5 TV power-off via `luna-send` when the sleep timer expires.
+pub fn webos_power_off_tv() {
+    let _ = thread::Builder::new()
+        .name("webos-luna-poweroff".to_string())
+        .spawn(|| {
+            for (uri, payload) in [
+                (
+                    "luna://com.webos.service.tvpower/power/powerOff",
+                    r#"{"reason":"sleepTimer"}"#,
+                ),
+                (
+                    "luna://com.webos.service.systemservice/power/powerOff",
+                    r#"{"reason":"sleepTimer"}"#,
+                ),
+            ] {
+                if let Ok(st) = std::process::Command::new("luna-send")
+                    .args(["-n", "1", uri, payload])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    && st.success()
+                {
+                    break;
+                }
+            }
+        });
+}
+
+/// Normalizes Spotify image/mosaic URIs into fetchable HTTPS CDN URLs.
+fn normalize_spotify_image_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return Some(trimmed.to_string());
+    }
+    if let Some(id) = trimmed.strip_prefix("spotify:image:") {
+        return Some(format!("https://i.scdn.co/image/{id}"));
+    }
+    if let Some(id) = trimmed.strip_prefix("spotify:mosaic:") {
+        return Some(format!("https://mosaic.scdn.co/640/{id}"));
+    }
+    None
+}
+
 /// Background worker managing live Spotify API reads and playback on webOS 3.5.
 pub struct WebOsLiveBridge {
     snapshot: Arc<Mutex<LiveCatalogSnapshot>>,
     cmd_tx: mpsc::Sender<LiveCommand>,
-    cover_tx: mpsc::Sender<String>,
+    cover_tx: mpsc::Sender<(String, bool)>,
     decoded_covers: Arc<Mutex<Vec<(String, ColorImage)>>>,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -638,7 +825,7 @@ impl WebOsLiveBridge {
     ) -> Self {
         let snapshot = Arc::new(Mutex::new(LiveCatalogSnapshot::default()));
         let (cmd_tx, cmd_rx) = mpsc::channel::<LiveCommand>();
-        let (cover_tx, cover_rx) = mpsc::channel::<String>();
+        let (cover_tx, cover_rx) = mpsc::channel::<(String, bool)>();
         let decoded_covers = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -706,10 +893,16 @@ impl WebOsLiveBridge {
     }
 
     pub fn send(&self, cmd: LiveCommand) {
-        if let LiveCommand::RequestCover(url) = cmd {
-            let _ = self.cover_tx.send(url);
-        } else {
-            let _ = self.cmd_tx.send(cmd);
+        match cmd {
+            LiveCommand::RequestCover(url) => {
+                let _ = self.cover_tx.send((url, false));
+            }
+            LiveCommand::RequestCoverHighRes(url) => {
+                let _ = self.cover_tx.send((url, true));
+            }
+            other => {
+                let _ = self.cmd_tx.send(other);
+            }
         }
     }
 
@@ -752,57 +945,111 @@ fn update_snapshot(
 fn run_cover_worker(
     http: reqwest::Client,
     covers_dir: PathBuf,
-    cover_rx: mpsc::Receiver<String>,
+    cover_rx: mpsc::Receiver<(String, bool)>,
     decoded_covers: Arc<Mutex<Vec<(String, ColorImage)>>>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
     else {
         return;
     };
     let _ = std::fs::create_dir_all(&covers_dir);
-    let mut seen: HashSet<String> = HashSet::new();
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let completed = Arc::new(Mutex::new(HashSet::<(String, bool)>::new()));
+    let in_flight = Arc::new(Mutex::new(HashSet::<(String, bool)>::new()));
+    let fail_counts = Arc::new(Mutex::new(HashMap::<String, u8>::new()));
 
     while !shutdown.load(Ordering::SeqCst) {
-        let url = match cover_rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(u) => u,
+        let (raw_url, high_res) = match cover_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(item) => item,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        if url.trim().is_empty() || !seen.insert(url.clone()) {
+        let Some(fetch_url) = normalize_spotify_image_url(&raw_url) else {
+            continue;
+        };
+        let key = (raw_url.clone(), high_res);
+        if completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+        {
             continue;
         }
-        if let Some(img) = rt.block_on(load_or_fetch_cover(&http, &covers_dir, &url)) {
-            {
-                let mut g = decoded_covers.lock().unwrap_or_else(|e| e.into_inner());
-                g.push((url, img));
-            }
-            if let Some(ref cb) = on_change {
-                cb();
+        {
+            let fc = fail_counts.lock().unwrap_or_else(|e| e.into_inner());
+            if fc.get(&raw_url).copied().unwrap_or(0) >= 2 {
+                continue;
             }
         }
+        {
+            let mut inf = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if !inf.insert(key.clone()) {
+                continue;
+            }
+        }
+
+        let http_c = http.clone();
+        let dir_c = covers_dir.clone();
+        let decoded_c = Arc::clone(&decoded_covers);
+        let on_change_c = on_change.clone();
+        let sem_c = Arc::clone(&sem);
+        let completed_c = Arc::clone(&completed);
+        let in_flight_c = Arc::clone(&in_flight);
+        let fail_c = Arc::clone(&fail_counts);
+
+        rt.spawn(async move {
+            let _permit = sem_c.acquire().await;
+            let res = load_or_fetch_cover(&http_c, &dir_c, &fetch_url, high_res).await;
+            in_flight_c
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if let Some(img) = res {
+                completed_c
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key);
+                {
+                    let mut g = decoded_c.lock().unwrap_or_else(|e| e.into_inner());
+                    g.push((raw_url, img));
+                }
+                if let Some(ref cb) = on_change_c {
+                    cb();
+                }
+            } else {
+                let mut fc = fail_c.lock().unwrap_or_else(|e| e.into_inner());
+                *fc.entry(raw_url).or_insert(0) += 1;
+            }
+        });
     }
 }
 
-fn cover_cache_path(covers_dir: &Path, url: &str) -> PathBuf {
+fn cover_cache_path(covers_dir: &Path, url: &str, high_res: bool) -> PathBuf {
     let hash = Sha1::digest(url.as_bytes());
     let mut hex = String::with_capacity(40);
     for b in hash {
         use std::fmt::Write;
         let _ = write!(hex, "{b:02x}");
     }
-    covers_dir.join(format!("{hex}.rgba"))
+    if high_res {
+        covers_dir.join(format!("{hex}_hq.rgba"))
+    } else {
+        covers_dir.join(format!("{hex}.rgba"))
+    }
 }
 
 async fn load_or_fetch_cover(
     http: &reqwest::Client,
     covers_dir: &Path,
     url: &str,
+    high_res: bool,
 ) -> Option<ColorImage> {
-    let path = cover_cache_path(covers_dir, url);
+    let path = cover_cache_path(covers_dir, url, high_res);
     if let Ok(bytes) = tokio::fs::read(&path).await
         && bytes.len() >= 8
     {
@@ -816,7 +1063,7 @@ async fn load_or_fetch_cover(
 
     let resp = http
         .get(url)
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(12))
         .send()
         .await
         .ok()?;
@@ -824,15 +1071,30 @@ async fn load_or_fetch_cover(
         return None;
     }
     let raw = resp.bytes().await.ok()?;
-    let dyn_img = image::load_from_memory(&raw).ok()?;
-    let resized = if dyn_img.width() > COVER_MAX_SIDE || dyn_img.height() > COVER_MAX_SIDE {
-        dyn_img.resize(COVER_MAX_SIDE, COVER_MAX_SIDE, FilterType::Triangle)
+    let max_side = if high_res {
+        COVER_HQ_MAX_SIDE
     } else {
-        dyn_img
+        COVER_MAX_SIDE
     };
-    let rgba = resized.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let pixels = rgba.into_raw();
+    let filter = if high_res {
+        FilterType::CatmullRom
+    } else {
+        FilterType::Triangle
+    };
+    let decoded = tokio::task::spawn_blocking(move || -> Option<(u32, u32, Vec<u8>)> {
+        let dyn_img = image::load_from_memory(&raw).ok()?;
+        let resized = if dyn_img.width() > max_side || dyn_img.height() > max_side {
+            dyn_img.resize(max_side, max_side, filter)
+        } else {
+            dyn_img
+        };
+        let rgba = resized.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        Some((w, h, rgba.into_raw()))
+    })
+    .await
+    .ok()??;
+    let (w, h, pixels) = decoded;
 
     let mut disk = Vec::with_capacity(8 + pixels.len());
     disk.extend_from_slice(&w.to_le_bytes());
@@ -873,6 +1135,11 @@ fn run_live_worker(
     };
 
     let cache_path = cache_dir.join("webos_live_catalog.json");
+    let eq_config_dir = webos_paths::discover().config;
+    let persisted_eq = load_persisted_eq(&eq_config_dir);
+    update_snapshot(&snapshot, &on_change, |s| {
+        s.eq = persisted_eq;
+    });
     let lyrics_cache_dir = cache_dir.join("lyrics");
     let _ = std::fs::create_dir_all(&lyrics_cache_dir);
 
@@ -1575,13 +1842,20 @@ fn run_live_worker(
                         on_change.clone(),
                         &auth.on_playback_connected,
                     ));
-                    if let Some(session) = local_engine.as_ref().and_then(|e| e.session()) {
-                        rt.block_on(sync_playlists_from_session(
-                            session,
-                            &snapshot,
-                            &on_change,
-                            active_account_id.as_deref(),
-                        ));
+                    if let Some(session) = local_engine.as_ref().and_then(|e| e.session()).cloned()
+                    {
+                        let snap_c = Arc::clone(&snapshot);
+                        let on_change_c = on_change.clone();
+                        let acct_c = active_account_id.clone();
+                        rt.spawn(async move {
+                            sync_playlists_from_session(
+                                &session,
+                                &snap_c,
+                                &on_change_c,
+                                acct_c.as_deref(),
+                            )
+                            .await;
+                        });
                     }
                 }
 
@@ -1701,6 +1975,34 @@ fn run_live_worker(
                     });
                 });
             }
+            LiveCommand::Play => {
+                if let Some(ref mut engine) = local_engine
+                    && engine.has_live_player()
+                {
+                    let _ = engine.execute_command(PlaybackCommand::Play);
+                } else if let Ok(token) = (auth.fresh_web_token)() {
+                    let _ = rt.block_on(transport.put_empty(&token, "/me/player/play"));
+                }
+                update_snapshot(&snapshot, &on_change, |s| {
+                    if let Some(ref mut np) = s.now_playing {
+                        np.is_playing = true;
+                    }
+                });
+            }
+            LiveCommand::Pause => {
+                if let Some(ref mut engine) = local_engine
+                    && engine.has_live_player()
+                {
+                    let _ = engine.execute_command(PlaybackCommand::Pause);
+                } else if let Ok(token) = (auth.fresh_web_token)() {
+                    let _ = rt.block_on(transport.put_empty(&token, "/me/player/pause"));
+                }
+                update_snapshot(&snapshot, &on_change, |s| {
+                    if let Some(ref mut np) = s.now_playing {
+                        np.is_playing = false;
+                    }
+                });
+            }
             LiveCommand::TogglePlayPause => {
                 let currently_playing = snapshot
                     .lock()
@@ -1775,6 +2077,39 @@ fn run_live_worker(
                     continue;
                 }
                 last_track_switch = Some(Instant::now());
+                // Match upstream Spotifast (`PREVIOUS_RESTART_MS = 3_000`):
+                // past 3 seconds, restart the current track; within the first 3 seconds,
+                // step back to the previous track.
+                const PREVIOUS_RESTART_MS: u32 = 3_000;
+                let current_pos_ms = if let Some(ref engine) = local_engine
+                    && engine.has_live_player()
+                {
+                    engine.effective_position_ms(Instant::now())
+                } else {
+                    snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .now_playing
+                        .as_ref()
+                        .map(|np| np.position_ms)
+                        .unwrap_or(0)
+                };
+                if current_pos_ms > PREVIOUS_RESTART_MS {
+                    if let Some(ref mut engine) = local_engine
+                        && engine.has_live_player()
+                    {
+                        let _ = engine.execute_command(PlaybackCommand::Seek(0));
+                    } else if let Ok(token) = (auth.fresh_web_token)() {
+                        let _ = rt
+                            .block_on(transport.put_empty(&token, "/me/player/seek?position_ms=0"));
+                    }
+                    update_snapshot(&snapshot, &on_change, |s| {
+                        if let Some(ref mut np) = s.now_playing {
+                            np.position_ms = 0;
+                        }
+                    });
+                    continue;
+                }
                 let spirc_active = local_engine.as_ref().is_some_and(|e| e.has_spirc());
                 if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
@@ -1807,6 +2142,32 @@ fn run_live_worker(
                         }
                     });
                 }
+            }
+            LiveCommand::SeekToMs(raw_ms) => {
+                let target_ms = snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .now_playing
+                    .as_ref()
+                    .map(|np| raw_ms.min(np.duration_ms))
+                    .unwrap_or(raw_ms);
+
+                if let Some(ref mut engine) = local_engine
+                    && engine.has_live_player()
+                {
+                    let _ = engine.execute_command(PlaybackCommand::Seek(target_ms));
+                } else if let Ok(token) = (auth.fresh_web_token)() {
+                    let _ = rt.block_on(
+                        transport
+                            .put_empty(&token, &format!("/me/player/seek?position_ms={target_ms}")),
+                    );
+                }
+
+                update_snapshot(&snapshot, &on_change, |s| {
+                    if let Some(ref mut np) = s.now_playing {
+                        np.position_ms = target_ms;
+                    }
+                });
             }
             LiveCommand::SeekRelativeMs(delta) => {
                 let target_ms = snapshot
@@ -1947,35 +2308,47 @@ fn run_live_worker(
                         error: None,
                     };
                 });
-                let session_ref = local_engine.as_ref().and_then(|e| e.session());
-                let result = rt.block_on(fetch_lyrics_cascade(
-                    &http,
-                    &lyrics_cache_dir,
-                    session_ref,
-                    &uri,
-                    &LyricsQuery {
-                        artist,
-                        title,
-                        album,
-                        duration_ms,
-                    },
-                ));
-                update_snapshot(&snapshot, &on_change, |s| {
-                    s.lyrics.loading = false;
-                    match result {
-                        Ok(Some((source, lyr))) => {
-                            s.lyrics.source = Some(source);
-                            s.lyrics.synced = lyr.synced;
-                            s.lyrics.instrumental = lyr.instrumental;
-                            s.lyrics.lines = lyr.lines;
+                let session_owned = local_engine.as_ref().and_then(|e| e.session()).cloned();
+                let http_c = http.clone();
+                let lyr_dir_c = lyrics_cache_dir.clone();
+                let snap_c = Arc::clone(&snapshot);
+                let on_change_c = on_change.clone();
+                let uri_c = uri.clone();
+                rt.spawn(async move {
+                    let result = fetch_lyrics_cascade(
+                        &http_c,
+                        &lyr_dir_c,
+                        session_owned.as_ref(),
+                        &uri_c,
+                        &LyricsQuery {
+                            artist,
+                            title,
+                            album,
+                            duration_ms,
+                        },
+                    )
+                    .await;
+                    update_snapshot(&snap_c, &on_change_c, |s| {
+                        // Discard stale fetch if the user already skipped to another track.
+                        if s.lyrics.uri.as_deref() != Some(uri_c.as_str()) {
+                            return;
                         }
-                        Ok(None) => {
-                            s.lyrics.error = Some("Текст не найден".to_string());
+                        s.lyrics.loading = false;
+                        match result {
+                            Ok(Some((source, lyr))) => {
+                                s.lyrics.source = Some(source);
+                                s.lyrics.synced = lyr.synced;
+                                s.lyrics.instrumental = lyr.instrumental;
+                                s.lyrics.lines = lyr.lines;
+                            }
+                            Ok(None) => {
+                                s.lyrics.error = Some("Текст не найден".to_string());
+                            }
+                            Err(e) => {
+                                s.lyrics.error = Some(e);
+                            }
                         }
-                        Err(e) => {
-                            s.lyrics.error = Some(e);
-                        }
-                    }
+                    });
                 });
             }
             LiveCommand::Search { query } => {
@@ -2035,6 +2408,7 @@ fn run_live_worker(
                 });
             }
             LiveCommand::UpdateEq(settings) => {
+                save_persisted_eq(&eq_config_dir, &settings);
                 if let Some(ref engine) = local_engine {
                     let handle = engine.eq_handle();
                     if let Ok(mut g) = handle.lock() {
@@ -2045,7 +2419,7 @@ fn run_live_worker(
                     s.eq = settings;
                 });
             }
-            LiveCommand::RequestCover(_) => {}
+            LiveCommand::RequestCover(_) | LiveCommand::RequestCoverHighRes(_) => {}
             LiveCommand::PauseForBackground => {
                 if let Some(ref mut engine) = local_engine {
                     let _ = engine.execute_command(PlaybackCommand::PauseForBackground);
@@ -2822,7 +3196,12 @@ fn extract_balanced_genius_container(s: &str) -> (String, usize) {
 }
 
 fn is_genius_noise_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
+    let trimmed = line.trim();
+    // Strip Genius section headers such as [Припев], [Куплет 1], [Chorus], [Verse 2], [Bridge], etc.
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     if lower == "embed"
         || lower == "read more"
         || lower == "share url"
@@ -2864,40 +3243,75 @@ fn decode_basic_entities(s: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
-async fn fetch_musixmatch_lyrics(
-    http: &reqwest::Client,
-    artist: &str,
-    title: &str,
-) -> Option<Lyrics> {
-    let resp = http
-        .get("https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get")
-        .query(&[
-            ("format", "json"),
-            ("namespace", "lyrics_richsynched"),
-            ("subtitle_format", "mxm"),
-            ("app_id", "web-desktop-app-v1.0"),
-            ("q_track", title),
-            ("q_artist", artist),
-        ])
-        .header(
-            reqwest::header::USER_AGENT,
-            "Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36",
-        )
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
+fn normalize_match_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn musixmatch_track_matches(
+    req_artist: &str,
+    req_title: &str,
+    got_artist: &str,
+    got_title: &str,
+) -> bool {
+    let req_t = normalize_match_tokens(req_title);
+    let got_t = normalize_match_tokens(got_title);
+    if req_t.is_empty() || got_t.is_empty() {
+        return false;
+    }
+    let title_hits = req_t.iter().filter(|w| got_t.contains(w)).count();
+    if title_hits == 0 || title_hits * 2 < req_t.len().min(got_t.len()) {
+        return false;
+    }
+    let primary_artist = req_artist.split(',').next().unwrap_or(req_artist).trim();
+    let req_a = normalize_match_tokens(primary_artist);
+    let got_a = normalize_match_tokens(got_artist);
+    if req_a.is_empty() || got_a.is_empty() {
+        return true;
+    }
+    req_a.iter().any(|w| got_a.contains(w))
+}
+
+fn parse_musixmatch_response(json: &Value, artist: &str, title: &str) -> Option<Lyrics> {
+    let top_status = json
+        .pointer("/message/header/status_code")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if top_status != 200 {
         return None;
     }
-    let json = resp.json::<Value>().await.ok()?;
+    // Verify the matched track actually corresponds to the requested song;
+    // Musixmatch returns an unrelated placeholder track when a token is invalid/throttled.
+    let track = json.pointer("/message/body/macro_calls/matcher.track.get/message/body/track")?;
+    let got_title = track
+        .get("track_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let got_artist = track
+        .get("artist_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !musixmatch_track_matches(artist, title, got_artist, got_title) {
+        return None;
+    }
+
+    let lyr_status = json
+        .pointer("/message/body/macro_calls/track.lyrics.get/message/header/status_code")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if lyr_status != 200 {
+        return None;
+    }
     let body = json
         .pointer("/message/body/macro_calls/track.lyrics.get/message/body/lyrics/lyrics_body")
         .and_then(Value::as_str)?;
     let lines: Vec<LyricLine> = body
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.contains("*******"))
+        .filter(|l| !l.is_empty() && !l.contains("*******") && !l.starts_with("..."))
         .map(|l| LyricLine {
             at_ms: None,
             text: l.to_string(),
@@ -2912,6 +3326,60 @@ async fn fetch_musixmatch_lyrics(
             instrumental: false,
         })
     }
+}
+
+async fn fetch_musixmatch_lyrics(
+    http: &reqwest::Client,
+    artist: &str,
+    title: &str,
+) -> Option<Lyrics> {
+    let primary_artist = artist.split(',').next().unwrap_or(artist).trim();
+    let tok_resp = http
+        .get("https://apic-desktop.musixmatch.com/ws/1.1/token.get")
+        .query(&[("app_id", "web-desktop-app-v1.0"), ("format", "json")])
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !tok_resp.status().is_success() {
+        return None;
+    }
+    let tok_json = tok_resp.json::<Value>().await.ok()?;
+    let user_token = tok_json
+        .pointer("/message/body/user_token")
+        .and_then(Value::as_str)?;
+    if user_token.is_empty() || user_token.chars().all(|c| c == '0') {
+        return None;
+    }
+
+    let resp = http
+        .get("https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get")
+        .query(&[
+            ("format", "json"),
+            ("namespace", "lyrics_richsynched"),
+            ("subtitle_format", "mxm"),
+            ("app_id", "web-desktop-app-v1.0"),
+            ("usertoken", user_token),
+            ("q_track", title),
+            ("q_artist", primary_artist),
+        ])
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<Value>().await.ok()?;
+    parse_musixmatch_response(&json, primary_artist, title)
 }
 
 async fn fetch_lyrics_ovh(http: &reqwest::Client, artist: &str, title: &str) -> Option<Lyrics> {
@@ -2955,19 +3423,15 @@ fn first_image_url(val: &Value) -> Option<String> {
     val.get("images")
         .and_then(Value::as_array)
         .and_then(|arr| {
-            // Prefer medium ~300px image if available, else first/last
+            // Prefer the largest available image (typically 640x640) for sharp full-screen artwork.
             arr.iter()
-                .find(|img| {
-                    img.get("width")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|w| (160..=400).contains(&w))
-                })
+                .max_by_key(|img| img.get("width").and_then(Value::as_u64).unwrap_or(0))
                 .or_else(|| arr.first())
                 .or_else(|| arr.last())
         })
         .and_then(|img| img.get("url"))
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
+        .and_then(normalize_spotify_image_url)
 }
 
 fn join_artists(val: &Value) -> String {
@@ -3213,7 +3677,8 @@ async fn sync_playlists_from_session(
             let image_url = attrs
                 .picture_sizes
                 .iter()
-                .find_map(|p| (!p.url.is_empty()).then(|| p.url.clone()))
+                .filter_map(|p| normalize_spotify_image_url(&p.url))
+                .next()
                 .or_else(|| {
                     (!attrs.picture.is_empty()).then(|| {
                         let mut hex = String::with_capacity(attrs.picture.len() * 2);
@@ -3258,7 +3723,14 @@ async fn sync_playlists_from_session(
             image_url: None,
             kind: LiveItemKind::LikedSongs,
         });
-        for pl in mapped.drain(..) {
+        for mut pl in mapped.drain(..) {
+            if pl.image_url.is_none() {
+                pl.image_url = s
+                    .playlists
+                    .iter()
+                    .find(|e| e.id == pl.id)
+                    .and_then(|e| e.image_url.clone());
+            }
             if !combined.iter().any(|c| c.id == pl.id) {
                 combined.push(pl);
             }
@@ -3735,6 +4207,7 @@ mod tests {
                 <script>window.__AD__ = 1;</script>
                 [Verse 1]<br/>
                 First real line &amp; melody<br />
+                [Припев]<br/>
                 <div class="InReadAd__Box">Get tickets as low as $25</div>
                 Second real line &#x27;alive&#x27;<br>
                 You might also like<br/>
@@ -3745,12 +4218,41 @@ mod tests {
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(
             texts,
-            vec![
-                "[Verse 1]",
-                "First real line & melody",
-                "Second real line 'alive'",
-            ]
+            vec!["First real line & melody", "Second real line 'alive'",]
         );
+    }
+
+    #[test]
+    fn musixmatch_rejects_mismatched_fallback_track() {
+        let bogus = serde_json::json!({
+            "message": {
+                "header": { "status_code": 200 },
+                "body": {
+                    "macro_calls": {
+                        "matcher.track.get": {
+                            "message": {
+                                "header": { "status_code": 200 },
+                                "body": {
+                                    "track": {
+                                        "track_name": "أغنية عربية",
+                                        "artist_name": "Unknown"
+                                    }
+                                }
+                            }
+                        },
+                        "track.lyrics.get": {
+                            "message": {
+                                "header": { "status_code": 200 },
+                                "body": {
+                                    "lyrics": { "lyrics_body": "كلمات عربية" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(parse_musixmatch_response(&bogus, "Queen", "Bohemian Rhapsody").is_none());
     }
 
     #[test]
