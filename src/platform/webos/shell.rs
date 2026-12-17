@@ -441,9 +441,9 @@ fn run_webos_inner(
     let wake_event_type = waker.user_event_type();
     let ui_thread_id = std::thread::current().id();
     egui_ctx.set_request_repaint_callback(move |info| {
-        if std::thread::current().id() != ui_thread_id {
-            waker.wake();
-        } else if info.delay.is_zero() && !IN_UI_RUN.with(Cell::get) {
+        if std::thread::current().id() != ui_thread_id
+            || (info.delay.is_zero() && !IN_UI_RUN.with(Cell::get))
+        {
             waker.wake();
         }
     });

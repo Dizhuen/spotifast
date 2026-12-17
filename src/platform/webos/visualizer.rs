@@ -2506,10 +2506,10 @@ impl PixelMilkdropVisualizer {
             let base_v1 = t1 + fast_sin_lut(lut, fy * 1.4);
             let base_v2 = fy - t2;
             let row = y * VIS_W;
-            for x in 0..VIS_W {
+            for (x, &cos_fx_x) in cos_fx.iter().enumerate() {
                 let fx = x as f32 * 0.045;
                 let v1 = fast_sin_lut(lut, fx + base_v1);
-                let v2 = fast_cos_lut(lut, base_v2 + cos_fx[x]);
+                let v2 = fast_cos_lut(lut, base_v2 + cos_fx_x);
                 let crack = (v1 + v2).abs();
                 let col = if crack < threshold {
                     let glow = (1.0 - crack * inv_threshold).clamp(0.0, 1.0);
