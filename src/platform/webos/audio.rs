@@ -2716,6 +2716,7 @@ pub struct WebOsAudioSink {
     normalisation_factor: Arc<AtomicU32>,
     volume_ramp: VolumeRamp,
     crossfade: CrossfadeEngine,
+    mix_last_yield_at: Option<Instant>,
 }
 
 impl WebOsAudioSink {
@@ -2739,6 +2740,7 @@ impl WebOsAudioSink {
             normalisation_factor: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             volume_ramp: VolumeRamp::new(1.0),
             crossfade: CrossfadeEngine::new(),
+            mix_last_yield_at: None,
         }
     }
 
@@ -3155,7 +3157,11 @@ impl Sink for WebOsAudioSink {
                 }
                 CaptureStep::AbsorbedIntoTail { should_yield } => {
                     if should_yield && !self.output.headless {
-                        std::thread::yield_now();
+                        if current_ring_buffered_ms() >= 900 {
+                            std::thread::sleep(Duration::from_millis(2));
+                        } else {
+                            std::thread::yield_now();
+                        }
                     }
                     return Ok(());
                 }
@@ -3189,7 +3195,11 @@ impl Sink for WebOsAudioSink {
                         self.output.ring().push_s16(&self.output.scratch_i16);
                     }
                     if should_yield && !self.output.headless {
-                        std::thread::yield_now();
+                        if current_ring_buffered_ms() >= 900 {
+                            std::thread::sleep(Duration::from_millis(2));
+                        } else {
+                            std::thread::yield_now();
+                        }
                     }
                     return Ok(());
                 }
@@ -3205,7 +3215,26 @@ impl Sink for WebOsAudioSink {
                 // Smart Silence skipped pure leading digital silence on Track B.
                 return Ok(());
             }
+            // Cooperative UI-safe pacing during Track B burst decode/mixing on dual-core ARMv7:
+            // when ring cushion is healthy (>= 900 ms), yield a 2 ms slice every 12 ms so the
+            // UI thread & Mali-400 GLES driver never freeze during crossfade transitions.
+            if !self.output.headless {
+                let now = Instant::now();
+                let due = self
+                    .mix_last_yield_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(12));
+                if due {
+                    self.mix_last_yield_at = Some(now);
+                    let ring_ms = current_ring_buffered_ms();
+                    if ring_ms >= 900 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    } else if ring_ms >= 500 {
+                        std::thread::yield_now();
+                    }
+                }
+            }
         } else {
+            self.mix_last_yield_at = None;
             self.fade.apply_stereo(&mut self.output.scratch_f32);
         }
 

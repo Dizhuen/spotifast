@@ -127,6 +127,16 @@ struct PersistedCatalog {
     home_cards: Vec<LiveCardItem>,
     #[serde(default)]
     home_top_artists: Vec<LiveCardItem>,
+    #[serde(default)]
+    home_made_for_you: Vec<LiveCardItem>,
+    #[serde(default)]
+    home_top_mixes: Vec<LiveCardItem>,
+    #[serde(default)]
+    home_new_releases: Vec<LiveCardItem>,
+    #[serde(default)]
+    home_recently_played: Vec<LiveCardItem>,
+    #[serde(default)]
+    home_top_tracks: Vec<LiveTrackItem>,
     playlists: Vec<LiveCardItem>,
     albums: Vec<LiveCardItem>,
     artists: Vec<LiveCardItem>,
@@ -184,6 +194,11 @@ pub struct LiveCatalogSnapshot {
     pub display_name: Option<String>,
     pub home_cards: Arc<Vec<LiveCardItem>>,
     pub home_top_artists: Arc<Vec<LiveCardItem>>,
+    pub home_made_for_you: Arc<Vec<LiveCardItem>>,
+    pub home_top_mixes: Arc<Vec<LiveCardItem>>,
+    pub home_new_releases: Arc<Vec<LiveCardItem>>,
+    pub home_recently_played: Arc<Vec<LiveCardItem>>,
+    pub home_top_tracks: Arc<Vec<LiveTrackItem>>,
     pub playlists: Arc<Vec<LiveCardItem>>,
     pub albums: Arc<Vec<LiveCardItem>>,
     pub artists: Arc<Vec<LiveCardItem>>,
@@ -199,8 +214,11 @@ pub struct LiveCatalogSnapshot {
     pub active_list_subtitle: String,
     pub active_tracks: Arc<Vec<LiveTrackItem>>,
     pub active_artist_followers: Option<u64>,
+    pub active_artist_genres: Vec<String>,
     pub active_artist_albums: Arc<Vec<LiveCardItem>>,
     pub active_artist_related: Arc<Vec<LiveCardItem>>,
+    /// URI of the playlist/album/artist/liked collection whose track is currently playing or last played.
+    pub playing_context_uri: Option<String>,
     pub search: Arc<LiveSearchResults>,
     pub queue_original_tracks: Arc<Vec<LiveTrackItem>>,
     pub queue_tracks: Arc<Vec<LiveTrackItem>>,
@@ -1262,7 +1280,11 @@ fn normalize_spotify_image_url(raw: &str) -> Option<String> {
         return Some(format!("https://i.scdn.co/image/{id}"));
     }
     if let Some(id) = trimmed.strip_prefix("spotify:mosaic:") {
-        return Some(format!("https://mosaic.scdn.co/640/{id}"));
+        let compact: String = id.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        if compact.len() >= 40 {
+            return Some(format!("https://mosaic.scdn.co/640/{compact}"));
+        }
+        return None;
     }
     None
 }
@@ -2019,10 +2041,12 @@ fn run_live_worker(
                         || st.shuffle != last_published_shuffle
                         || last_published_pos_ms == u32::MAX
                         || (i64::from(pos) - i64::from(last_published_pos_ms)).abs() >= 450;
-                    if resolved_new_track.is_some()
-                        || apply_set_queue
-                        || (!in_crossfade_transition && state_changed)
-                    {
+                    let allow_state_update = state_changed
+                        && (!in_crossfade_transition
+                            || st.playing != last_published_playing
+                            || last_published_pos_ms == u32::MAX
+                            || pos >= last_published_pos_ms);
+                    if resolved_new_track.is_some() || apply_set_queue || allow_state_update {
                         last_published_pos_ms = pos;
                         last_published_playing = st.playing;
                         if st.duration_ms > 0 {
@@ -2666,6 +2690,11 @@ fn run_live_worker(
                                     .collect(),
                             );
                             s.home_top_artists = Arc::new(cached.home_top_artists);
+                            s.home_made_for_you = Arc::new(cached.home_made_for_you);
+                            s.home_top_mixes = Arc::new(cached.home_top_mixes);
+                            s.home_new_releases = Arc::new(cached.home_new_releases);
+                            s.home_recently_played = Arc::new(cached.home_recently_played);
+                            s.home_top_tracks = Arc::new(cached.home_top_tracks);
                             s.playlists = Arc::new(cached.playlists);
                             s.albums = Arc::new(cached.albums);
                             s.artists = Arc::new(cached.artists);
@@ -2744,6 +2773,12 @@ fn run_live_worker(
                                     }
                                     s.active_tracks = Arc::clone(&q_orig_arc);
                                 }
+                                s.playing_context_uri = sess_clone.source_context_uri.clone().or_else(|| {
+                                    sess_clone.is_liked_context.then(|| {
+                                        liked_collection_uri(active_account_id.as_deref())
+                                            .unwrap_or_else(|| "spotify:collection:tracks".to_string())
+                                    })
+                                });
                             }
                         });
                         playback_is_liked_context = sess.is_liked_context;
@@ -2861,6 +2896,37 @@ fn run_live_worker(
                         &on_change,
                         active_account_id.as_deref(),
                     ));
+                    {
+                        let http_c = http.clone();
+                        let session_c = session.clone();
+                        let token_c = token.clone();
+                        let snap_c = Arc::clone(&snapshot);
+                        let on_change_c = on_change.clone();
+                        let cache_path_c = cache_path.clone();
+                        let acc_c = active_account_id.clone();
+                        let liked_next_c = liked_next_offset;
+                        let liked_at_c = liked_refreshed_at;
+                        rt.spawn(async move {
+                            sync_home_shelves_from_session(
+                                &http_c,
+                                &session_c,
+                                &token_c,
+                                &snap_c,
+                                &on_change_c,
+                            )
+                            .await;
+                            if let Some(ref acc) = acc_c {
+                                persist_snapshot_async(
+                                    &cache_path_c,
+                                    acc,
+                                    &snap_c,
+                                    liked_next_c,
+                                    liked_at_c,
+                                )
+                                .await;
+                            }
+                        });
+                    }
                     if let Some(ref acc) = active_account_id {
                         persist_snapshot(
                             &rt,
@@ -2976,11 +3042,21 @@ fn run_live_worker(
                     .clone();
                 if let Some(cached) = cached {
                     let n = cached.len();
+                    let resolved_img = image_url.clone().or_else(|| {
+                        cached.iter().find_map(|t| t.image_url.clone())
+                    });
                     update_snapshot(&snapshot, &on_change, |s| {
                         s.active_context_kind = Some(LiveItemKind::Playlist);
                         s.active_context_id = Some(id.clone());
                         s.active_context_uri = Some(uri.clone());
-                        s.active_context_image_url = image_url.clone();
+                        s.active_context_image_url = resolved_img.clone();
+                        if let Some(ref img) = resolved_img {
+                            for p in Arc::make_mut(&mut s.playlists).iter_mut() {
+                                if p.id == id && p.image_url.is_none() {
+                                    p.image_url = Some(img.clone());
+                                }
+                            }
+                        }
                         s.active_context_saved = s.playlists.iter().any(|p| p.id == id);
                         s.active_list_title = title;
                         s.active_list_subtitle = format!("{subtitle} • {n} треков");
@@ -3024,6 +3100,7 @@ fn run_live_worker(
                         match loaded {
                             Ok(list) => {
                                 let n = list.len();
+                                let fallback_img = list.iter().find_map(|t| t.image_url.clone());
                                 let list = Arc::new(list);
                                 cache_c
                                     .lock()
@@ -3033,6 +3110,21 @@ fn run_live_worker(
                                     update_snapshot(&snap_c, &cb_c, |s| {
                                         s.active_list_title = title;
                                         s.active_list_subtitle = format!("{subtitle} • {n} треков");
+                                        if s.active_context_image_url.is_none()
+                                            && let Some(ref img) = fallback_img
+                                        {
+                                            s.active_context_image_url = Some(img.clone());
+                                            for p in Arc::make_mut(&mut s.playlists).iter_mut() {
+                                                if p.id == id && p.image_url.is_none() {
+                                                    p.image_url = Some(img.clone());
+                                                }
+                                            }
+                                            for c in Arc::make_mut(&mut s.home_cards).iter_mut() {
+                                                if c.id == id && c.image_url.is_none() {
+                                                    c.image_url = Some(img.clone());
+                                                }
+                                            }
+                                        }
                                         s.active_tracks = list;
                                         s.loading = false;
                                     });
@@ -3160,6 +3252,7 @@ fn run_live_worker(
                     s.active_context_saved = s.artists.iter().any(|a| a.id == id);
                     s.active_list_title = name.clone();
                     s.active_artist_followers = None;
+                    s.active_artist_genres.clear();
                     s.active_artist_albums = Arc::new(Vec::new());
                     s.active_artist_related = Arc::new(Vec::new());
                     if let Some(ref trs) = cached_tracks {
@@ -3203,6 +3296,7 @@ fn run_live_worker(
 
                     let meta_fut = async {
                         let mut followers: Option<u64> = None;
+                        let mut genres: Vec<String> = Vec::new();
                         let mut resolved_avatar = image_url.clone();
                         if let Some(ref token) = web_token {
                             let mut t = QuotaTransport::new(http_c.clone());
@@ -3211,12 +3305,20 @@ fn run_live_worker(
                                     .get("followers")
                                     .and_then(|f| f.get("total"))
                                     .and_then(Value::as_u64);
+                                if let Some(arr) = meta.get("genres").and_then(Value::as_array) {
+                                    genres = arr
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .take(3)
+                                        .map(ToString::to_string)
+                                        .collect();
+                                }
                                 if resolved_avatar.is_none() {
                                     resolved_avatar = first_image_url(&meta);
                                 }
                             }
                         }
-                        (followers, resolved_avatar)
+                        (followers, genres, resolved_avatar)
                     };
 
                     let albums_fut = async {
@@ -3226,7 +3328,7 @@ fn run_live_worker(
                                 .get_json(
                                     token,
                                     &format!(
-                                        "/artists/{id}/albums?include_groups=album,single,compilation&limit=20"
+                                        "/artists/{id}/albums?include_groups=album,single,compilation&limit=30"
                                     ),
                                 )
                                 .await
@@ -3245,7 +3347,7 @@ fn run_live_worker(
                         }
                     };
 
-                    let (loaded_list, (followers, resolved_avatar), discography, related) =
+                    let (loaded_list, (followers, genres, resolved_avatar), discography, related) =
                         tokio::join!(tracks_fut, meta_fut, albums_fut, related_fut);
 
                     let sub_label = match followers {
@@ -3269,6 +3371,7 @@ fn run_live_worker(
                                     s.active_list_subtitle = sub_label;
                                     s.active_context_image_url = resolved_avatar;
                                     s.active_artist_followers = followers;
+                                    s.active_artist_genres = genres;
                                     s.active_artist_albums = Arc::new(discography);
                                     s.active_artist_related = Arc::new(related);
                                     s.active_tracks = list;
@@ -3282,6 +3385,7 @@ fn run_live_worker(
                                     s.active_list_subtitle = format!("Ошибка загрузки: {e}");
                                     s.active_context_image_url = resolved_avatar;
                                     s.active_artist_followers = followers;
+                                    s.active_artist_genres = genres;
                                     s.active_artist_albums = Arc::new(discography);
                                     s.active_artist_related = Arc::new(related);
                                     s.loading = false;
@@ -3469,11 +3573,14 @@ fn run_live_worker(
                 }
 
                 let chosen_uri_for_like = chosen_track.uri.clone();
+                let playing_ctx_for_snap = collection_ctx.clone();
                 update_snapshot(&snapshot, &on_change, |s| {
                     s.queue_original_tracks = original_tracks;
                     s.queue_tracks = Arc::new(active_tracks_vec);
                     s.queue_index = active_start_index;
                     s.shuffle = shuffle;
+                    s.playing_context_uri = playing_ctx_for_snap
+                        .or_else(|| s.active_context_uri.clone());
                     if is_liked_context && !chosen_track.uri.is_empty() {
                         Arc::make_mut(&mut s.liked_uris).insert(chosen_track.uri.clone());
                     }
@@ -4708,10 +4815,56 @@ fn persist_snapshot(
     saved_tracks_refreshed_at: i64,
 ) {
     // Sub-microsecond lock hold: clone only Arc handles and small scalars under the mutex.
+    let cache = build_persisted_cache(
+        account_id,
+        snapshot,
+        saved_tracks_next_offset,
+        saved_tracks_refreshed_at,
+    );
+    if let Err(e) = rt.block_on(account_cache::write(path, &cache)) {
+        log_server::push_log(
+            "WARN",
+            &format!("[LIVE] Failed to persist account_cache snapshot: {e}"),
+        );
+    }
+}
+
+async fn persist_snapshot_async(
+    path: &Path,
+    account_id: &str,
+    snapshot: &Arc<Mutex<LiveCatalogSnapshot>>,
+    saved_tracks_next_offset: Option<usize>,
+    saved_tracks_refreshed_at: i64,
+) {
+    let cache = build_persisted_cache(
+        account_id,
+        snapshot,
+        saved_tracks_next_offset,
+        saved_tracks_refreshed_at,
+    );
+    if let Err(e) = account_cache::write(path, &cache).await {
+        log_server::push_log(
+            "WARN",
+            &format!("[LIVE] Failed to persist account_cache async: {e}"),
+        );
+    }
+}
+
+fn build_persisted_cache(
+    account_id: &str,
+    snapshot: &Arc<Mutex<LiveCatalogSnapshot>>,
+    saved_tracks_next_offset: Option<usize>,
+    saved_tracks_refreshed_at: i64,
+) -> account_cache::Cache<PersistedCatalog> {
     let (
         display_name,
         home_cards,
         home_top_artists,
+        home_made_for_you,
+        home_top_mixes,
+        home_new_releases,
+        home_recently_played,
+        home_top_tracks,
         playlists,
         albums,
         artists,
@@ -4723,6 +4876,11 @@ fn persist_snapshot(
             g.display_name.clone(),
             Arc::clone(&g.home_cards),
             Arc::clone(&g.home_top_artists),
+            Arc::clone(&g.home_made_for_you),
+            Arc::clone(&g.home_top_mixes),
+            Arc::clone(&g.home_new_releases),
+            Arc::clone(&g.home_recently_played),
+            Arc::clone(&g.home_top_tracks),
             Arc::clone(&g.playlists),
             Arc::clone(&g.albums),
             Arc::clone(&g.artists),
@@ -4734,6 +4892,11 @@ fn persist_snapshot(
         display_name,
         home_cards: (*home_cards).clone(),
         home_top_artists: (*home_top_artists).clone(),
+        home_made_for_you: (*home_made_for_you).clone(),
+        home_top_mixes: (*home_top_mixes).clone(),
+        home_new_releases: (*home_new_releases).clone(),
+        home_recently_played: (*home_recently_played).clone(),
+        home_top_tracks: (*home_top_tracks).clone(),
         playlists: (*playlists).clone(),
         albums: (*albums).clone(),
         artists: (*artists).clone(),
@@ -4742,13 +4905,7 @@ fn persist_snapshot(
         saved_tracks_next_offset,
         saved_tracks_refreshed_at,
     };
-    let cache = account_cache::Cache::new(account_id.to_string(), persisted);
-    if let Err(e) = rt.block_on(account_cache::write(path, &cache)) {
-        log_server::push_log(
-            "WARN",
-            &format!("[LIVE] Failed to persist account_cache snapshot: {e}"),
-        );
-    }
+    account_cache::Cache::new(account_id.to_string(), persisted)
 }
 
 async fn try_start_local_engine(
@@ -4876,8 +5033,49 @@ async fn refresh_core_catalog(
     let mut t_playlists = transport.clone();
     let mut t_saved = transport.clone();
     let mut t_top = transport.clone();
-    let (playlists_res, saved_res, top_artists_res) = tokio::join!(
-        t_playlists.get_json(token, "/me/playlists?limit=50"),
+    let mut t_recent = transport.clone();
+    let mut t_top_tracks = transport.clone();
+    let mut t_new_rel = transport.clone();
+    let (
+        playlists_res,
+        saved_res,
+        top_artists_res,
+        recent_res,
+        top_tracks_res,
+        new_rel_res,
+    ) = tokio::join!(
+        async {
+            let mut all_pages: Vec<LiveCardItem> = Vec::new();
+            let mut first_err: Option<String> = None;
+            for page in 0..4usize {
+                let offset = page * 50;
+                match t_playlists
+                    .get_json(token, &format!("/me/playlists?limit=50&offset={offset}"))
+                    .await
+                {
+                    Ok(v) => {
+                        let parsed = parse_playlists(&v);
+                        let got = parsed.len();
+                        let has_next = v.get("next").is_some_and(|n| !n.is_null());
+                        all_pages.extend(parsed);
+                        if got < 50 || !has_next {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if page == 0 {
+                            first_err = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                Err(e)
+            } else {
+                Ok(all_pages)
+            }
+        },
         async {
             if skip_liked_fetch {
                 None
@@ -4885,7 +5083,10 @@ async fn refresh_core_catalog(
                 Some(t_saved.get_json(token, "/me/tracks?limit=50").await)
             }
         },
-        t_top.get_json(token, "/me/top/artists?limit=8&time_range=short_term"),
+        t_top.get_json(token, "/me/top/artists?limit=12&time_range=short_term"),
+        t_recent.get_json(token, "/me/player/recently-played?limit=20"),
+        t_top_tracks.get_json(token, "/me/top/tracks?limit=10&time_range=short_term"),
+        t_new_rel.get_json(token, "/browse/new-releases?limit=12"),
     );
 
     let (existing_saved, existing_total, existing_playlists) = {
@@ -4925,15 +5126,31 @@ async fn refresh_core_catalog(
         image_url: None,
         kind: LiveItemKind::LikedSongs,
     });
-    if let Ok(ref v) = playlists_res {
-        playlists.extend(parse_playlists(v));
-    }
-    // Preserve any session-synced playlists if Web API returned empty/failed.
-    if playlists.len() == 1 {
-        for prev in existing_playlists.iter() {
-            if prev.kind != LiveItemKind::LikedSongs && !playlists.iter().any(|p| p.id == prev.id) {
-                playlists.push(prev.clone());
+    let existing_img_by_id: HashMap<&str, &str> = existing_playlists
+        .iter()
+        .filter_map(|p| {
+            p.image_url
+                .as_deref()
+                .filter(|u| !u.contains("mosaic.scdn.co") || !u.split("mosaic.scdn.co/").nth(1).unwrap_or("").contains(':'))
+                .map(|u| (p.id.as_str(), u))
+        })
+        .collect();
+    if let Ok(ref fetched) = playlists_res {
+        for mut pl in fetched.iter().cloned() {
+            if pl.image_url.is_none()
+                && let Some(img) = existing_img_by_id.get(pl.id.as_str())
+            {
+                pl.image_url = Some((*img).to_string());
             }
+            if !playlists.iter().any(|p| p.id == pl.id) {
+                playlists.push(pl);
+            }
+        }
+    }
+    // Always preserve session-synced playlists (private/collaborative/followed beyond Web API).
+    for prev in existing_playlists.iter() {
+        if prev.kind != LiveItemKind::LikedSongs && !playlists.iter().any(|p| p.id == prev.id) {
+            playlists.push(prev.clone());
         }
     }
 
@@ -4942,9 +5159,32 @@ async fn refresh_core_catalog(
         .ok()
         .map(parse_artists_array)
         .unwrap_or_default();
+    let home_recently_played = recent_res
+        .as_ref()
+        .ok()
+        .map(parse_recently_played_cards)
+        .unwrap_or_default();
+    let home_top_tracks = top_tracks_res
+        .as_ref()
+        .ok()
+        .map(parse_tracks_array)
+        .unwrap_or_default();
+    let home_new_releases_web = new_rel_res
+        .as_ref()
+        .ok()
+        .map(parse_new_releases_web)
+        .unwrap_or_default();
 
-    // Home Quick Access excludes Liked Songs and Recents per user request.
+    // Quick Access (4x2): mix recently played + user playlists + top artists.
     let mut home_cards: Vec<LiveCardItem> = Vec::with_capacity(8);
+    for card in &home_recently_played {
+        if home_cards.len() >= 4 {
+            break;
+        }
+        if !home_cards.iter().any(|c| c.uri == card.uri) {
+            home_cards.push(card.clone());
+        }
+    }
     for card in playlists
         .iter()
         .filter(|p| p.kind != LiveItemKind::LikedSongs)
@@ -4952,7 +5192,9 @@ async fn refresh_core_catalog(
         if home_cards.len() >= 8 {
             break;
         }
-        home_cards.push(card.clone());
+        if !home_cards.iter().any(|c| c.uri == card.uri) {
+            home_cards.push(card.clone());
+        }
     }
     for artist in &home_top_artists {
         if home_cards.len() >= 8 {
@@ -4994,6 +5236,15 @@ async fn refresh_core_catalog(
         s.home_cards = Arc::new(home_cards);
         if !home_top_artists.is_empty() {
             s.home_top_artists = Arc::new(home_top_artists);
+        }
+        if !home_recently_played.is_empty() {
+            s.home_recently_played = Arc::new(home_recently_played);
+        }
+        if !home_top_tracks.is_empty() {
+            s.home_top_tracks = Arc::new(home_top_tracks);
+        }
+        if !home_new_releases_web.is_empty() && s.home_new_releases.is_empty() {
+            s.home_new_releases = Arc::new(home_new_releases_web);
         }
         s.playlists = Arc::new(playlists);
         s.saved_tracks_total = saved_total;
@@ -5860,7 +6111,16 @@ async fn sync_playlists_from_session(
         let page_len = contents.items.len();
         let more = contents.truncated() && page_len > 0;
         for (item, meta) in contents.items.iter().zip(&contents.meta_items) {
-            let Some(id) = item.uri().strip_prefix("spotify:playlist:") else {
+            let Some(id) = item
+                .uri()
+                .strip_prefix("spotify:playlist:")
+                .or_else(|| {
+                    item.uri()
+                        .strip_prefix("spotify:user:")
+                        .and_then(|rest| rest.split_once(":playlist:"))
+                        .map(|(_, pid)| pid)
+                })
+            else {
                 continue;
             };
             if !matches!(meta.status_code(), 0 | 200) {
@@ -5890,24 +6150,28 @@ async fn sync_playlists_from_session(
             } else {
                 owner_label.to_string()
             };
-            let image_url = attrs
+            let direct_picture_size = attrs
                 .picture_sizes
                 .iter()
                 .filter_map(|p| normalize_spotify_image_url(&p.url))
-                .next()
-                .or_else(|| {
-                    (!attrs.picture.is_empty()).then(|| {
-                        let mut hex = String::with_capacity(attrs.picture.len() * 2);
-                        for b in &attrs.picture {
-                            use std::fmt::Write as _;
-                            let _ = write!(hex, "{b:02x}");
-                        }
-                        format!("https://i.scdn.co/image/{hex}")
-                    })
-                });
+                .find(|url| !url.contains("mosaic.scdn.co"));
+            let raw_picture = (!attrs.picture.is_empty()).then(|| {
+                let mut hex = String::with_capacity(attrs.picture.len() * 2);
+                for b in &attrs.picture {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex, "{b:02x}");
+                }
+                format!("https://i.scdn.co/image/{hex}")
+            });
+            let mosaic_picture = attrs
+                .picture_sizes
+                .iter()
+                .filter_map(|p| normalize_spotify_image_url(&p.url))
+                .next();
+            let image_url = direct_picture_size.or(raw_picture).or(mosaic_picture);
             mapped.push(LiveCardItem {
                 id: id.to_string(),
-                uri: item.uri().to_string(),
+                uri: format!("spotify:playlist:{id}"),
                 title: attrs.name,
                 subtitle,
                 image_url,
@@ -5940,7 +6204,10 @@ async fn sync_playlists_from_session(
 
     let mut existing_images: HashMap<&str, &str> = HashMap::with_capacity(existing_playlists.len());
     for e in existing_playlists.iter() {
-        if let Some(ref img) = e.image_url {
+        if let Some(ref img) = e.image_url
+            && (!img.contains("mosaic.scdn.co")
+                || !img.split("mosaic.scdn.co/").nth(1).unwrap_or("").contains(':'))
+        {
             existing_images.insert(e.id.as_str(), img.as_str());
         }
     }
@@ -6008,6 +6275,250 @@ async fn sync_playlists_from_session(
             "[LIVE] Synced {count} playlists via librespot session rootlist (0 Web API quota)"
         ),
     );
+}
+
+
+async fn sync_home_shelves_from_session(
+    http: &reqwest::Client,
+    session: &Session,
+    web_token: &str,
+    snapshot: &Arc<Mutex<LiveCatalogSnapshot>>,
+    on_change: &Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let http_wrap = crate::http::Http::new(http.clone());
+    let mfy = crate::made_for_you::MadeForYou::new(http_wrap.clone());
+    let nr = crate::new_releases::NewReleases::new(http_wrap);
+    let tok = web_token.to_string();
+
+    let (mfy_res, nr_res) = tokio::join!(
+        mfy.load(session, false, || async { Ok(tok) }),
+        nr.feed(session),
+    );
+
+    let mut made_for_you_cards: Vec<LiveCardItem> = Vec::new();
+    let mut top_mixes_cards: Vec<LiveCardItem> = Vec::new();
+    if let Ok(shelves) = mfy_res {
+        for pl in shelves.made_for_you {
+            let img = pl
+                .images
+                .first()
+                .and_then(|i| normalize_spotify_image_url(&i.url));
+            let sub = pl
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Spotify")
+                .to_string();
+            made_for_you_cards.push(LiveCardItem {
+                id: pl.id,
+                uri: pl.uri,
+                title: pl.name,
+                subtitle: sub,
+                image_url: img,
+                kind: LiveItemKind::Playlist,
+            });
+        }
+        if let Ok(mixes) = shelves.top_mixes {
+            for pl in mixes {
+                let img = pl
+                    .images
+                    .first()
+                    .and_then(|i| normalize_spotify_image_url(&i.url));
+                let sub = pl
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Микс дня")
+                    .to_string();
+                top_mixes_cards.push(LiveCardItem {
+                    id: pl.id,
+                    uri: pl.uri,
+                    title: pl.name,
+                    subtitle: sub,
+                    image_url: img,
+                    kind: LiveItemKind::Playlist,
+                });
+            }
+        }
+    }
+
+    let mut new_release_cards: Vec<LiveCardItem> = Vec::new();
+    if let Ok(albums) = nr_res {
+        for al in albums.into_iter().take(16) {
+            let img = al
+                .images
+                .first()
+                .and_then(|i| normalize_spotify_image_url(&i.url));
+            let artist_names = al
+                .artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let year = al
+                .release_date
+                .as_deref()
+                .map(|d| d.chars().take(4).collect::<String>())
+                .unwrap_or_default();
+            let subtitle = if !artist_names.is_empty() && !year.is_empty() {
+                format!("{artist_names} · {year}")
+            } else if !artist_names.is_empty() {
+                artist_names
+            } else {
+                year
+            };
+            new_release_cards.push(LiveCardItem {
+                id: al.id,
+                uri: al.uri,
+                title: al.name,
+                subtitle,
+                image_url: img,
+                kind: LiveItemKind::Album,
+            });
+        }
+    }
+
+    if !made_for_you_cards.is_empty()
+        || !top_mixes_cards.is_empty()
+        || !new_release_cards.is_empty()
+    {
+        log_server::push_log(
+            "INFO",
+            &format!(
+                "[LIVE] Synced Spotifast Home shelves via session: made_for_you={} top_mixes={} new_releases={}",
+                made_for_you_cards.len(),
+                top_mixes_cards.len(),
+                new_release_cards.len()
+            ),
+        );
+        update_snapshot(snapshot, on_change, |s| {
+            if !made_for_you_cards.is_empty() {
+                s.home_made_for_you = Arc::new(made_for_you_cards);
+            }
+            if !top_mixes_cards.is_empty() {
+                s.home_top_mixes = Arc::new(top_mixes_cards);
+            }
+            if !new_release_cards.is_empty() {
+                s.home_new_releases = Arc::new(new_release_cards);
+            }
+        });
+    }
+}
+
+fn parse_recently_played_cards(val: &Value) -> Vec<LiveCardItem> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return out;
+    };
+    for entry in items {
+        let Some(track) = entry.get("track") else {
+            continue;
+        };
+        let Some(album) = track.get("album") else {
+            continue;
+        };
+        let Some(id) = album.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = album.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let uri = album
+            .get("uri")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("spotify:album:{id}"));
+        let artist = track
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        out.push(LiveCardItem {
+            id: id.to_string(),
+            uri,
+            title: name.to_string(),
+            subtitle: artist,
+            image_url: first_image_url(album),
+            kind: LiveItemKind::Album,
+        });
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_tracks_array(val: &Value) -> Vec<LiveTrackItem> {
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items.iter().filter_map(parse_track_object).collect()
+}
+
+fn parse_new_releases_web(val: &Value) -> Vec<LiveCardItem> {
+    let mut out = Vec::new();
+    let Some(items) = val
+        .get("albums")
+        .and_then(|a| a.get("items"))
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    for album in items {
+        let Some(id) = album.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = album.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let uri = album
+            .get("uri")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("spotify:album:{id}"));
+        let artist = album
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let year = album
+            .get("release_date")
+            .and_then(Value::as_str)
+            .map(|d| d.chars().take(4).collect::<String>())
+            .unwrap_or_default();
+        let subtitle = if !artist.is_empty() && !year.is_empty() {
+            format!("{artist} · {year}")
+        } else if !artist.is_empty() {
+            artist
+        } else {
+            year
+        };
+        out.push(LiveCardItem {
+            id: id.to_string(),
+            uri,
+            title: name.to_string(),
+            subtitle,
+            image_url: first_image_url(album),
+            kind: LiveItemKind::Album,
+        });
+    }
+    out
 }
 
 async fn fetch_playlist_tracks_via_session(
