@@ -784,8 +784,22 @@ pub fn resolve_requested_window_size(
         }
     }
 
-    // Default to 1280x720 for ARM Mali-400 MP fill-rate safety unless
-    // SPOTIFAST_WEBOS_RESOLUTION explicitly requests 1080p, 4k, auto, or WxH.
+    // Use native desktop resolution up to 1920x1080 by default so 1080p/4K TVs render
+    // crisp text at pixels_per_point = 1.5 instead of upscaling a blurry 720p buffer,
+    // while still capping 4K desktops at 1080p for Mali-400 MP fill-rate safety unless
+    // SPOTIFAST_WEBOS_RESOLUTION explicitly requests 4k, auto, or WxH.
+    if let Some((w, h)) = desktop_mode
+        && w > 0
+        && h > 0
+    {
+        let (capped_w, capped_h) = if w > 1920 || h > 1080 {
+            (1920, 1080)
+        } else {
+            (w, h)
+        };
+        return clamp_dims(capped_w, capped_h);
+    }
+
     (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
 }
 
@@ -1450,14 +1464,18 @@ mod tests {
     #[test]
     fn resolve_window_size_handles_defaults_presets_and_clamping() {
         assert_eq!(resolve_requested_window_size(None, None), (1280, 720));
-        // Defaults to 720p for Mali-400 MP fill-rate safety even on 1080p/4K desktops
-        // unless SPOTIFAST_WEBOS_RESOLUTION explicitly overrides it.
+        // Uses native resolution up to 1080p by default for crisp text rendering,
+        // capping 4K desktops to 1080p unless SPOTIFAST_WEBOS_RESOLUTION overrides it.
         assert_eq!(
             resolve_requested_window_size(Some((1920, 1080)), None),
-            (1280, 720)
+            (1920, 1080)
         );
         assert_eq!(
             resolve_requested_window_size(Some((3840, 2160)), None),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_requested_window_size(Some((1920, 1080)), Some("720p")),
             (1280, 720)
         );
         assert_eq!(

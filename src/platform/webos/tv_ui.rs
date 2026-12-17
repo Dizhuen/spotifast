@@ -4200,10 +4200,10 @@ fn render_original_sidebar(
 
             let text_x = cover_rect.right() + 10.0;
             ui.painter().text(
-                Pos2::new(text_x, row_rect.center().y - 8.0),
+                Pos2::new(text_x, row_rect.center().y - 8.5),
                 Align2::LEFT_CENTER,
-                truncate_chars(&entry.title, 20),
-                theme::medium(13.5),
+                truncate_chars(&entry.title, 19),
+                theme::semibold(14.0),
                 if is_active_row {
                     TV_FOCUS_GREEN
                 } else {
@@ -4213,8 +4213,8 @@ fn render_original_sidebar(
             ui.painter().text(
                 Pos2::new(text_x, row_rect.center().y + 9.0),
                 Align2::LEFT_CENTER,
-                truncate_chars(&entry.subtitle, 22),
-                theme::regular(11.5),
+                truncate_chars(&entry.subtitle, 20),
+                theme::medium(12.5),
                 palette.secondary,
             );
         }
@@ -4255,10 +4255,10 @@ fn render_original_sidebar(
 
         let text_x = cover_rect.right() + 10.0;
         ui.painter().text(
-            Pos2::new(text_x, row_rect.center().y - 8.0),
+            Pos2::new(text_x, row_rect.center().y - 8.5),
             Align2::LEFT_CENTER,
             entry.title,
-            theme::medium(13.5),
+            theme::semibold(14.0),
             if is_playing_row {
                 TV_FOCUS_GREEN
             } else {
@@ -4269,7 +4269,7 @@ fn render_original_sidebar(
             Pos2::new(text_x, row_rect.center().y + 9.0),
             Align2::LEFT_CENTER,
             entry.subtitle,
-            theme::regular(11.5),
+            theme::medium(12.5),
             palette.secondary,
         );
 
@@ -4486,17 +4486,17 @@ fn render_player_droplet_tab(
         };
     let text_x = cover_rect.right() + 12.0;
     ui.painter().text(
-        Pos2::new(text_x, rect.center().y - 9.0),
+        Pos2::new(text_x, rect.center().y - 9.5),
         Align2::LEFT_CENTER,
         title_text,
-        theme::semibold(14.0),
+        theme::semibold(15.0),
         palette.text,
     );
     ui.painter().text(
-        Pos2::new(text_x, rect.center().y + 9.0),
+        Pos2::new(text_x, rect.center().y + 9.5),
         Align2::LEFT_CENTER,
         artist_text,
-        theme::regular(12.0),
+        theme::medium(13.5),
         palette.secondary,
     );
 }
@@ -4717,8 +4717,8 @@ fn render_page_home(
                 ui.painter().text(
                     Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 34.0),
                     Align2::LEFT_TOP,
-                    truncate_chars(&item.subtitle, 20),
-                    theme::regular(12.0),
+                    truncate_chars(&item.subtitle, 19),
+                    theme::medium(13.5),
                     palette.secondary,
                 );
             }
@@ -4822,7 +4822,7 @@ fn render_page_home(
             Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 34.0),
             Align2::LEFT_TOP,
             *sub,
-            theme::regular(12.0),
+            theme::medium(13.5),
             palette.secondary,
         );
     }
@@ -5030,29 +5030,29 @@ fn render_page_playlist(
         Pos2::new(rect.left() + 18.0, table_top),
         Align2::LEFT_TOP,
         "#",
-        theme::medium(12.5),
-        palette.dim,
+        theme::semibold(13.5),
+        palette.secondary,
     );
     ui.painter().text(
         Pos2::new(rect.left() + 56.0, table_top),
         Align2::LEFT_TOP,
         "Название",
-        theme::medium(12.5),
-        palette.dim,
+        theme::semibold(13.5),
+        palette.secondary,
     );
     ui.painter().text(
         Pos2::new(rect.left() + 430.0, table_top),
         Align2::LEFT_TOP,
         "Альбом",
-        theme::medium(12.5),
-        palette.dim,
+        theme::semibold(13.5),
+        palette.secondary,
     );
     ui.painter().text(
         Pos2::new(rect.right() - 24.0, table_top),
         Align2::RIGHT_TOP,
         "Время",
-        theme::medium(12.5),
-        palette.dim,
+        theme::semibold(13.5),
+        palette.secondary,
     );
     ui.painter().line_segment(
         [
@@ -5099,8 +5099,8 @@ fn render_page_playlist(
                 Pos2::new(rect.right() - 100.0, table_top),
                 Align2::RIGHT_TOP,
                 format!("{}-{end} из {total_tracks}", scroll + 1),
-                theme::regular(12.0),
-                palette.dim,
+                theme::medium(13.0),
+                palette.secondary,
             );
         }
         let list_clip = Rect::from_min_max(
@@ -5173,10 +5173,10 @@ fn render_page_playlist(
             let tex_id = state.resolve_cover(tr.image_url.as_deref(), &covers[idx % covers.len()]);
             paint_rounded_cover(ui, art_rect, tex_id, 5.0);
             ui.painter().text(
-                Pos2::new(art_rect.right() + 12.0, row_rect.center().y - 8.0),
+                Pos2::new(art_rect.right() + 12.0, row_rect.center().y - 9.0),
                 Align2::LEFT_CENTER,
-                truncate_chars(&tr.title, 30),
-                theme::semibold(14.5),
+                truncate_chars(&tr.title, 28),
+                theme::semibold(15.5),
                 if playing {
                     TV_FOCUS_GREEN
                 } else {
@@ -5184,24 +5184,24 @@ fn render_page_playlist(
                 },
             );
             ui.painter().text(
-                Pos2::new(art_rect.right() + 12.0, row_rect.center().y + 9.0),
+                Pos2::new(art_rect.right() + 12.0, row_rect.center().y + 9.5),
                 Align2::LEFT_CENTER,
-                truncate_chars(&tr.artist, 32),
-                theme::regular(12.0),
+                truncate_chars(&tr.artist, 30),
+                theme::medium(13.5),
                 palette.secondary,
             );
             ui.painter().text(
                 Pos2::new(rect.left() + 430.0, row_rect.center().y),
                 Align2::LEFT_CENTER,
-                truncate_chars(&tr.album, 26),
-                theme::regular(13.5),
+                truncate_chars(&tr.album, 24),
+                theme::medium(14.0),
                 palette.secondary,
             );
             ui.painter().text(
                 Pos2::new(row_rect.right() - 24.0, row_rect.center().y),
                 Align2::RIGHT_CENTER,
                 tr.duration_label(),
-                theme::regular(13.5),
+                theme::medium(14.0),
                 palette.secondary,
             );
         }
@@ -5261,10 +5261,10 @@ fn render_page_playlist(
         paint_rounded_cover(ui, art_rect, covers[idx].id(), 5.0);
 
         ui.painter().text(
-            Pos2::new(art_rect.right() + 12.0, row_rect.center().y - 8.0),
+            Pos2::new(art_rect.right() + 12.0, row_rect.center().y - 9.0),
             Align2::LEFT_CENTER,
             tr.title,
-            theme::semibold(14.5),
+            theme::semibold(15.5),
             if playing {
                 TV_FOCUS_GREEN
             } else {
@@ -5272,24 +5272,24 @@ fn render_page_playlist(
             },
         );
         ui.painter().text(
-            Pos2::new(art_rect.right() + 12.0, row_rect.center().y + 9.0),
+            Pos2::new(art_rect.right() + 12.0, row_rect.center().y + 9.5),
             Align2::LEFT_CENTER,
             tr.artist,
-            theme::regular(12.0),
+            theme::medium(13.5),
             palette.secondary,
         );
         ui.painter().text(
             Pos2::new(rect.left() + 430.0, row_rect.center().y),
             Align2::LEFT_CENTER,
             tr.album,
-            theme::regular(13.5),
+            theme::medium(14.0),
             palette.secondary,
         );
         ui.painter().text(
             Pos2::new(row_rect.right() - 24.0, row_rect.center().y),
             Align2::RIGHT_CENTER,
             format_mm_ss(tr.duration_secs),
-            theme::regular(13.5),
+            theme::medium(14.0),
             palette.secondary,
         );
     }
@@ -5410,10 +5410,10 @@ fn render_page_album(
                 },
             );
             ui.painter().text(
-                Pos2::new(row_rect.left() + 56.0, row_rect.center().y - 8.0),
+                Pos2::new(row_rect.left() + 56.0, row_rect.center().y - 9.0),
                 Align2::LEFT_CENTER,
-                truncate_chars(&tr.title, 42),
-                theme::semibold(14.5),
+                truncate_chars(&tr.title, 40),
+                theme::semibold(15.5),
                 if playing {
                     TV_FOCUS_GREEN
                 } else {
@@ -5421,17 +5421,17 @@ fn render_page_album(
                 },
             );
             ui.painter().text(
-                Pos2::new(row_rect.left() + 56.0, row_rect.center().y + 9.0),
+                Pos2::new(row_rect.left() + 56.0, row_rect.center().y + 9.5),
                 Align2::LEFT_CENTER,
-                truncate_chars(&tr.artist, 42),
-                theme::regular(12.0),
+                truncate_chars(&tr.artist, 40),
+                theme::medium(13.5),
                 palette.secondary,
             );
             ui.painter().text(
                 Pos2::new(row_rect.right() - 24.0, row_rect.center().y),
                 Align2::RIGHT_CENTER,
                 tr.duration_label(),
-                theme::regular(13.5),
+                theme::medium(14.0),
                 palette.secondary,
             );
         }
@@ -5473,10 +5473,10 @@ fn render_page_album(
             },
         );
         ui.painter().text(
-            Pos2::new(row_rect.left() + 56.0, row_rect.center().y - 8.0),
+            Pos2::new(row_rect.left() + 56.0, row_rect.center().y - 9.0),
             Align2::LEFT_CENTER,
             tr.title,
-            theme::semibold(14.5),
+            theme::semibold(15.5),
             if playing {
                 TV_FOCUS_GREEN
             } else {
@@ -5486,31 +5486,31 @@ fn render_page_album(
         let sub_x = row_rect.left() + 56.0;
         if tr.explicit {
             let e_rect = Rect::from_min_size(
-                Pos2::new(sub_x, row_rect.center().y + 2.0),
-                Vec2::splat(14.0),
+                Pos2::new(sub_x, row_rect.center().y + 1.5),
+                Vec2::splat(16.0),
             );
             ui.painter()
-                .rect_filled(e_rect, CornerRadius::same(3), palette.dim);
+                .rect_filled(e_rect, CornerRadius::same(3), palette.secondary);
             ui.painter().text(
                 e_rect.center(),
                 Align2::CENTER_CENTER,
                 "E",
-                theme::bold(9.5),
+                theme::bold(11.0),
                 palette.window,
             );
             ui.painter().text(
-                Pos2::new(sub_x + 20.0, row_rect.center().y + 9.0),
+                Pos2::new(sub_x + 22.0, row_rect.center().y + 9.5),
                 Align2::LEFT_CENTER,
                 tr.artist,
-                theme::regular(12.0),
+                theme::medium(13.5),
                 palette.secondary,
             );
         } else {
             ui.painter().text(
-                Pos2::new(sub_x, row_rect.center().y + 9.0),
+                Pos2::new(sub_x, row_rect.center().y + 9.5),
                 Align2::LEFT_CENTER,
                 tr.artist,
-                theme::regular(12.0),
+                theme::medium(13.5),
                 palette.secondary,
             );
         }
@@ -5518,7 +5518,7 @@ fn render_page_album(
             Pos2::new(row_rect.right() - 24.0, row_rect.center().y),
             Align2::RIGHT_CENTER,
             format_mm_ss(tr.duration_secs),
-            theme::regular(13.5),
+            theme::medium(14.0),
             palette.secondary,
         );
     }
@@ -5618,7 +5618,7 @@ fn render_page_artist(
                 Pos2::new(row_rect.left() + 12.0, row_rect.center().y),
                 Align2::LEFT_CENTER,
                 format!("{}", abs_idx + 1),
-                theme::medium(13.5),
+                theme::medium(14.5),
                 palette.secondary,
             );
             let art = Rect::from_min_size(
@@ -5630,8 +5630,8 @@ fn render_page_artist(
             ui.painter().text(
                 Pos2::new(art.right() + 12.0, row_rect.center().y),
                 Align2::LEFT_CENTER,
-                truncate_chars(&tr.title, 36),
-                theme::semibold(14.0),
+                truncate_chars(&tr.title, 34),
+                theme::semibold(15.0),
                 if playing {
                     TV_FOCUS_GREEN
                 } else {
@@ -5642,7 +5642,7 @@ fn render_page_artist(
                 Pos2::new(row_rect.right() - 16.0, row_rect.center().y),
                 Align2::RIGHT_CENTER,
                 tr.duration_label(),
-                theme::regular(13.0),
+                theme::medium(14.0),
                 palette.secondary,
             );
         }
@@ -5717,17 +5717,17 @@ fn render_page_artist(
                 );
                 let clipped = ui.painter().with_clip_rect(card_rect.shrink(8.0));
                 clipped.text(
-                    Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 10.0),
+                    Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 8.0),
                     Align2::LEFT_TOP,
-                    truncate_chars(&item.title, 20),
-                    theme::semibold(14.0),
+                    truncate_chars(&item.title, 19),
+                    theme::semibold(15.0),
                     palette.text,
                 );
                 clipped.text(
-                    Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 30.0),
+                    Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 29.0),
                     Align2::LEFT_TOP,
-                    truncate_chars(&item.subtitle, 22),
-                    theme::regular(12.0),
+                    truncate_chars(&item.subtitle, 20),
+                    theme::medium(13.5),
                     palette.secondary,
                 );
             }
@@ -5756,7 +5756,7 @@ fn render_page_artist(
             Pos2::new(row_rect.left() + 12.0, row_rect.center().y),
             Align2::LEFT_CENTER,
             format!("{}", idx + 1),
-            theme::medium(13.5),
+            theme::medium(14.5),
             palette.secondary,
         );
         let art = Rect::from_min_size(
@@ -5768,7 +5768,7 @@ fn render_page_artist(
             Pos2::new(art.right() + 12.0, row_rect.center().y),
             Align2::LEFT_CENTER,
             tr.title,
-            theme::semibold(14.0),
+            theme::semibold(15.0),
             if idx == 0 {
                 TV_FOCUS_GREEN
             } else {
@@ -5779,14 +5779,14 @@ fn render_page_artist(
             Pos2::new(row_rect.right() - 110.0, row_rect.center().y),
             Align2::RIGHT_CENTER,
             tr.plays,
-            theme::regular(13.0),
+            theme::medium(14.0),
             palette.secondary,
         );
         ui.painter().text(
             Pos2::new(row_rect.right() - 16.0, row_rect.center().y),
             Align2::RIGHT_CENTER,
             format_mm_ss(tr.duration_secs),
-            theme::regular(13.0),
+            theme::medium(14.0),
             palette.secondary,
         );
     }
@@ -5837,17 +5837,17 @@ fn render_page_artist(
         paint_rounded_cover(ui, art_rect, covers[*cover_idx % covers.len()].id(), 8.0);
         let clipped = ui.painter().with_clip_rect(card_rect.shrink(8.0));
         clipped.text(
-            Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 10.0),
+            Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 8.0),
             Align2::LEFT_TOP,
             *title,
-            theme::semibold(14.0),
+            theme::semibold(15.0),
             palette.text,
         );
         clipped.text(
-            Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 30.0),
+            Pos2::new(card_rect.left() + 12.0, art_rect.bottom() + 29.0),
             Align2::LEFT_TOP,
             *year,
-            theme::regular(12.0),
+            theme::medium(13.5),
             palette.secondary,
         );
     }
@@ -6263,10 +6263,10 @@ fn render_page_search(
                     palette.text,
                 );
                 ui.painter().text(
-                    Pos2::new(art.right() + 12.0, row_rect.center().y + 9.0),
+                    Pos2::new(art.right() + 12.0, row_rect.center().y + 9.5),
                     Align2::LEFT_CENTER,
-                    truncate_chars(&tr.artist, 34),
-                    theme::regular(12.0),
+                    truncate_chars(&tr.artist, 32),
+                    theme::medium(13.5),
                     palette.secondary,
                 );
                 ui.painter().text(
@@ -6349,8 +6349,8 @@ fn render_page_search(
                     ui.painter().text(
                         Pos2::new(r.left() + 12.0, art_rect.bottom() + 27.0),
                         Align2::LEFT_TOP,
-                        truncate_chars(&item.subtitle, 22),
-                        theme::regular(11.5),
+                        truncate_chars(&item.subtitle, 20),
+                        theme::medium(13.0),
                         palette.secondary,
                     );
                 }
@@ -6446,10 +6446,10 @@ fn render_page_search(
             palette.text,
         );
         ui.painter().text(
-            Pos2::new(art.right() + 12.0, row_rect.center().y + 9.0),
+            Pos2::new(art.right() + 12.0, row_rect.center().y + 9.5),
             Align2::LEFT_CENTER,
             tr.artist,
-            theme::regular(12.0),
+            theme::medium(13.5),
             palette.secondary,
         );
         ui.painter().text(
@@ -6726,6 +6726,20 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
         );
     }
 
+    ui.painter().text(
+        Pos2::new(rect.left() + 16.0, rect.bottom() - 16.0),
+        Align2::LEFT_BOTTOM,
+        concat!(
+            "Сборка v",
+            env!("SPOTIFAST_WEBOS_VERSION"),
+            " (",
+            env!("SPOTIFAST_WEBOS_GIT_SHA"),
+            ")"
+        ),
+        theme::medium(13.0),
+        palette.secondary,
+    );
+
     let detail_rect = Rect::from_min_max(Pos2::new(rect.left() + cat_w + 24.0, body_top), rect.max);
     ui.painter()
         .rect_filled(detail_rect, CornerRadius::same(14), palette.surface);
@@ -6765,10 +6779,17 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
             ("Ресемплинг", Cow::Borrowed("Polyphase + Kaiser sinc")),
             ("Gapless", Cow::Borrowed("Включён (librespot preload)")),
         ],
-        2 => vec![
-            ("Разрешение", Cow::Borrowed("1280 × 720")),
-            ("Тема", Cow::Borrowed("Тёмная")),
-        ],
+        2 => {
+            let ppp = ui.ctx().pixels_per_point();
+            let sz = ui.ctx().content_rect().size() * ppp;
+            vec![
+                (
+                    "Разрешение",
+                    Cow::Owned(format!("{} × {}", sz.x.round() as u32, sz.y.round() as u32)),
+                ),
+                ("Тема", Cow::Borrowed("Тёмная")),
+            ]
+        }
         4 => {
             let dirs = crate::platform::webos::paths::discover();
             let audio_sz =
@@ -6797,6 +6818,16 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
             (
                 "Приложение",
                 Cow::Borrowed(concat!("Spotifast ", env!("CARGO_PKG_VERSION"))),
+            ),
+            (
+                "Версия сборки",
+                Cow::Borrowed(concat!(
+                    "v",
+                    env!("SPOTIFAST_WEBOS_VERSION"),
+                    " (",
+                    env!("SPOTIFAST_WEBOS_GIT_SHA"),
+                    ")"
+                )),
             ),
             ("Платформа", Cow::Borrowed("LG webOS 3.5")),
             (
@@ -6845,7 +6876,7 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
             Pos2::new(row_rect.right() - 18.0, row_rect.center().y),
             Align2::RIGHT_CENTER,
             v.as_ref(),
-            theme::regular(14.5),
+            theme::medium(14.5),
             palette.secondary,
         );
     }
@@ -8579,17 +8610,17 @@ fn paint_up_next_droplet(
     paint_rounded_cover(&mut child, thumb_rect, tex_id, 19.0);
     let text_x = thumb_rect.right() + 12.0;
     child.painter().text(
-        Pos2::new(text_x, droplet_rect.center().y - 9.0),
+        Pos2::new(text_x, droplet_rect.center().y - 10.0),
         Align2::LEFT_CENTER,
         "Далее",
-        theme::semibold(10.5),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 165),
+        theme::semibold(12.5),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 215),
     );
     child.painter().text(
-        Pos2::new(text_x, droplet_rect.center().y + 7.5),
+        Pos2::new(text_x, droplet_rect.center().y + 8.5),
         Align2::LEFT_CENTER,
-        truncate_chars(&next_track.title, 21),
-        theme::semibold(14.0),
+        truncate_chars(&next_track.title, 19),
+        theme::semibold(15.0),
         Color32::WHITE,
     );
 }

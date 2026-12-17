@@ -90,9 +90,9 @@ pub fn install_webos_theme_and_fonts(ctx: &egui::Context, max_texture_side: usiz
     theme::apply(ctx, &palette);
 
     ctx.tessellation_options_mut(|opts: &mut TessellationOptions| {
-        // Disable CPU/GPU anti-alias feathering on webOS to cut rounded card/ring/button
-        // triangle counts by ~40-50% with no visible loss at 720p TV viewing distance.
-        opts.feathering = false;
+        // Keep anti-alias feathering enabled so droplets, circular covers, focus rings,
+        // and play buttons render with smooth edges instead of jagged staircase aliasing.
+        opts.feathering = true;
         opts.round_text_to_pixels = true;
         opts.round_line_segments_to_pixels = true;
         opts.coarse_tessellation_culling = true;
@@ -915,7 +915,7 @@ mod tests {
         );
 
         let tess = ctx.tessellation_options(|opts| *opts);
-        assert!(!tess.feathering);
+        assert!(tess.feathering);
         assert!(tess.round_text_to_pixels);
         assert!(tess.round_line_segments_to_pixels);
         assert!(tess.coarse_tessellation_culling);
