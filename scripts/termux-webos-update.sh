@@ -35,19 +35,6 @@ SSH_OPTS=(
   -o LogLevel=ERROR
 )
 
-SCP_OPTS=(
-  -O
-  -P 9922
-  -i "${SSH_KEY}"
-  -o BatchMode=yes
-  -o ConnectTimeout=5
-  -o StrictHostKeyChecking=no
-  -o UserKnownHostsFile=/dev/null
-  -o HostKeyAlgorithms=+ssh-rsa
-  -o PubkeyAcceptedAlgorithms=+ssh-rsa
-  -o LogLevel=ERROR
-)
-
 log() {
   local ts
   ts="$(date '+%Y-%m-%d %H:%M:%S')"
@@ -67,7 +54,7 @@ notify() {
 
 require_deps() {
   local missing=()
-  for bin in curl jq ssh scp ssh-keygen sha256sum; do
+  for bin in curl jq ssh ssh-keygen sha256sum; do
     if ! command -v "$bin" >/dev/null 2>&1; then
       missing+=("$bin")
     fi
@@ -358,8 +345,8 @@ do_update() {
   # иначе webOS может не заменить бинарник или оставить старый процесс в памяти.
   local was_running
   was_running="$(ssh "${SSH_OPTS[@]}" "prisoner@${TV_IP}" \
-    "luna-send -n 1 -a com.palm.ares.hermes luna://com.webos.applicationManager/running '{}' 2>/dev/null | grep -c '\"${APP_ID}\"' || true" \
-    | tr -d '[:space:]')"
+    "luna-send -n 1 -a com.palm.ares.hermes luna://com.webos.applicationManager/running '{}' 2>/dev/null | grep -c '\"${APP_ID}\"' || ps 2>/dev/null | grep -v grep | grep -c '${APP_ID}' || true" \
+    | head -n 1 | tr -d '[:space:]')"
 
   if [ "${was_running:-0}" -gt 0 ]; then
     log "Spotifast сейчас открыт на ТВ — закрываю перед установкой..."
@@ -370,8 +357,8 @@ do_update() {
   fi
 
   log "Загружаю ${ipk_name} на ТВ (${TV_IP})..."
-  ssh "${SSH_OPTS[@]}" "prisoner@${TV_IP}" "mkdir -p /media/developer/temp"
-  scp "${SCP_OPTS[@]}" "${local_ipk}" "prisoner@${TV_IP}:/media/developer/temp/spotifast.ipk"
+  # На LG webOS 3.5 отсутствует бинарник scp, поэтому передаём файл напрямую через SSH stdin
+  ssh "${SSH_OPTS[@]}" "prisoner@${TV_IP}" "mkdir -p /media/developer/temp && cat > /media/developer/temp/spotifast.ipk" < "${local_ipk}"
 
   log "Устанавливаю на ТВ через appInstallService..."
   local install_out
