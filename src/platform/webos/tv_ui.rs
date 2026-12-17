@@ -760,6 +760,7 @@ impl TvUiState {
     pub fn start_sleep_mode(&mut self) {
         self.sleep_active = true;
         self.sleep_remaining_secs = (self.sleep_settings.timer_minutes as f32) * 60.0;
+        crate::platform::webos::audio::set_sleep_fade_gain(1.0);
         self.sync_sleep_peak_limiter();
         if self.sleep_settings.screen_off {
             self.sleep_screen_blanked = true;
@@ -772,6 +773,7 @@ impl TvUiState {
         self.sleep_active = false;
         self.sleep_screen_blanked = false;
         self.sleep_remaining_secs = 0.0;
+        crate::platform::webos::audio::set_sleep_fade_gain(1.0);
         self.sync_sleep_peak_limiter();
         if was_blanked {
             crate::platform::webos::live_bridge::webos_turn_screen(true);
@@ -860,18 +862,33 @@ impl TvUiState {
             }
         }
 
-        // Active sleep timer countdown -> pause playback and optionally power off TV.
+        // Active sleep timer countdown: smooth 30-second audio fade-out, then pause
+        // cleanly while KEEPING the screen completely dark (never waking the panel!).
         if self.sleep_active && self.sleep_settings.timer_minutes > 0 {
+            const SLEEP_FADE_WINDOW_SECS: f32 = 30.0;
             self.sleep_remaining_secs = (self.sleep_remaining_secs - dt).max(0.0);
+            if self.sleep_remaining_secs <= SLEEP_FADE_WINDOW_SECS {
+                let t = (self.sleep_remaining_secs / SLEEP_FADE_WINDOW_SECS).clamp(0.0, 1.0);
+                let fade = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+                crate::platform::webos::audio::set_sleep_fade_gain(fade);
+            } else {
+                crate::platform::webos::audio::set_sleep_fade_gain(1.0);
+            }
             if self.sleep_remaining_secs <= 0.0 {
                 self.is_playing = false;
                 if self.is_live_active() {
                     self.pending_live_commands.push(LiveCommand::Pause);
                 }
-                let power_off = self.sleep_settings.power_off_tv;
-                self.stop_sleep_mode();
-                if power_off {
+                self.sleep_active = false;
+                self.sleep_remaining_secs = 0.0;
+                self.sync_sleep_peak_limiter();
+                // Keep the display pitch black (or hardware-blanked) until the user wakes it.
+                let was_blanked = self.sleep_screen_blanked;
+                self.sleep_screen_blanked = true;
+                if self.sleep_settings.power_off_tv {
                     crate::platform::webos::live_bridge::webos_power_off_tv();
+                } else if !was_blanked {
+                    crate::platform::webos::live_bridge::webos_turn_screen(false);
                 }
             }
         }
@@ -1135,6 +1152,9 @@ impl TvUiState {
         if self.sleep_screen_blanked {
             self.note_user_activity();
             self.sleep_screen_blanked = false;
+            if !self.sleep_active {
+                crate::platform::webos::audio::set_sleep_fade_gain(1.0);
+            }
             crate::platform::webos::live_bridge::webos_turn_screen(true);
             return;
         }
@@ -7677,7 +7697,7 @@ fn render_player_sheet(
 
             let now_time = ui.ctx().input(|i| i.time);
             let (interp_pos_ms, interp_dur_ms) = state.interpolated_player_pos_ms(now_time);
-            if state.is_playing && state.player_open {
+            if state.is_playing && state.player_open && !state.sleep_screen_blanked {
                 ui.ctx().request_repaint();
             }
 
@@ -8008,23 +8028,10 @@ fn render_player_sheet(
         );
     }
 
-    // Pure-black screen blanking overlay for Sleep Mode (fallback when panel backlight API is unavailable).
+    // Pure-black screen blanking overlay for Sleep Mode: zero text, zero lit pixels.
     if state.sleep_screen_blanked {
         ui.painter()
             .rect_filled(sheet_rect, CornerRadius::ZERO, Color32::BLACK);
-        let hint = if state.sleep_settings.timer_minutes > 0 {
-            let mins = (state.sleep_remaining_secs / 60.0).ceil() as u32;
-            format!("Режим сна · осталось ~{mins} мин · нажмите любую кнопку")
-        } else {
-            "Режим сна · нажмите любую кнопку, чтобы включить экран".to_string()
-        };
-        ui.painter().text(
-            Pos2::new(sheet_rect.center().x, sheet_rect.bottom() - 28.0),
-            Align2::CENTER_BOTTOM,
-            hint,
-            theme::regular(12.0),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-        );
     }
 }
 
@@ -8462,5 +8469,29 @@ mod tests {
         );
         s.repeat_mode = RepeatMode::Track;
         assert!(s.up_next_track().is_none());
+
+        // Sleep timer fades audio smoothly during the final 30s and NEVER wakes the screen on expiry.
+        s.sleep_settings.timer_minutes = 1;
+        s.sleep_settings.screen_off = true;
+        s.sleep_settings.power_off_tv = false;
+        s.is_playing = true;
+        s.start_sleep_mode();
+        assert!(s.sleep_screen_blanked);
+        s.sleep_remaining_secs = 15.0;
+        s.tick(0.1);
+        let mid_fade = crate::platform::webos::audio::sleep_fade_gain();
+        assert!(mid_fade > 0.2 && mid_fade < 0.8);
+        s.sleep_remaining_secs = 0.05;
+        s.tick(0.1);
+        assert!(!s.is_playing);
+        assert!(!s.sleep_active);
+        assert!(
+            s.sleep_screen_blanked,
+            "sleep timer expiry must keep the screen completely black"
+        );
+        // Pressing any key in the morning wakes the screen and restores full audio gain.
+        s.handle_action(TvAction::Select);
+        assert!(!s.sleep_screen_blanked);
+        assert!((crate::platform::webos::audio::sleep_fade_gain() - 1.0).abs() < 0.01);
     }
 }

@@ -921,13 +921,20 @@ pub fn webos_turn_screen(on: bool) {
 }
 
 /// Best-effort LG webOS 3.5 TV power-off via `luna-send` when the sleep timer expires.
+/// If private `powerOff` methods are denied on non-rooted TVs, reinforces hardware screen-off
+/// (`turnOffScreen` / `energySaving: "screen_off"`) so the panel remains completely dark.
 pub fn webos_power_off_tv() {
     let _ = thread::Builder::new()
         .name("webos-luna-poweroff".to_string())
         .spawn(|| {
+            let mut powered_off = false;
             for (uri, payload) in [
                 (
                     "luna://com.webos.service.tvpower/power/powerOff",
+                    r#"{"reason":"sleepTimer"}"#,
+                ),
+                (
+                    "luna://com.webos.service.power2/shutdown",
                     r#"{"reason":"sleepTimer"}"#,
                 ),
                 (
@@ -935,15 +942,29 @@ pub fn webos_power_off_tv() {
                     r#"{"reason":"sleepTimer"}"#,
                 ),
             ] {
-                if let Ok(st) = std::process::Command::new("luna-send")
+                match std::process::Command::new("luna-send")
                     .args(["-n", "1", uri, payload])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    && st.success()
+                    .output()
                 {
-                    break;
+                    Ok(out) => {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let ok = out.status.success() && stdout.contains(r#""returnValue":true"#);
+                        log_server::push_log(
+                            "INFO",
+                            &format!("[SLEEP] {uri} -> ok={ok} resp={}", stdout.trim()),
+                        );
+                        if ok {
+                            powered_off = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        log_server::push_log("WARN", &format!("[SLEEP] {uri} failed: {e}"));
+                    }
                 }
+            }
+            if !powered_off {
+                webos_turn_screen(false);
             }
         });
 }

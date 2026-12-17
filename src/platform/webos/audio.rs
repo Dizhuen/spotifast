@@ -95,6 +95,9 @@ pub const MAX_CROSSFADE_MS: u32 = 12_000;
 /// Global lock-free sleep peak ceiling in fixed-point `0..=GAIN_SCALE` (`0` = disabled).
 static SLEEP_PEAK_CAP_FIXED: AtomicU32 = AtomicU32::new(0);
 
+/// Global lock-free sleep timer fade-out gain in fixed-point `0..=GAIN_SCALE` (default `1.0`).
+static SLEEP_FADE_GAIN_FIXED: AtomicU32 = AtomicU32::new(GAIN_SCALE);
+
 /// Global lock-free track transition fade-in duration in milliseconds.
 static TRACK_TRANSITION_FADE_MS: AtomicU32 = AtomicU32::new(TRACK_TRANSITION_FADE_IN_MS);
 
@@ -125,6 +128,19 @@ pub fn sleep_peak_cap() -> Option<f32> {
     } else {
         Some((raw as f32 / GAIN_SCALE as f32).clamp(0.05, 1.0))
     }
+}
+
+/// Sets the smooth sleep-timer fade-out gain (`0.0..=1.0`).
+pub fn set_sleep_fade_gain(gain: f32) {
+    let clamped = gain.clamp(0.0, 1.0);
+    let fixed = ((clamped * GAIN_SCALE as f32).round() as u32).min(GAIN_SCALE);
+    SLEEP_FADE_GAIN_FIXED.store(fixed, Ordering::Release);
+}
+
+/// Returns the current sleep-timer fade-out gain (`0.0..=1.0`).
+#[must_use]
+pub fn sleep_fade_gain() -> f32 {
+    (SLEEP_FADE_GAIN_FIXED.load(Ordering::Acquire) as f32 / GAIN_SCALE as f32).clamp(0.0, 1.0)
 }
 
 /// Sets the smooth track transition fade-in duration in milliseconds (`0..=4000`).
@@ -2826,6 +2842,7 @@ impl Sink for WebOsAudioSink {
             .process_f32(&mut self.output.scratch_in_f32, full_scale);
 
         let peak_cap = sleep_peak_cap();
+        let sleep_fade = sleep_fade_gain();
         let attack = 1.0 - (-1.0 / (0.002 * src_rate.max(1) as f32)).exp();
         let release = 1.0 - (-1.0 / (0.160 * src_rate.max(1) as f32)).exp();
         for frame in self
@@ -2834,7 +2851,7 @@ impl Sink for WebOsAudioSink {
             .as_chunks_mut::<WEBOS_CHANNELS>()
             .0
         {
-            let gain = self.volume_ramp.next_gain(vol, src_rate);
+            let gain = self.volume_ramp.next_gain(vol, src_rate) * sleep_fade;
             frame[0] *= gain;
             frame[1] *= gain;
             if let Some(cap) = peak_cap {
