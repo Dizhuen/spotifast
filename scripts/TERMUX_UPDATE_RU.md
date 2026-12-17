@@ -29,7 +29,7 @@ bash ~/termux-webos-update.sh --setup
 
 ## 3. Автоматическое обновление
 
-- **Фоновая автопроверка каждые 30 минут**:
+- **Фоновая автопроверка каждые 5 минут**:
   ```bash
   bash ~/termux-webos-update.sh --install-cron
   ```

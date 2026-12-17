@@ -3,10 +3,10 @@
 # Репозиторий: https://github.com/Dizhuen/spotifast
 #
 # Использование:
-#   bash termux-webos-update.sh --setup       # Первичная настройка (IP ТВ + ключ Developer Mode)
-#   bash termux-webos-update.sh               # Проверить и установить обновление, если вышло новое
-#   bash termux-webos-update.sh --force       # Принудительно переустановить последний .ipk
-#   bash termux-webos-update.sh --install-cron # Включить фоновую автопроверку каждые 30 минут
+#   bash termux-webos-update.sh --setup           # Первичная настройка (IP ТВ + ключ Developer Mode)
+#   bash termux-webos-update.sh                   # Проверить и установить обновление, если вышло новое
+#   bash termux-webos-update.sh --force           # Принудительно переустановить последний .ipk
+#   bash termux-webos-update.sh --install-cron [N] # Включить фоновую автопроверку каждые N минут (по умолчанию 5)
 
 set -euo pipefail
 
@@ -16,6 +16,7 @@ CONFIG_DIR="${HOME}/.config/spotifast-webos"
 CONFIG_FILE="${CONFIG_DIR}/config"
 SSH_KEY="${CONFIG_DIR}/webos_rsa"
 STATE_FILE="${CONFIG_DIR}/last_installed.sha256"
+RENEW_TS_FILE="${CONFIG_DIR}/last_renew.ts"
 TMP_DIR="${TMPDIR:-${HOME}/.cache/spotifast-webos}"
 LOG_FILE="${CONFIG_DIR}/update.log"
 
@@ -48,6 +49,9 @@ log() {
   local ts
   ts="$(date '+%Y-%m-%d %H:%M:%S')"
   printf '[%s] %s\n' "$ts" "$*" | tee -a "${LOG_FILE}"
+  if [ -f "${LOG_FILE}" ] && [ "$(wc -l < "${LOG_FILE}")" -gt 250 ]; then
+    tail -n 200 "${LOG_FILE}" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "${LOG_FILE}"
+  fi
 }
 
 notify() {
@@ -139,11 +143,16 @@ EOF
   echo "Конфиг сохранён: ${CONFIG_FILE}"
   echo "Ярлык Termux:Widget: ~/.shortcuts/Обновить Spotifast.sh"
   echo ""
-  echo "Чтобы включить автоматическую проверку каждые 30 минут в фоне, выполни:"
+  echo "Чтобы включить автоматическую проверку каждые 5 минут в фоне, выполни:"
   echo "  bash \"${script_abs}\" --install-cron"
 }
 
 do_install_cron() {
+  local interval="${1:-5}"
+  if ! [[ "${interval}" =~ ^[0-9]+$ ]] || [ "${interval}" -lt 1 ] || [ "${interval}" -gt 59 ]; then
+    echo "Ошибка: интервал должен быть числом от 1 до 59 минут."
+    exit 1
+  fi
   mkdir -p "${CONFIG_DIR}"
   if ! command -v crontab >/dev/null 2>&1; then
     echo "Устанавливаю cronie..."
@@ -151,8 +160,8 @@ do_install_cron() {
   fi
   local script_abs
   script_abs="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")"
-  local cron_line="*/30 * * * * bash \"${script_abs}\" >> \"${LOG_FILE}\" 2>&1"
-  (crontab -l 2>/dev/null | grep -v "termux-webos-update.sh" || true; echo "${cron_line}") | crontab -
+  local cron_line="*/${interval} * * * * bash \"${script_abs}\" >> \"${LOG_FILE}\" 2>&1"
+  (crontab -l 2>/dev/null | grep -Ev "termux-webos-update\.sh|spotifast-update" || true; echo "${cron_line}") | crontab -
   if ! pgrep -x crond >/dev/null 2>&1; then
     crond
   fi
@@ -164,18 +173,30 @@ termux-wake-lock >/dev/null 2>&1 || true
 crond
 EOF
   chmod +x "${HOME}/.termux/boot/start-spotifast-updater.sh"
-  echo "Автообновление включено (проверка каждые 30 минут, когда ТВ в сети)."
+  echo "Автообновление включено (проверка каждые ${interval} мин., когда ТВ в сети)."
   echo "Лог: ${LOG_FILE}"
 }
 
 renew_devmode_session() {
   local tv_ip="$1"
+  local now last_renew=0
+  now="$(date +%s)"
+  if [ -f "${RENEW_TS_FILE}" ]; then
+    last_renew="$(tr -d '[:space:]' < "${RENEW_TS_FILE}" 2>/dev/null || echo 0)"
+  fi
+  # Продлеваем таймер Developer Mode не чаще раза в 6 часов, чтобы не спамить сервер LG
+  if [ $((now - last_renew)) -lt 21600 ]; then
+    return 0
+  fi
   local token
   token="$(ssh "${SSH_OPTS[@]}" "prisoner@${tv_ip}" "cat /var/luna/preferences/devmode_enabled 2>/dev/null || true" | tr -d '[:space:]')"
   if [ -n "${token}" ]; then
-    curl -fsS --max-time 8 \
+    if curl -fsS --max-time 8 \
       "https://developer.lge.com/secure/ResetDevModeSession.dev?sessionToken=${token}" \
-      >/dev/null 2>&1 && log "Таймер Developer Mode успешно продлён." || true
+      >/dev/null 2>&1; then
+      printf '%s\n' "${now}" > "${RENEW_TS_FILE}"
+      log "Таймер Developer Mode успешно продлён."
+    fi
   fi
 }
 
@@ -202,7 +223,7 @@ do_update() {
     exit 0
   fi
 
-  # Заодно продлеваем сессию Developer Mode, чтобы приложение не удалилось по таймеру
+  # Заодно продлеваем сессию Developer Mode (не чаще раза в 6 часов)
   renew_devmode_session "${TV_IP}"
 
   # Получаем последний webOS релиз (включая prerelease webos-v*)
@@ -219,12 +240,13 @@ do_update() {
       | . as $rel
       | (.assets // [])[]
       | select(.name | test("^rocks\\.spotifast\\.app_.*\\.ipk$"))
+      | . as $asset
       | {
           tag: $rel.tag_name,
-          name: .name,
-          url: .browser_download_url,
-          updated_at: .updated_at,
-          sha_url: (($rel.assets // [])[] | select(.name == (.name + ".sha256")) | .browser_download_url) // ""
+          name: $asset.name,
+          url: $asset.browser_download_url,
+          updated_at: $asset.updated_at,
+          sha_url: (($rel.assets // []) | map(select(.name == ($asset.name + ".sha256"))) | .[0].browser_download_url // "")
         }
     ]
     | sort_by(.updated_at) | reverse | .[0] // empty
@@ -302,7 +324,7 @@ case "${1:-}" in
     do_setup
     ;;
   --install-cron)
-    do_install_cron
+    do_install_cron "${2:-5}"
     ;;
   --force)
     do_update 1
