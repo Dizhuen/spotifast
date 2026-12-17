@@ -212,6 +212,7 @@ pub struct LiveCatalogSnapshot {
     pub lyrics: LiveLyricsState,
     pub eq: EqSettings,
     pub now_playing: Option<LiveNowPlaying>,
+    pub update_status: Option<String>,
 }
 
 /// Library category loaded lazily on demand to preserve Spotify API quota.
@@ -1340,6 +1341,76 @@ fn run_live_worker(
     });
     let lyrics_cache_dir = cache_dir.join("lyrics");
     let _ = std::fs::create_dir_all(&lyrics_cache_dir);
+
+    // Non-blocking background check for the latest webOS .ipk release on GitHub.
+    {
+        let http_u = http.clone();
+        let snap_u = Arc::clone(&snapshot);
+        let cb_u = on_change.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let resp = http_u
+                .get("https://api.github.com/repos/Dizhuen/spotifast/releases?per_page=10")
+                .header("User-Agent", "spotifast-webos")
+                .header("Accept", "application/vnd.github+json")
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await;
+            let Ok(resp) = resp else {
+                return;
+            };
+            if !resp.status().is_success() {
+                return;
+            }
+            let Ok(releases) = resp.json::<Vec<Value>>().await else {
+                return;
+            };
+            let mut best: Option<(String, String)> = None;
+            for rel in releases {
+                if rel.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+                    continue;
+                }
+                let tag = rel
+                    .get("tag_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let Some(assets) = rel.get("assets").and_then(Value::as_array) else {
+                    continue;
+                };
+                for asset in assets {
+                    let name = asset
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if name.starts_with("rocks.spotifast.app_") && name.ends_with(".ipk") {
+                        let updated = asset
+                            .get("updated_at")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if best
+                            .as_ref()
+                            .is_none_or(|(_, prev_ts)| updated > prev_ts.as_str())
+                        {
+                            best = Some((tag.to_string(), updated.to_string()));
+                        }
+                    }
+                }
+            }
+            if let Some((tag, updated)) = best {
+                let date_short = updated.get(..10).unwrap_or(&updated);
+                let current_ver = env!("CARGO_PKG_VERSION");
+                let label =
+                    if tag == format!("webos-v{current_ver}") || tag == format!("v{current_ver}") {
+                        format!("{tag} ({date_short})")
+                    } else {
+                        format!("Доступно: {tag} ({date_short})")
+                    };
+                update_snapshot(&snap_u, &cb_u, |s| {
+                    s.update_status = Some(label);
+                });
+            }
+        });
+    }
 
     let mut transport = QuotaTransport::new(http.clone());
     let mut local_engine: Option<WebOsPlaybackEngine> = None;

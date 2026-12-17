@@ -6238,8 +6238,20 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
             ("Путь обложек", art_path_str.as_str()),
         ],
         5 => vec![
-            ("Приложение", "Spotifast 0.18.0"),
+            (
+                "Приложение",
+                concat!("Spotifast ", env!("CARGO_PKG_VERSION")),
+            ),
             ("Платформа", "LG webOS 3.5"),
+            (
+                "Релиз на GitHub",
+                state
+                    .live
+                    .update_status
+                    .as_deref()
+                    .unwrap_or("Проверка обновлений…"),
+            ),
+            ("Автообновление (Termux)", "scripts/termux-webos-update.sh"),
         ],
         _ => vec![(
             "Статус",
