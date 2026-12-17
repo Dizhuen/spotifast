@@ -2124,25 +2124,28 @@ fn run_live_worker(
                     if let Some((ref old_uri, issued_at)) = crossfade_handoff_pending {
                         let switched = st.track_uri.as_deref() != Some(old_uri.as_str());
                         let repeated_restart = effective_repeat == RepeatMode::Track && pos < 2_500;
-                        let handoff_timed_out = issued_at.elapsed() >= Duration::from_millis(5_000);
+                        let elapsed = issued_at.elapsed();
+                        let handoff_timed_out = elapsed >= Duration::from_millis(5_000);
                         if switched || repeated_restart || handoff_timed_out {
+                            let timed_out_msg = if !repeated_restart && !switched {
+                                Some(format!(
+                                    "[XFADE] Handoff timed out after {}ms (old_uri={}, ring={}ms) — aborting",
+                                    elapsed.as_millis(),
+                                    old_uri,
+                                    super::audio::current_ring_buffered_ms(),
+                                ))
+                            } else {
+                                None
+                            };
                             crossfade_handoff_pending = None;
                             // Clear completed URI on Repeat-One restart so subsequent loops
                             // crossfade seamlessly instead of only the first loop.
                             if repeated_restart {
                                 crossfade_completed_uri = None;
-                            } else if !switched && handoff_timed_out {
+                            } else if let Some(msg) = timed_out_msg {
                                 // Handoff stalled (>5s): reopen the write-gate and clear crossfade
                                 // state so audio never deadlocks or suppresses Stopped events.
-                                super::log_server::push_log(
-                                    "WARN",
-                                    &format!(
-                                        "[XFADE] Handoff timed out after {}ms (old_uri={}, ring={}ms) — aborting",
-                                        issued_at.elapsed().as_millis(),
-                                        old_uri,
-                                        super::audio::current_ring_buffered_ms(),
-                                    ),
-                                );
+                                super::log_server::push_log("WARN", &msg);
                                 if let Some(ref eng_ref) = local_engine {
                                     eng_ref.abort_crossfade_handoff();
                                 } else {

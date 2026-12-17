@@ -247,7 +247,10 @@ fn summarize_live_command(cmd: &LiveCommand) -> Option<String> {
         LiveCommand::SetCrossfadeSmartSilence(on) => format!("SetCrossfadeSmartSilence({on})"),
         LiveCommand::ToggleSaveActiveContext => "ToggleSaveActiveContext".to_string(),
         LiveCommand::ToggleLikeTrack { uri, track } => {
-            let name = track.as_ref().map(|t| t.title.as_str()).unwrap_or(uri.as_str());
+            let name = track
+                .as_ref()
+                .map(|t| t.title.as_str())
+                .unwrap_or(uri.as_str());
             format!("ToggleLikeTrack("{name}")")
         }
         LiveCommand::FetchLyrics { title, artist, .. } => {
@@ -255,8 +258,14 @@ fn summarize_live_command(cmd: &LiveCommand) -> Option<String> {
         }
         LiveCommand::Search { query } => format!("Search("{query}")"),
         LiveCommand::ClearSearch => "ClearSearch".to_string(),
-        LiveCommand::UpdateEq(eq) => format!("UpdateEq(on={}, preamp={:.1}dB, mono={})", eq.on, eq.preamp_db, eq.mono),
-        LiveCommand::UpdateSleep(s) => format!("UpdateSleep(timer={}m, screen_off={}, power_off={}, peak_limit={})", s.timer_minutes, s.screen_off, s.power_off_tv, s.peak_limit_on),
+        LiveCommand::UpdateEq(eq) => format!(
+            "UpdateEq(on={}, preamp={:.1}dB, mono={})",
+            eq.on, eq.preamp_db, eq.mono
+        ),
+        LiveCommand::UpdateSleep(s) => format!(
+            "UpdateSleep(timer={}m, screen_off={}, power_off={}, peak_limit={})",
+            s.timer_minutes, s.screen_off, s.power_off_tv, s.peak_limit_on
+        ),
         LiveCommand::PauseForBackground => "PauseForBackground".to_string(),
         LiveCommand::ResumeFromForeground => "ResumeFromForeground".to_string(),
         LiveCommand::ReleaseAudioFocus => "ReleaseAudioFocus".to_string(),
