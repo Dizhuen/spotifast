@@ -436,7 +436,10 @@ pub struct TvUiState {
     pub current_track_idx: usize,
     pub progress_secs: u32,
     pub track_scroll_offset: usize,
+    pub track_scroll_visual: f32,
     pub queue_cursor: usize,
+    pub queue_scroll_visual: f32,
+    pub cached_disk_sizes: Option<(std::time::Instant, u64, u64)>,
     pub lyrics_scroll: usize,
     pub lyrics_following: bool,
     pub lyrics_focus_follow: bool,
@@ -512,7 +515,10 @@ impl Default for TvUiState {
             current_track_idx: 0, // Rosewood — Bonobo
             progress_secs: 83,    // 01:23 / 03:00
             track_scroll_offset: 0,
+            track_scroll_visual: 0.0,
             queue_cursor: 0,
+            queue_scroll_visual: 0.0,
+            cached_disk_sizes: None,
             lyrics_scroll: 0,
             lyrics_following: true,
             lyrics_focus_follow: false,
@@ -802,8 +808,14 @@ impl TvUiState {
         let sheet_moving = (self.player_sheet_progress - self.target_progress).abs() > 0.001;
         let idle_target = if self.should_idle_fade() { 1.0 } else { 0.0 };
         let idle_moving = (self.idle_fade - idle_target).abs() > 0.001;
+        let track_scroll_moving =
+            (self.track_scroll_visual - self.track_scroll_offset as f32).abs() > 0.004;
+        let queue_scroll_moving =
+            (self.queue_scroll_visual - self.queue_cursor as f32).abs() > 0.004;
         sheet_moving
             || idle_moving
+            || track_scroll_moving
+            || queue_scroll_moving
             || self.press_pulse > 0.001
             || self.sleep_peak_preview_secs > 0.0
     }
@@ -837,6 +849,27 @@ impl TvUiState {
         // Tactile press-bounce pulse decay for interactive TV controls.
         if self.press_pulse > 0.0 {
             self.press_pulse = (self.press_pulse - dt * 5.5).max(0.0);
+        }
+
+        // Frame-rate-independent exponential smoothing for tracklist & queue scrolling.
+        let scroll_alpha = 1.0 - (-dt * 16.0).exp();
+        let target_track_scroll = self.track_scroll_offset as f32;
+        if (target_track_scroll - self.track_scroll_visual).abs() <= 0.004
+            || (target_track_scroll - self.track_scroll_visual).abs() > 12.0
+        {
+            self.track_scroll_visual = target_track_scroll;
+        } else {
+            self.track_scroll_visual +=
+                (target_track_scroll - self.track_scroll_visual) * scroll_alpha;
+        }
+        let target_queue_scroll = self.queue_cursor as f32;
+        if (target_queue_scroll - self.queue_scroll_visual).abs() <= 0.004
+            || (target_queue_scroll - self.queue_scroll_visual).abs() > 12.0
+        {
+            self.queue_scroll_visual = target_queue_scroll;
+        } else {
+            self.queue_scroll_visual +=
+                (target_queue_scroll - self.queue_scroll_visual) * scroll_alpha;
         }
 
         // Smooth idle UI fade-out after 15 seconds of inactivity in the player / lyrics view.
@@ -4317,11 +4350,16 @@ fn render_page_playlist(
                 palette.dim,
             );
         }
+        let list_clip = Rect::from_min_max(
+            Pos2::new(rect.left() - 6.0, table_top + 24.0),
+            Pos2::new(rect.right() + 6.0, rect.bottom() + 4.0),
+        );
+        let slide_y = (scroll as f32 - state.track_scroll_visual) * row_h;
         for (idx, tr) in tracks.iter().skip(scroll).take(GRID_COUNT).enumerate() {
             let abs_idx = scroll + idx;
-            let y = table_top + 28.0 + idx as f32 * row_h;
-            if y + row_h > rect.bottom() {
-                break;
+            let y = table_top + 28.0 + idx as f32 * row_h + slide_y;
+            if y + row_h < list_clip.top() || y > rect.bottom() {
+                continue;
             }
             let row_rect = Rect::from_min_size(
                 Pos2::new(rect.left(), y),
@@ -4329,18 +4367,24 @@ fn render_page_playlist(
             );
             let focused = !state.player_open && state.focus == TvFocusId::GridCard(idx as u8);
             let playing = playing_uri.as_deref().is_some_and(|u| u == tr.uri);
-            if focused || playing {
+            let row_t = ui.ctx().animate_bool_with_time(
+                egui::Id::unique(("pl-row-focus", idx)),
+                focused,
+                0.12,
+            );
+            let draw_row = row_rect.expand(1.2 * row_t);
+            if row_t > 0.01 || playing {
                 ui.painter().rect_filled(
-                    row_rect,
+                    draw_row,
                     CornerRadius::same(8),
-                    if focused {
+                    if row_t > 0.01 {
                         palette.surface_active
                     } else {
                         palette.surface
                     },
                 );
             }
-            paint_focus_ring(ui.painter(), row_rect, CornerRadius::same(8), focused);
+            paint_focus_ring(ui.painter(), draw_row, CornerRadius::same(8), focused);
             ui.painter().text(
                 Pos2::new(row_rect.left() + 18.0, row_rect.center().y),
                 Align2::LEFT_CENTER,
@@ -4545,11 +4589,12 @@ fn render_page_album(
             .now_playing
             .as_ref()
             .and_then(|n| n.uri.as_deref());
+        let slide_y = (scroll as f32 - state.track_scroll_visual) * row_h;
         for (idx, tr) in tracks.iter().skip(scroll).take(GRID_COUNT).enumerate() {
             let abs_idx = scroll + idx;
-            let y = list_top + idx as f32 * row_h;
-            if y + row_h > rect.bottom() {
-                break;
+            let y = list_top + idx as f32 * row_h + slide_y;
+            if y + row_h < list_top - row_h || y > rect.bottom() {
+                continue;
             }
             let row_rect = Rect::from_min_size(
                 Pos2::new(rect.left(), y),
@@ -5844,10 +5889,24 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
     let dirs = crate::platform::webos::paths::discover();
     let audio_cache_path = dirs.audio_cache_dir();
     let art_cache_path = dirs.art_cache_dir();
-    let audio_bytes =
-        crate::platform::webos::storage_cache::measure_path(&audio_cache_path, true).unwrap_or(0);
-    let art_bytes =
-        crate::platform::webos::storage_cache::measure_path(&art_cache_path, true).unwrap_or(0);
+    let (audio_bytes, art_bytes) = if state.settings_category == 4 {
+        let needs_refresh = state
+            .cached_disk_sizes
+            .is_none_or(|(ts, _, _)| ts.elapsed() >= std::time::Duration::from_secs(5));
+        if needs_refresh {
+            let a = crate::platform::webos::storage_cache::measure_path(&audio_cache_path, true)
+                .unwrap_or(0);
+            let c = crate::platform::webos::storage_cache::measure_path(&art_cache_path, true)
+                .unwrap_or(0);
+            state.cached_disk_sizes = Some((std::time::Instant::now(), a, c));
+        }
+        state
+            .cached_disk_sizes
+            .map(|(_, a, c)| (a, c))
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
     let audio_sz = crate::platform::webos::storage_cache::format_bytes(audio_bytes);
     let art_sz = crate::platform::webos::storage_cache::format_bytes(art_bytes);
     let audio_path_str = audio_cache_path.display().to_string();
@@ -7286,11 +7345,13 @@ fn render_settings_playback_panel(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_up_next_droplet(
     ui: &mut egui::Ui,
     state: &mut TvUiState,
     fallback_cover: &TextureHandle,
     next_track: &LiveTrackItem,
+    cover_colors: [[u8; 3]; 2],
     sheet_rect: Rect,
     remaining_ms: u32,
     chrome_alpha: f32,
@@ -7310,12 +7371,12 @@ fn paint_up_next_droplet(
         return;
     }
 
-    let droplet_w = 248.0;
-    let droplet_h = 52.0;
+    let droplet_w = 264.0;
+    let droplet_h = 56.0;
     let droplet_rect = Rect::from_min_size(
         Pos2::new(
             sheet_rect.right() - 72.0 - droplet_w,
-            sheet_rect.top() + 26.0,
+            sheet_rect.top() + 24.0,
         ),
         Vec2::new(droplet_w, droplet_h),
     );
@@ -7328,16 +7389,26 @@ fn paint_up_next_droplet(
         child.ctx().request_repaint();
     }
 
-    // Soft glass droplet pill (strictly cover + title ONLY, no labels or artist).
-    child.painter().rect_filled(
-        droplet_rect,
-        CornerRadius::same(26),
-        Color32::from_rgba_unmultiplied(14, 18, 24, 188),
+    // Harmonized tinted glass droplet blending softly with the active cover gradient.
+    let base_rgb = cover_colors[0];
+    let glass_bg = Color32::from_rgba_unmultiplied(
+        (u16::from(base_rgb[0]) / 3 + 16).min(255) as u8,
+        (u16::from(base_rgb[1]) / 3 + 18).min(255) as u8,
+        (u16::from(base_rgb[2]) / 3 + 22).min(255) as u8,
+        162,
     );
+    child.painter().rect_filled(
+        droplet_rect.translate(Vec2::new(0.0, 4.0)),
+        CornerRadius::same(28),
+        Color32::from_black_alpha(52),
+    );
+    child
+        .painter()
+        .rect_filled(droplet_rect, CornerRadius::same(28), glass_bg);
     child.painter().rect_stroke(
         droplet_rect,
-        CornerRadius::same(26),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+        CornerRadius::same(28),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
         egui::StrokeKind::Inside,
     );
 
@@ -7347,7 +7418,7 @@ fn paint_up_next_droplet(
         let glow_alpha = (110.0 * countdown_frac * pulse) as u8;
         child.painter().rect_stroke(
             droplet_rect.expand(3.0),
-            CornerRadius::same(29),
+            CornerRadius::same(31),
             Stroke::new(
                 4.5,
                 Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, glow_alpha),
@@ -7355,7 +7426,6 @@ fn paint_up_next_droplet(
             egui::StrokeKind::Outside,
         );
 
-        // Trace rounded-pill perimeter points for the animated progress sweep + glowing comet head.
         let r = droplet_h * 0.5;
         let straight = (droplet_w - droplet_h).max(0.0);
         let arc_len = std::f32::consts::PI * r;
@@ -7400,18 +7470,26 @@ fn paint_up_next_droplet(
         child.painter().circle_filled(head, 2.8, Color32::WHITE);
     }
 
-    // Cover thumbnail (36x36 rounded) + Title ONLY.
+    // Cover thumbnail (38x38 rounded) + "Далее" label + Track title.
     let thumb_rect = Rect::from_center_size(
-        Pos2::new(droplet_rect.left() + 26.0, droplet_rect.center().y),
-        Vec2::splat(36.0),
+        Pos2::new(droplet_rect.left() + 28.0, droplet_rect.center().y),
+        Vec2::splat(38.0),
     );
     let tex_id = state.resolve_cover(next_track.image_url.as_deref(), fallback_cover);
-    paint_rounded_cover(&mut child, thumb_rect, tex_id, 18.0);
+    paint_rounded_cover(&mut child, thumb_rect, tex_id, 19.0);
+    let text_x = thumb_rect.right() + 12.0;
     child.painter().text(
-        Pos2::new(thumb_rect.right() + 12.0, droplet_rect.center().y),
+        Pos2::new(text_x, droplet_rect.center().y - 9.0),
         Align2::LEFT_CENTER,
-        truncate_chars(&next_track.title, 20),
-        theme::semibold(14.5),
+        "Далее",
+        theme::semibold(10.5),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 165),
+    );
+    child.painter().text(
+        Pos2::new(text_x, droplet_rect.center().y + 7.5),
+        Align2::LEFT_CENTER,
+        truncate_chars(&next_track.title, 21),
+        theme::semibold(14.0),
         Color32::WHITE,
     );
 }
@@ -7758,12 +7836,21 @@ fn render_player_sheet(
             // Row 0: SeekBar — smoothly slides into exact visual balance when idle.
             let seek_y = right_top + 124.0 + 18.0 * idle_t;
             let seek_focused = state.focus == TvFocusId::PlayerSeekBar && chrome_alpha > 0.05;
-            let bar_rect =
-                Rect::from_min_size(Pos2::new(right_left, seek_y), Vec2::new(right_w, 6.0));
+            let seek_t = ui.ctx().animate_bool_with_time(
+                egui::Id::unique("tv-seekbar-focus"),
+                seek_focused,
+                0.14,
+            );
+            let bar_h = 6.0 + 2.5 * seek_t;
+            let bar_rect = Rect::from_min_size(
+                Pos2::new(right_left, seek_y - 1.25 * seek_t),
+                Vec2::new(right_w, bar_h),
+            );
+            let bar_radius = CornerRadius::same((bar_h * 0.5).round() as u8);
             ui.painter().rect_filled(
                 bar_rect,
-                CornerRadius::same(3),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                bar_radius,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 + 28.0 * seek_t) as u8),
             );
             let frac = (interp_pos_ms as f32 / interp_dur_ms.max(1) as f32).clamp(0.0, 1.0);
             let fill_rect = Rect::from_min_size(
@@ -7771,24 +7858,15 @@ fn render_player_sheet(
                 Vec2::new(bar_rect.width() * frac, bar_rect.height()),
             );
             ui.painter()
-                .rect_filled(fill_rect, CornerRadius::same(3), TV_FOCUS_GREEN);
+                .rect_filled(fill_rect, bar_radius, TV_FOCUS_GREEN);
             let knob_center = Pos2::new(fill_rect.right(), bar_rect.center().y);
             ui.painter().circle_filled(
                 knob_center,
-                if seek_focused { 12.0 } else { 8.5 },
-                Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 95),
+                8.5 + 5.5 * seek_t,
+                Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, (95.0 + 55.0 * seek_t) as u8),
             );
-            ui.painter().circle_filled(
-                knob_center,
-                if seek_focused { 7.5 } else { 5.2 },
-                Color32::WHITE,
-            );
-            paint_focus_ring(
-                ui.painter(),
-                bar_rect.expand2(Vec2::new(6.0, 9.0)),
-                CornerRadius::same(10),
-                seek_focused,
-            );
+            ui.painter()
+                .circle_filled(knob_center, 5.2 + 2.8 * seek_t, Color32::WHITE);
 
             ui.painter().text(
                 Pos2::new(bar_rect.left(), bar_rect.bottom() + 10.0),
@@ -8022,6 +8100,7 @@ fn render_player_sheet(
             state,
             cover,
             &next_tr,
+            cover_colors,
             sheet_rect,
             remaining_ms,
             chrome_alpha,

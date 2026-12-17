@@ -1062,6 +1062,13 @@ impl WebOsLiveBridge {
         }
     }
 
+    /// Lock-free monotonically increasing snapshot version so the UI loop only
+    /// locks and clones `LiveCatalogSnapshot` when data actually changed.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        SNAPSHOT_VERSION.load(Ordering::Acquire)
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> LiveCatalogSnapshot {
         self.snapshot
@@ -1111,6 +1118,8 @@ impl Drop for WebOsLiveBridge {
     }
 }
 
+static SNAPSHOT_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 fn update_snapshot(
     snapshot: &Arc<Mutex<LiveCatalogSnapshot>>,
     on_change: &Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1119,6 +1128,7 @@ fn update_snapshot(
     {
         let mut guard = snapshot.lock().unwrap_or_else(|e| e.into_inner());
         mutate(&mut guard);
+        SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
     }
     if let Some(cb) = on_change {
         cb();
@@ -1346,6 +1356,7 @@ fn run_live_worker(
     let mut active_account_id: Option<String> = None;
     let mut checked_liked_uris: HashSet<String> = HashSet::new();
     let mut crossfade_capture_state: Option<(String, Instant)> = None;
+    let mut crossfade_handoff_pending: Option<(String, Instant)> = None;
     let mut crossfade_completed_uri: Option<String> = None;
 
     let spawn_check_liked = |uri: String,
@@ -1391,7 +1402,12 @@ fn run_live_worker(
     };
 
     while !shutdown.load(Ordering::SeqCst) {
-        let cmd = match cmd_rx.recv_timeout(Duration::from_millis(200)) {
+        let poll_ms = if crossfade_capture_state.is_some() || crossfade_handoff_pending.is_some() {
+            15
+        } else {
+            200
+        };
+        let cmd = match cmd_rx.recv_timeout(Duration::from_millis(poll_ms)) {
             Ok(cmd) => cmd,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(ref engine) = local_engine
@@ -1471,7 +1487,18 @@ fn run_live_worker(
 
                     // True equal-power crossfade orchestration near the end of a playing track.
                     let cf_ms = super::audio::crossfade_ms();
-                    if cf_ms > 0 && st.playing && st.duration_ms > cf_ms + 3_000 {
+                    if let Some((ref old_uri, issued_at)) = crossfade_handoff_pending {
+                        let switched = st.track_uri.as_deref() != Some(old_uri.as_str());
+                        let repeated_restart =
+                            playback_settings.repeat_enum() == RepeatMode::Track && pos < 2_500;
+                        if switched
+                            || repeated_restart
+                            || issued_at.elapsed() >= Duration::from_millis(320)
+                        {
+                            super::audio::arm_crossfade_handoff();
+                            crossfade_handoff_pending = None;
+                        }
+                    } else if cf_ms > 0 && st.playing && st.duration_ms > cf_ms + 3_000 {
                         if let Some(ref uri) = st.track_uri {
                             let rem_ms = st.duration_ms.saturating_sub(pos);
                             if crossfade_capture_state
@@ -1483,11 +1510,11 @@ fn run_live_worker(
                                     .map(|(_, t)| *t)
                                     .unwrap_or_else(Instant::now);
                                 if super::audio::is_crossfade_tail_ready()
-                                    || started_at.elapsed() >= Duration::from_millis(240)
+                                    || started_at.elapsed() >= Duration::from_millis(1_100)
                                 {
                                     crossfade_capture_state = None;
                                     crossfade_completed_uri = Some(uri.clone());
-                                    super::audio::arm_crossfade_handoff();
+                                    crossfade_handoff_pending = Some((uri.clone(), Instant::now()));
                                     let rep = playback_settings.repeat_enum();
                                     if let Some(ref mut eng_mut) = local_engine {
                                         if rep == RepeatMode::Track {
@@ -1498,7 +1525,7 @@ fn run_live_worker(
                                         }
                                     }
                                 }
-                            } else if rem_ms <= cf_ms + 250
+                            } else if rem_ms <= cf_ms + 300
                                 && crossfade_completed_uri.as_deref() != Some(uri.as_str())
                             {
                                 let has_next = {
@@ -1515,6 +1542,7 @@ fn run_live_worker(
                         }
                     } else if !st.playing {
                         crossfade_capture_state = None;
+                        crossfade_handoff_pending = None;
                     }
                 }
 
@@ -2340,6 +2368,7 @@ fn run_live_worker(
                     }
                 };
                 if let Some(chosen) = chosen {
+                    SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
                     if let Some(ref cb) = on_change {
                         cb();
                     }

@@ -2506,6 +2506,7 @@ pub struct WebOsAudioSink {
     crossfade_capture_seen: u64,
     crossfade_cancel_seen: u64,
     crossfade_capturing: bool,
+    crossfade_waiting_handoff: bool,
     crossfade_target_samples: usize,
     crossfade_tail: Vec<f32>,
     crossfade_mixing: bool,
@@ -2532,6 +2533,7 @@ impl WebOsAudioSink {
             crossfade_capture_seen: CROSSFADE_CAPTURE_GEN.load(Ordering::Acquire),
             crossfade_cancel_seen: CROSSFADE_CANCEL_GEN.load(Ordering::Acquire),
             crossfade_capturing: false,
+            crossfade_waiting_handoff: false,
             crossfade_target_samples: 0,
             crossfade_tail: Vec::new(),
             crossfade_mixing: false,
@@ -2664,6 +2666,7 @@ impl WebOsAudioSink {
 
     fn clear_crossfade_state(&mut self) {
         self.crossfade_capturing = false;
+        self.crossfade_waiting_handoff = false;
         self.crossfade_mixing = false;
         self.crossfade_mix_pos = 0;
         self.crossfade_target_samples = 0;
@@ -2742,9 +2745,11 @@ impl Sink for WebOsAudioSink {
         if let Err(err) = self.output.reopen_if_needed() {
             log::debug!("webOS audio output not open at start: {err}");
         }
-        if CROSSFADE_HANDOFF_ARMED.swap(false, Ordering::AcqRel) && !self.crossfade_tail.is_empty()
+        if (CROSSFADE_HANDOFF_ARMED.swap(false, Ordering::AcqRel) || self.crossfade_waiting_handoff)
+            && !self.crossfade_tail.is_empty()
         {
             self.crossfade_capturing = false;
+            self.crossfade_waiting_handoff = false;
             self.crossfade_mixing = true;
             self.crossfade_mix_pos = 0;
             CROSSFADE_TAIL_READY.store(false, Ordering::Release);
@@ -2761,10 +2766,15 @@ impl Sink for WebOsAudioSink {
     }
 
     fn stop(&mut self) -> SinkResult<()> {
-        if CROSSFADE_HANDOFF_ARMED.load(Ordering::Acquire) && !self.crossfade_tail.is_empty() {
+        if (CROSSFADE_HANDOFF_ARMED.load(Ordering::Acquire)
+            || CROSSFADE_TAIL_READY.load(Ordering::Acquire)
+            || self.crossfade_waiting_handoff)
+            && !self.crossfade_tail.is_empty()
+        {
             // Preserve the captured outgoing tail and live ring buffer across the
-            // brief track load so the next `start()` overlaps seamlessly.
+            // brief track load so the next `start()` or `write()` overlaps seamlessly.
             self.crossfade_capturing = false;
+            self.crossfade_waiting_handoff = true;
             return Ok(());
         }
         self.clear_crossfade_state();
@@ -2912,6 +2922,19 @@ impl Sink for WebOsAudioSink {
             }
         }
 
+        // Activate equal-power crossfade mixing directly in `write()` as well as `start()`,
+        // because librespot keeps the audio sink started across consecutive track loads.
+        if CROSSFADE_HANDOFF_ARMED.swap(false, Ordering::AcqRel) {
+            self.crossfade_capturing = false;
+            self.crossfade_waiting_handoff = false;
+            CROSSFADE_TAIL_READY.store(false, Ordering::Release);
+            if !self.crossfade_tail.is_empty() {
+                self.crossfade_mixing = true;
+                self.crossfade_mix_pos = 0;
+                self.fade = TransportFade::Full;
+            }
+        }
+
         if self.crossfade_capturing {
             let remaining = self
                 .crossfade_target_samples
@@ -2921,10 +2944,15 @@ impl Sink for WebOsAudioSink {
                 .extend_from_slice(&self.output.scratch_f32[..take]);
             if self.crossfade_tail.len() >= self.crossfade_target_samples {
                 self.crossfade_capturing = false;
+                self.crossfade_waiting_handoff = true;
                 CROSSFADE_TAIL_READY.store(true, Ordering::Release);
             }
             // Return immediately without waiting for backpressure so librespot
-            // decodes the outgoing tail in ~40-80 ms while the SDL2 ring keeps playing.
+            // decodes the outgoing tail while the SDL2 ring keeps playing.
+            return Ok(());
+        }
+        if self.crossfade_waiting_handoff {
+            // Drop any leftover post-tail frames of the outgoing track until the incoming track starts.
             return Ok(());
         }
 

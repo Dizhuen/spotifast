@@ -450,6 +450,10 @@ fn run_webos_inner(
     tv_ui.load_saved_eq();
     tv_ui.load_saved_sleep();
     let mut cover_tex_seq: u64 = 0;
+    let mut pending_cover_uploads: std::collections::VecDeque<(String, egui::ColorImage)> =
+        std::collections::VecDeque::new();
+    let mut last_live_version: u64 = 0;
+    let mut last_auth_poll = Instant::now() - Duration::from_secs(1);
     let (auth_companion, live_bridge) = if std::env::var("SPOTIFAST_DISABLE_AUTH_SERVER").as_deref()
         == Ok("1")
     {
@@ -832,7 +836,12 @@ fn run_webos_inner(
             guard: &texture_guard,
         };
 
-        if let Some(ref auth) = auth_companion {
+        if let Some(ref auth) = auth_companion
+            && (frame_idx == 0
+                || got_input_or_wake
+                || last_auth_poll.elapsed() >= Duration::from_millis(500))
+        {
+            last_auth_poll = Instant::now();
             let was_signed_in = tv_ui.auth_snapshot.can_sign_out();
             tv_ui.auth_snapshot = auth.snapshot();
             let now_signed_in = tv_ui.auth_snapshot.can_sign_out();
@@ -854,7 +863,15 @@ fn run_webos_inner(
             }
         }
         if let Some(ref bridge) = live_bridge {
-            for (url, img) in bridge.drain_decoded_covers() {
+            for item in bridge.drain_decoded_covers() {
+                pending_cover_uploads.push_back(item);
+            }
+            // Budget GL texture uploads to at most 2 per frame so cover batches never stall 60fps.
+            const MAX_COVER_UPLOADS_PER_FRAME: usize = 2;
+            for _ in 0..MAX_COVER_UPLOADS_PER_FRAME {
+                let Some((url, img)) = pending_cover_uploads.pop_front() else {
+                    break;
+                };
                 if tv_ui.live_covers.len() >= 96
                     && !tv_ui.live_covers.contains_key(&url)
                     && let Some(oldest_key) = tv_ui.live_covers.keys().next().cloned()
@@ -874,11 +891,18 @@ fn run_webos_inner(
                 tv_ui.live_cover_colors.insert(url.clone(), colors);
                 tv_ui.live_covers.insert(url, handle);
             }
-            tv_ui.live = bridge.snapshot();
-            tv_ui.sync_playback_prefs_from_live();
-            if let Some(ref np) = tv_ui.live.now_playing {
-                tv_ui.is_playing = np.is_playing;
-                tv_ui.progress_secs = np.position_ms / 1000;
+            if !pending_cover_uploads.is_empty() {
+                pacer.mark_dirty();
+            }
+            let ver = bridge.version();
+            if ver != last_live_version {
+                last_live_version = ver;
+                tv_ui.live = bridge.snapshot();
+                tv_ui.sync_playback_prefs_from_live();
+                if let Some(ref np) = tv_ui.live.now_playing {
+                    tv_ui.is_playing = np.is_playing;
+                    tv_ui.progress_secs = np.position_ms / 1000;
+                }
             }
             if tv_ui.lyrics_open {
                 tv_ui.trigger_lyrics_fetch();
@@ -955,7 +979,13 @@ fn run_webos_inner(
         );
 
         frame_idx = frame_idx.saturating_add(1);
-        let gl_errs = check_gl_errors(&gfx.gl_ctx.gl);
+        // Calling glGetError() every frame forces a full CPU-GPU pipeline stall on Mali-400.
+        // Only sample it during startup verification and every 300 frames.
+        let gl_errs = if frame_idx <= 3 || frame_idx.is_multiple_of(300) {
+            check_gl_errors(&gfx.gl_ctx.gl)
+        } else {
+            Vec::new()
+        };
         let first_gl_err = gl_errs.first().copied().unwrap_or(0);
         if frame_idx == 1 {
             log_server::push_log(
