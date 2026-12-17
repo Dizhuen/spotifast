@@ -5516,7 +5516,8 @@ fn render_page_home(
             );
             let cards_top = sec_y + 32.0;
 
-            let mut draw_card = |idx: usize,
+            let mut draw_card = |state: &mut TvUiState,
+                                 idx: usize,
                                  title: &str,
                                  subtitle: &str,
                                  image_url: Option<&str>,
@@ -5596,6 +5597,7 @@ fn render_page_home(
                     for (idx, item) in arc_mfy.iter().take(5).enumerate() {
                         let playing = state.is_card_currently_playing(item);
                         draw_card(
+                            state,
                             idx,
                             &item.title,
                             &item.subtitle,
@@ -5608,6 +5610,7 @@ fn render_page_home(
                     for (idx, item) in arc_mixes.iter().take(5).enumerate() {
                         let playing = state.is_card_currently_playing(item);
                         draw_card(
+                            state,
                             idx,
                             &item.title,
                             &item.subtitle,
@@ -5620,6 +5623,7 @@ fn render_page_home(
                     for (idx, item) in arc_recent.iter().take(5).enumerate() {
                         let playing = state.is_card_currently_playing(item);
                         draw_card(
+                            state,
                             idx,
                             &item.title,
                             &item.subtitle,
@@ -5632,6 +5636,7 @@ fn render_page_home(
                     for (idx, item) in arc_new_rel.iter().take(5).enumerate() {
                         let playing = state.is_card_currently_playing(item);
                         draw_card(
+                            state,
                             idx,
                             &item.title,
                             &item.subtitle,
@@ -5644,6 +5649,7 @@ fn render_page_home(
                     for (idx, item) in arc_top_art.iter().take(5).enumerate() {
                         let playing = state.is_card_currently_playing(item);
                         draw_card(
+                            state,
                             idx,
                             &item.title,
                             &item.subtitle,
@@ -5655,7 +5661,14 @@ fn render_page_home(
                 5 => {
                     for (idx, tr) in arc_top_tr.iter().take(5).enumerate() {
                         let playing = np_uri_opt.as_deref().is_some_and(|u| u == tr.uri);
-                        draw_card(idx, &tr.title, &tr.artist, tr.image_url.as_deref(), playing);
+                        draw_card(
+                            state,
+                            idx,
+                            &tr.title,
+                            &tr.artist,
+                            tr.image_url.as_deref(),
+                            playing,
+                        );
                     }
                 }
                 _ => {
@@ -5667,6 +5680,7 @@ fn render_page_home(
                     {
                         let playing = state.is_card_currently_playing(item);
                         draw_card(
+                            state,
                             idx,
                             &item.title,
                             &item.subtitle,
