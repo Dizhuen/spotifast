@@ -4405,7 +4405,7 @@ fn paint_fluid_focus_overlay(ctx: &egui::Context, screen: Rect) {
     };
     let layer_id = egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::new("tv_fluid_focus_overlay"),
+        egui::Id::unique("tv_fluid_focus_overlay"),
     );
     let painter = ctx.layer_painter(layer_id).with_clip_rect(clip_rect);
     painter.rect_stroke(
