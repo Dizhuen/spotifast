@@ -7,8 +7,11 @@
 #   bash termux-webos-update.sh                   # Проверить и установить обновление, если вышло новое
 #   bash termux-webos-update.sh --force           # Принудительно переустановить последний .ipk
 #   bash termux-webos-update.sh --install-cron [N] # Включить фоновую автопроверку каждые N минут (по умолчанию 5)
+#   bash termux-webos-update.sh --status          # Показать статус crond, crontab и последние строки лога
 
 set -euo pipefail
+
+export PATH="/data/data/com.termux/files/usr/bin:${PATH}"
 
 REPO="Dizhuen/spotifast"
 APP_ID="rocks.spotifast.app"
@@ -160,11 +163,12 @@ do_install_cron() {
   fi
   local script_abs
   script_abs="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")"
-  local cron_line="*/${interval} * * * * bash \"${script_abs}\" >> \"${LOG_FILE}\" 2>&1"
+  local cron_line="*/${interval} * * * * PATH=/data/data/com.termux/files/usr/bin:/system/bin /data/data/com.termux/files/usr/bin/bash \"${script_abs}\" >> \"${LOG_FILE}\" 2>&1"
   (crontab -l 2>/dev/null | grep -Ev "termux-webos-update\.sh|spotifast-update" || true; echo "${cron_line}") | crontab -
   if ! pgrep -x crond >/dev/null 2>&1; then
     crond
   fi
+  termux-wake-lock >/dev/null 2>&1 || true
   # Добавить автозапуск crond при старте Termux
   mkdir -p "${HOME}/.termux/boot"
   cat > "${HOME}/.termux/boot/start-spotifast-updater.sh" <<EOF
@@ -175,6 +179,33 @@ EOF
   chmod +x "${HOME}/.termux/boot/start-spotifast-updater.sh"
   echo "Автообновление включено (проверка каждые ${interval} мин., когда ТВ в сети)."
   echo "Лог: ${LOG_FILE}"
+  echo "Важно: в настройках Android отключи оптимизацию батареи для Termux (Не ограничивать), чтобы система не усыпляла crond."
+}
+
+do_status() {
+  echo "=== Статус автообновления Spotifast ==="
+  if pgrep -x crond >/dev/null 2>&1; then
+    echo "crond: ЗАПУЩЕН (PID: $(pgrep -x crond | tr '\n' ' '))"
+  else
+    echo "crond: ОСТАНОВЛЕН (запусти: crond)"
+  fi
+  echo ""
+  echo "crontab:"
+  crontab -l 2>/dev/null || echo "(пусто)"
+  echo ""
+  echo "Последняя установленная подпись:"
+  if [ -f "${STATE_FILE}" ]; then
+    cat "${STATE_FILE}"
+  else
+    echo "(ещё не устанавливалось)"
+  fi
+  echo ""
+  echo "Последние 20 строк лога (${LOG_FILE}):"
+  if [ -f "${LOG_FILE}" ]; then
+    tail -n 20 "${LOG_FILE}"
+  else
+    echo "(лог отсутствует)"
+  fi
 }
 
 renew_devmode_session() {
@@ -198,6 +229,32 @@ renew_devmode_session() {
       log "Таймер Developer Mode успешно продлён."
     fi
   fi
+}
+
+install_ipk_on_tv() {
+  local tv_ip="$1"
+  # Запускаем установку и ждём реального финального статуса (statusValue: 30 / installed или ошибку),
+  # а не первого ответа subscribed:true. Таймаут 45 секунд.
+  ssh "${SSH_OPTS[@]}" "prisoner@${tv_ip}" 'sh -c '\''
+    OUT_FILE="/media/developer/temp/install.out"
+    rm -f "$OUT_FILE"
+    luna-send -i -a com.palm.ares.hermes luna://com.webos.appInstallService/dev/install \
+      "{\"id\":\"com.ares.defaultName\",\"ipkUrl\":\"/media/developer/temp/spotifast.ipk\",\"subscribe\":true}" \
+      > "$OUT_FILE" 2>&1 &
+    LPID=$!
+    i=0
+    while [ "$i" -lt 45 ]; do
+      if grep -qE "\"statusValue\":30|\"installed\"|\"FAILED\"|\"errorCode\"|\"returnValue\":false" "$OUT_FILE" 2>/dev/null; then
+        break
+      fi
+      sleep 1
+      i=$((i + 1))
+    done
+    kill "$LPID" 2>/dev/null || true
+    wait "$LPID" 2>/dev/null || true
+    cat "$OUT_FILE" 2>/dev/null || true
+    rm -f "$OUT_FILE"
+  '\'''
 }
 
 do_update() {
@@ -297,20 +354,40 @@ do_update() {
     fi
   fi
 
+  # Проверяем, открыт ли сейчас Spotifast на ТВ, и закрываем его перед установкой,
+  # иначе webOS может не заменить бинарник или оставить старый процесс в памяти.
+  local was_running
+  was_running="$(ssh "${SSH_OPTS[@]}" "prisoner@${TV_IP}" \
+    "luna-send -n 1 -a com.palm.ares.hermes luna://com.webos.applicationManager/running '{}' 2>/dev/null | grep -c '\"${APP_ID}\"' || true" \
+    | tr -d '[:space:]')"
+
+  if [ "${was_running:-0}" -gt 0 ]; then
+    log "Spotifast сейчас открыт на ТВ — закрываю перед установкой..."
+    ssh "${SSH_OPTS[@]}" "prisoner@${TV_IP}" \
+      "luna-send -n 1 -a com.palm.ares.hermes luna://com.webos.applicationManager/closeByAppId '{\"id\":\"${APP_ID}\"}'" \
+      >/dev/null 2>&1 || true
+    sleep 1
+  fi
+
   log "Загружаю ${ipk_name} на ТВ (${TV_IP})..."
   ssh "${SSH_OPTS[@]}" "prisoner@${TV_IP}" "mkdir -p /media/developer/temp"
   scp "${SCP_OPTS[@]}" "${local_ipk}" "prisoner@${TV_IP}:/media/developer/temp/spotifast.ipk"
 
   log "Устанавливаю на ТВ через appInstallService..."
   local install_out
-  install_out="$(ssh "${SSH_OPTS[@]}" "prisoner@${TV_IP}" \
-    "luna-send -n 2 -a com.palm.ares.hermes luna://com.webos.appInstallService/dev/install '{\"id\":\"com.ares.defaultName\",\"ipkUrl\":\"/media/developer/temp/spotifast.ipk\",\"subscribe\":true}'")"
+  install_out="$(install_ipk_on_tv "${TV_IP}")"
   ssh "${SSH_OPTS[@]}" "prisoner@${TV_IP}" "rm -f /media/developer/temp/spotifast.ipk" >/dev/null 2>&1 || true
   rm -f "${local_ipk}"
 
-  if echo "${install_out}" | grep -q '"statusValue":30\|"returnValue":true'; then
+  if echo "${install_out}" | grep -qE '"statusValue":30|"installed"'; then
     printf '%s\n' "${remote_sig}" > "${STATE_FILE}"
     log "Spotifast (${tag}) успешно обновлён на ТВ!"
+    if [ "${was_running:-0}" -gt 0 ]; then
+      log "Перезапускаю Spotifast на ТВ..."
+      ssh "${SSH_OPTS[@]}" "prisoner@${TV_IP}" \
+        "luna-send -n 1 -a com.palm.ares.hermes luna://com.webos.applicationManager/launch '{\"id\":\"${APP_ID}\"}'" \
+        >/dev/null 2>&1 || true
+    fi
     notify "Spotifast обновлён" "Версия ${tag} установлена на ТВ (${TV_IP})."
   else
     log "Ошибка установки на ТВ: ${install_out}"
@@ -326,11 +403,14 @@ case "${1:-}" in
   --install-cron)
     do_install_cron "${2:-5}"
     ;;
+  --status)
+    do_status
+    ;;
   --force)
     do_update 1
     ;;
   -h|--help)
-    sed -n '2,10p' "$0"
+    sed -n '2,11p' "$0"
     ;;
   *)
     do_update 0
