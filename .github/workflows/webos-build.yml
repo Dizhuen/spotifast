@@ -357,6 +357,187 @@ jobs:
           BENCH_BIN="$(cargo test --locked --target armv7-unknown-linux-gnueabi --no-default-features --features webos --release --lib --no-run --message-format=json             | python3 -c "import sys, json; exes = [json.loads(l).get('executable') for l in sys.stdin if l.strip().startswith('{')]; print([e for e in exes if e][-1])")"
           echo "Compiled ARMv7 benchmark binary: ${BENCH_BIN}"
 
+          echo "=== PASS 1: ARMv7 QEMU Cortex-A9 (1 core, cgroup MemoryMax=682M = 1.5x stricter RAM, 21 MiB VRAM) ===" | tee dist/qemu-tv-bench.txt
+          if sudo systemd-run --scope -p MemoryMax=682M -p MemorySwapMax=0 true 2>/dev/null; then
+            /usr/bin/time -v sudo systemd-run --scope -p MemoryMax=682M -p MemorySwapMax=0 taskset -c 0 qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
+          else
+            /usr/bin/time -v taskset -c 0 qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
+          fi
+
+          echo "" | tee -a dist/qemu-tv-bench.txt
+          echo "=== PASS 2: ARMv7 QEMU Cortex-A9 + 1.5x stricter CPU & RAM (1 core @ 66% CPUQuota, MemoryMax=682M, 21 MiB VRAM) ===" | tee -a dist/qemu-tv-bench.txt
+          if sudo systemd-run --scope -p MemoryMax=682M -p MemorySwapMax=0 -p CPUQuota=66% true 2>/dev/null; then
+            /usr/bin/time -v sudo systemd-run --scope -p MemoryMax=682M -p MemorySwapMax=0 -p CPUQuota=66% taskset -c 0 qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
+          else
+            /usr/bin/time -v taskset -c 0 cpulimit -f -l 66 -- qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
+          fi
+
+          python3 - << 'PYEOF'
+          from pathlib import Path
+          from PIL import Image
+
+          screens = ["home", "search", "library", "playlist", "album", "artist", "settings", "auth", "player"]
+          for screen in screens:
+              log_text = Path(f"dist/e2e/runtime-{screen}.log").read_text()
+              assert "egui_glow::Painter initialized successfully" in log_text, f"[{screen}] Painter did not initialize"
+              assert "Index mode: GL_UNSIGNED_SHORT (u16 fallback)" in log_text, f"[{screen}] u16 index fallback not active"
+              assert "glGetError=0x0" in log_text, f"[{screen}] Non-zero GL error in log"
+              assert "Auto-quit reached after 5 rendered frames" in log_text, f"[{screen}] Did not render 5 frames"
+
+              png_path = Path(f"dist/e2e/spotifast-webos-{screen}.png")
+              assert png_path.exists(), f"[{screen}] Screenshot PNG was not created"
+              img = Image.open(png_path).convert("RGB")
+              assert img.size == (1280, 720), f"[{screen}] Unexpected screenshot size: {img.size}"
+              pixels = list(img.getdata())
+              bg = pixels[0]
+              non_bg = sum(1 for p in pixels if p != bg)
+              distinct = len(set(pixels))
+              print(f"SCREENSHOT_VERIFIED [{screen}]: size={img.size} bg={bg} non_bg_pixels={non_bg} distinct_colors={distinct}")
+              assert non_bg > 500, f"[{screen}] Screenshot appears blank/black! non_bg_pixels={non_bg}"
+              assert distinct >= 5, f"[{screen}] Too few distinct colors ({distinct}); UI may not have rendered!"
+          PYEOF
+
+      - name: Upload visual E2E screenshot and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webos-visual-e2e-report
+          path: dist/e2e/
+          if-no-files-found: warn
+
+  webos-build-and-verify:
+    name: webOS 3.5 build & verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js for @webos-tools/cli (ares-package)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Rust toolchain with ARMv7 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabi
+
+      - name: Ensure ARMv7 target on pinned toolchain
+        run: |
+          rustup target add armv7-unknown-linux-gnueabi
+
+      - name: Install host build tools and official webOS ares-package CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            ca-certificates \
+            cmake \
+            curl \
+            dpkg-dev \
+            file \
+            pkg-config \
+            python3 \
+            libc6-armel-cross \
+            libgcc-s1-armel-cross \
+            cpulimit \
+            glslang-tools \
+            qemu-user \
+            time \
+            xz-utils
+          npm install -g @webos-tools/cli@3.2.6
+          ares-package --version
+
+      - name: Cache webOS buildroot-nc4 SDK
+        id: cache-webos-sdk
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/webos-sdk
+          key: webos-sdk-${{ env.WEBOS_SYSROOT_VERSION }}-${{ hashFiles('packaging/webos/setup-sdk.sh') }}
+
+      - name: Setup webOS buildroot-nc4 SDK
+        env:
+          WEBOS_SDK_DIR: ${{ runner.temp }}/webos-sdk
+          WEBOS_SYSROOT_VERSION: ${{ env.WEBOS_SYSROOT_VERSION }}
+        run: |
+          bash packaging/webos/setup-sdk.sh
+
+      - name: Cache Cargo registry and webOS target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/armv7-unknown-linux-gnueabi/
+          key: ${{ runner.os }}-webos-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-webos-
+
+      - name: Verify webOS dependency tree excludes desktop crates
+        env:
+          WEBOS_SDK_DIR: ${{ runner.temp }}/webos-sdk
+        run: |
+          set -euo pipefail
+          source packaging/webos/webos-env.sh
+          FEATURES="${{ inputs.profile || 'webos' }}"
+          TREE_OUT="$(cargo tree --locked --target armv7-unknown-linux-gnueabi --no-default-features --features "${FEATURES}" --prefix none)"
+          FORBIDDEN_REGEX='^(x11rb|zbus|zbus-secret-service-keyring-store|pipewire|fastframe-tray|keyring-core|eframe|rfd|winit|glutin|projectm-sys) v'
+          if echo "${TREE_OUT}" | grep -E "${FORBIDDEN_REGEX}"; then
+            echo "::error::Forbidden desktop crate(s) found in webOS dependency tree!"
+            exit 1
+          fi
+          DIRECT_TREE="$(cargo tree --locked --target armv7-unknown-linux-gnueabi --no-default-features --features "${FEATURES}" --depth 1 --prefix none)"
+          if echo "${DIRECT_TREE}" | grep -E '^open v'; then
+            echo "::error::Direct dependency on desktop crate 'open' found in webOS build!"
+            exit 1
+          fi
+          echo "Dependency tree clean: no forbidden desktop crates."
+
+      - name: Build webOS release binary
+        env:
+          WEBOS_SDK_DIR: ${{ runner.temp }}/webos-sdk
+        run: |
+          set -euo pipefail
+          source packaging/webos/webos-env.sh
+          if [ "${{ inputs.profile }}" = "webos,webos-milkdrop" ]; then
+            cargo build --locked --target armv7-unknown-linux-gnueabi --no-default-features --features webos,webos-milkdrop --release
+          else
+            cargo build --locked --target armv7-unknown-linux-gnueabi --no-default-features --features webos --release
+          fi
+
+      - name: Verify ELF ABI, GLIBC <= 2.12, DT_NEEDED and UND symbols
+        env:
+          WEBOS_SDK_DIR: ${{ runner.temp }}/webos-sdk
+        run: |
+          set -euo pipefail
+          source packaging/webos/webos-env.sh
+          mkdir -p dist
+          python3 packaging/webos/verify-binary.py \
+            --binary target/armv7-unknown-linux-gnueabi/release/spotifast \
+            --sysroot "${WEBOS_SYSROOT:?WEBOS_SYSROOT must be set by webos-env.sh}" \
+            --json-out dist/webos-binary-metrics.json
+
+      - name: Run ARMv7 QEMU runtime smoke tests (EGL 1.4, SDL failure, SIGSEGV survival)
+        env:
+          WEBOS_SDK_DIR: ${{ runner.temp }}/webos-sdk
+        run: |
+          set -euo pipefail
+          source packaging/webos/webos-env.sh
+          QEMU_SYSROOT=/usr/arm-linux-gnueabi bash packaging/webos/smoke-test-qemu.sh target/armv7-unknown-linux-gnueabi/release/spotifast
+
+      - name: Run ARMv7 QEMU 1.5x-constrained TV 80 FPS Benchmark (Cortex-A9, 682 MiB RAM, 66% 1-core CPU)
+        env:
+          WEBOS_SDK_DIR: ${{ runner.temp }}/webos-sdk
+          SPOTIFAST_VRAM_BUDGET_MB: "21"
+        run: |
+          set -euo pipefail
+          source packaging/webos/webos-env.sh
+          mkdir -p dist
+          BENCH_BIN="$(cargo test --locked --target armv7-unknown-linux-gnueabi --no-default-features --features webos --release --lib --no-run --message-format=json             | python3 -c "import sys, json; exes = [json.loads(l).get('executable') for l in sys.stdin if l.strip().startswith('{')]; print([e for e in exes if e][-1])")"
+          echo "Compiled ARMv7 benchmark binary: ${BENCH_BIN}"
+
           echo "=== PASS 1: ARMv7 QEMU Cortex-A9 (1 core, 682 MiB VA cap = 1.5x stricter RAM, 21 MiB VRAM) ===" | tee dist/qemu-tv-bench.txt
           /usr/bin/time -v taskset -c 0             qemu-arm -cpu cortex-a9 -R 682M -L /usr/arm-linux-gnueabi             "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture             2>&1 | tee -a dist/qemu-tv-bench.txt
 
