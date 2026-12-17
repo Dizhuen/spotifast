@@ -1736,7 +1736,11 @@ impl Sink for EngineAudioSink {
             self.bridge
                 .discarded_packets
                 .fetch_add(1, Ordering::Relaxed);
-            if let Ok(samples) = packet.samples() {
+            if super::audio::is_crossfade_capturing_or_ready() {
+                // During crossfade handoff, yield only 4 ms so Track B starts mixing
+                // immediately once Tokio delivers PlayerEvent::TrackChanged.
+                std::thread::sleep(Duration::from_millis(4));
+            } else if let Ok(samples) = packet.samples() {
                 let frames = samples.len() / 2;
                 if frames > 0 {
                     std::thread::sleep(
@@ -2370,6 +2374,17 @@ fn process_player_event(
             }
         }
         PlayerEvent::TrackChanged { audio_item } => {
+            super::log_server::push_log(
+                "INFO",
+                &format!(
+                    "[PLAYER] TrackChanged: \"{}\" (uri={}, dur={}ms, ring={}ms, cf={})",
+                    audio_item.name,
+                    audio_item.uri,
+                    audio_item.duration_ms,
+                    super::audio::current_ring_buffered_ms(),
+                    super::audio::crossfade_status_label(),
+                ),
+            );
             ctx.sink_bridge.track_changed();
             let already_promoted = gapless.is_promoted_uri(&audio_item.uri);
             let transition = gapless.on_track_changed(&audio_item.uri);
@@ -2380,17 +2395,41 @@ fn process_player_event(
             }
             None
         }
-        PlayerEvent::Playing { .. } => {
+        PlayerEvent::Playing { position_ms, .. } => {
+            super::log_server::push_log(
+                "INFO",
+                &format!(
+                    "[PLAYER] Playing (pos={position_ms}ms, ring={}ms, cf={})",
+                    super::audio::current_ring_buffered_ms(),
+                    super::audio::crossfade_status_label(),
+                ),
+            );
             if ctx.sink_bridge.waiting_for_track() {
                 ctx.sink_bridge.on_playing();
             }
             None
         }
-        PlayerEvent::Seeked { .. } => {
+        PlayerEvent::Seeked { position_ms, .. } => {
+            super::log_server::push_log(
+                "INFO",
+                &format!(
+                    "[PLAYER] Seeked (pos={position_ms}ms, ring={}ms, cf={})",
+                    super::audio::current_ring_buffered_ms(),
+                    super::audio::crossfade_status_label(),
+                ),
+            );
             ctx.sink_bridge.track_changed();
             None
         }
         PlayerEvent::Stopped { .. } => {
+            super::log_server::push_log(
+                "INFO",
+                &format!(
+                    "[PLAYER] Stopped (ring={}ms, cf={})",
+                    super::audio::current_ring_buffered_ms(),
+                    super::audio::crossfade_status_label(),
+                ),
+            );
             ctx.sink_bridge.stopped();
             None
         }

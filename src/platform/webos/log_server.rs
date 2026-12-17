@@ -27,9 +27,9 @@ fn server_port() -> u16 {
         .unwrap_or(LOG_SERVER_PORT)
 }
 
-const MAX_LOG_LINES: usize = 1000;
+const MAX_LOG_LINES: usize = 4000;
 const DISK_LOG_CHANNEL_CAP: usize = 512;
-const DISK_LOG_MAX_BYTES: u64 = 512 * 1024;
+const DISK_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const DISK_LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 
 struct LogState {

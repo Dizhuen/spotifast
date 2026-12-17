@@ -60,7 +60,7 @@ pub fn is_visualizer_active() -> bool {
 }
 
 /// Default SPSC ring capacity in `i16` samples (`65_536` = 128 KB ≈ 682 ms at 48 kHz stereo).
-pub const DEFAULT_RING_CAPACITY: usize = 262_144;
+pub const DEFAULT_RING_CAPACITY: usize = 524_288;
 
 /// Target queue-ahead duration matching upstream `src/sink.rs` (`QUEUE_AHEAD = 200ms`).
 pub const QUEUE_AHEAD_MS: u64 = 200;
@@ -116,10 +116,20 @@ pub const TRACK_TRANSITION_FADE_IN_MS: u32 = 450;
 pub use super::crossfade::{
     CROSSFADE_CUSHION_MS, CrossfadeCurve, DEFAULT_CROSSFADE_MS, MAX_CROSSFADE_MS,
     arm_crossfade_handoff, begin_crossfade_capture, cancel_crossfade, crossfade_curve,
-    crossfade_ms, crossfade_progress, crossfade_smart_silence, has_captured_crossfade_tail,
-    is_crossfade_active, is_crossfade_capturing_or_ready, is_crossfade_tail_ready,
-    set_crossfade_curve, set_crossfade_ms, set_crossfade_smart_silence,
+    crossfade_ms, crossfade_progress, crossfade_smart_silence, crossfade_status_label,
+    has_captured_crossfade_tail, is_crossfade_active, is_crossfade_capturing_or_ready,
+    is_crossfade_tail_ready, set_crossfade_curve, set_crossfade_ms, set_crossfade_smart_silence,
 };
+
+/// Lock-free snapshot of the current audio ring fill level in milliseconds (for diagnostics/FPS log).
+static LAST_RING_BUFFERED_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the most recently observed audio ring buffer fill level in milliseconds.
+#[must_use]
+#[inline]
+pub fn current_ring_buffered_ms() -> u32 {
+    LAST_RING_BUFFERED_MS.load(Ordering::Relaxed)
+}
 use super::crossfade::{CaptureStep, CrossfadeEngine};
 
 /// Global lock-free sleep peak ceiling in fixed-point `0..=GAIN_SCALE` (`0` = disabled).
@@ -1150,6 +1160,8 @@ impl AudioRingBuffer {
             self.inner
                 .written_frames
                 .fetch_add(frames as u64, Ordering::Relaxed);
+            let new_used = w.wrapping_add(to_write).wrapping_sub(r);
+            LAST_RING_BUFFERED_MS.store((new_used / 96) as u32, Ordering::Relaxed);
         }
 
         to_write
@@ -1207,6 +1219,8 @@ impl AudioRingBuffer {
             self.inner
                 .played_frames
                 .fetch_add(frames as u64, Ordering::Relaxed);
+            let remaining = avail.saturating_sub(to_read);
+            LAST_RING_BUFFERED_MS.store((remaining / 96) as u32, Ordering::Relaxed);
         }
 
         if to_read < out.len() {
@@ -3121,11 +3135,14 @@ impl Sink for WebOsAudioSink {
                 }
                 CaptureStep::AbsorbedIntoTail { should_yield } => {
                     if should_yield && !self.output.headless {
-                        std::thread::sleep(Duration::from_millis(2));
+                        std::thread::sleep(Duration::from_millis(3));
                     }
                     return Ok(());
                 }
-                CaptureStep::CushionSlice { cushion_len } => {
+                CaptureStep::CushionSlice {
+                    cushion_len,
+                    should_yield,
+                } => {
                     let mut cushion_buf = std::mem::take(&mut self.output.scratch_f32);
                     self.apply_volume_and_sleep(&mut cushion_buf[..cushion_len], vol, out_rate);
                     if let Some(tap) = &self.output.tap
@@ -3150,6 +3167,9 @@ impl Sink for WebOsAudioSink {
                     self.output.scratch_f32 = cushion_buf;
                     if !self.output.scratch_i16.is_empty() {
                         self.output.ring().push_s16(&self.output.scratch_i16);
+                    }
+                    if should_yield && !self.output.headless {
+                        std::thread::sleep(Duration::from_millis(3));
                     }
                     return Ok(());
                 }
@@ -3487,7 +3507,7 @@ mod tests {
 
         // Capture outgoing constant +0.5 signal into crossfade tail.
         begin_crossfade_capture();
-        let out_pkt = AudioPacket::Samples(vec![0.5_f64; 44_100 * 2 * 2]);
+        let out_pkt = AudioPacket::Samples(vec![0.5_f64; 44_100 * 2 * 4]);
         sink.write(out_pkt, &mut conv).unwrap();
         assert!(is_crossfade_tail_ready());
 

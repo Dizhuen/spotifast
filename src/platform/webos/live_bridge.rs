@@ -1674,7 +1674,7 @@ fn run_live_worker(
 
     while !shutdown.load(Ordering::SeqCst) {
         let poll_ms = if crossfade_capture_state.is_some() || crossfade_handoff_pending.is_some() {
-            20
+            40
         } else {
             200
         };
@@ -1799,8 +1799,9 @@ fn run_live_worker(
                         None
                     };
 
-                    let in_crossfade_transition =
-                        crossfade_capture_state.is_some() || crossfade_handoff_pending.is_some();
+                    // Never freeze UI snapshot updates during capture (Track A is still playing
+                    // live!). Only hold transient position flicker during the brief handoff.
+                    let in_crossfade_transition = crossfade_handoff_pending.is_some();
                     let crossfade_busy =
                         in_crossfade_transition || super::audio::is_crossfade_active();
                     let raw_queue_updated = st.queue_sequence != last_synced_queue_seq
@@ -2123,7 +2124,7 @@ fn run_live_worker(
                     if let Some((ref old_uri, issued_at)) = crossfade_handoff_pending {
                         let switched = st.track_uri.as_deref() != Some(old_uri.as_str());
                         let repeated_restart = effective_repeat == RepeatMode::Track && pos < 2_500;
-                        let handoff_timed_out = issued_at.elapsed() >= Duration::from_millis(2_000);
+                        let handoff_timed_out = issued_at.elapsed() >= Duration::from_millis(5_000);
                         if switched || repeated_restart || handoff_timed_out {
                             crossfade_handoff_pending = None;
                             // Clear completed URI on Repeat-One restart so subsequent loops
@@ -2131,8 +2132,17 @@ fn run_live_worker(
                             if repeated_restart {
                                 crossfade_completed_uri = None;
                             } else if !switched && handoff_timed_out {
-                                // Handoff stalled: reopen the write-gate and clear crossfade
+                                // Handoff stalled (>5s): reopen the write-gate and clear crossfade
                                 // state so audio never deadlocks or suppresses Stopped events.
+                                super::log_server::push_log(
+                                    "WARN",
+                                    &format!(
+                                        "[XFADE] Handoff timed out after {}ms (old_uri={}, ring={}ms) — aborting",
+                                        issued_at.elapsed().as_millis(),
+                                        old_uri,
+                                        super::audio::current_ring_buffered_ms(),
+                                    ),
+                                );
                                 if let Some(ref eng_ref) = local_engine {
                                     eng_ref.abort_crossfade_handoff();
                                 } else {
@@ -2168,6 +2178,21 @@ fn run_live_worker(
                                     if tail_ready || super::audio::has_captured_crossfade_tail() {
                                         crossfade_handoff_pending =
                                             Some((uri.clone(), Instant::now()));
+                                        super::log_server::push_log(
+                                            "INFO",
+                                            &format!(
+                                                "[XFADE] Dispatching {} (tail_ready={}, timed_out={}, elapsed={}ms, ring={}ms)",
+                                                if effective_repeat == RepeatMode::Track {
+                                                    "CrossfadeRepeatRestart"
+                                                } else {
+                                                    "CrossfadeNext"
+                                                },
+                                                tail_ready,
+                                                timed_out,
+                                                started_at.elapsed().as_millis(),
+                                                super::audio::current_ring_buffered_ms(),
+                                            ),
+                                        );
                                         if let Some(ref mut eng_mut) = local_engine {
                                             let cmd = if effective_repeat == RepeatMode::Track {
                                                 PlaybackCommand::CrossfadeRepeatRestart
@@ -2195,6 +2220,16 @@ fn run_live_worker(
                                             && g.queue_index + 1 < g.queue_tracks.len())
                                 };
                                 if has_next {
+                                    super::log_server::push_log(
+                                        "INFO",
+                                        &format!(
+                                            "[XFADE] Trigger capture: uri={uri}, pos={pos}ms/{}ms (rem={rem_ms}ms), cf={cf_ms}ms, curve={:?}, smart_silence={}, ring={}ms",
+                                            st.duration_ms,
+                                            super::audio::crossfade_curve(),
+                                            super::audio::crossfade_smart_silence(),
+                                            super::audio::current_ring_buffered_ms(),
+                                        ),
+                                    );
                                     super::audio::begin_crossfade_capture();
                                     crossfade_capture_state = Some((uri.clone(), Instant::now()));
                                 }

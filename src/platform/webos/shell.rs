@@ -137,6 +137,141 @@ pub enum AudioLifecycleHookEvent {
 pub type AudioLifecycleHook = Arc<dyn Fn(AudioLifecycleHookEvent) + Send + Sync>;
 
 /// Forwards audio-related [`LifecycleAction`]s to an optional [`AudioLifecycleHook`].
+/// Per-second frame rate and frame-time accumulator logged as `[FPS]` every second.
+struct PerSecondFpsLogger {
+    window_start: Instant,
+    frames: u32,
+    idle_skips: u32,
+    total_ms: f32,
+    max_ms: f32,
+    cpu_ms: f32,
+    gpu_ms: f32,
+}
+
+impl PerSecondFpsLogger {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            frames: 0,
+            idle_skips: 0,
+            total_ms: 0.0,
+            max_ms: 0.0,
+            cpu_ms: 0.0,
+            gpu_ms: 0.0,
+        }
+    }
+
+    fn record_frame(&mut self, total_ms: f32, cpu_ms: f32, gpu_ms: f32) {
+        self.frames = self.frames.saturating_add(1);
+        self.total_ms += total_ms;
+        if total_ms > self.max_ms {
+            self.max_ms = total_ms;
+        }
+        self.cpu_ms += cpu_ms;
+        self.gpu_ms += gpu_ms;
+    }
+
+    fn record_idle_skip(&mut self) {
+        self.idle_skips = self.idle_skips.saturating_add(1);
+    }
+
+    fn maybe_flush(&mut self, now: Instant, page: crate::platform::webos::tv_ui::TvPage) {
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let secs = elapsed.as_secs_f32().max(0.001);
+        let avg_fps = self.frames as f32 / secs;
+        let (avg_ms, avg_cpu, avg_gpu) = if self.frames > 0 {
+            let n = self.frames as f32;
+            (self.total_ms / n, self.cpu_ms / n, self.gpu_ms / n)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let ring_ms = crate::platform::webos::audio::current_ring_buffered_ms();
+        let cf_state = crate::platform::webos::audio::crossfade_status_label();
+        log_server::push_log(
+            "INFO",
+            &format!(
+                "[FPS] avg={avg_fps:.1} frames={} idle={} frame={avg_ms:.1}ms(max={:.1}ms) cpu={avg_cpu:.1}ms gpu={avg_gpu:.1}ms page={page:?} ring={ring_ms}ms cf={cf_state}",
+                self.frames, self.idle_skips, self.max_ms
+            ),
+        );
+        self.window_start = now;
+        self.frames = 0;
+        self.idle_skips = 0;
+        self.total_ms = 0.0;
+        self.max_ms = 0.0;
+        self.cpu_ms = 0.0;
+        self.gpu_ms = 0.0;
+    }
+}
+
+fn summarize_live_command(cmd: &LiveCommand) -> Option<String> {
+    let summary = match cmd {
+        LiveCommand::RequestCover(_) | LiveCommand::RequestCoverHighRes(_) => return None,
+        LiveCommand::RefreshAll { display_name, .. } => {
+            format!("RefreshAll(user={:?})", display_name)
+        }
+        LiveCommand::LoadLibrarySection(sec) => format!("LoadLibrarySection({sec:?})"),
+        LiveCommand::OpenLikedSongs => "OpenLikedSongs".to_string(),
+        LiveCommand::OpenPlaylist { title, .. } => format!("OpenPlaylist("{title}")"),
+        LiveCommand::OpenAlbum { title, .. } => format!("OpenAlbum("{title}")"),
+        LiveCommand::OpenArtist { name, .. } => format!("OpenArtist("{name}")"),
+        LiveCommand::LoadMoreLikedSongs => "LoadMoreLikedSongs".to_string(),
+        LiveCommand::PlayTracks {
+            uris,
+            start_index,
+            track,
+            shuffle,
+            pick_random_first,
+            ..
+        } => format!(
+            "PlayTracks("{}" — "{}", idx={start_index}/{}, shuffle={shuffle}, rand={pick_random_first})",
+            track.title,
+            track.artist,
+            uris.len()
+        ),
+        LiveCommand::JumpToQueueIndex(idx) => format!("JumpToQueueIndex({idx})"),
+        LiveCommand::Play => "Play".to_string(),
+        LiveCommand::Pause => "Pause".to_string(),
+        LiveCommand::TogglePlayPause => "TogglePlayPause".to_string(),
+        LiveCommand::NextTrack => "NextTrack".to_string(),
+        LiveCommand::PrevTrack => "PrevTrack".to_string(),
+        LiveCommand::SeekRelativeMs(delta) => format!("SeekRelativeMs({delta}ms)"),
+        LiveCommand::SeekToMs(pos) => format!("SeekToMs({pos}ms)"),
+        LiveCommand::SetShuffle(on) => format!("SetShuffle({on})"),
+        LiveCommand::SetRepeat(mode) => format!("SetRepeat({mode:?})"),
+        LiveCommand::SetCrossfadeMs(ms) => format!("SetCrossfadeMs({ms}ms)"),
+        LiveCommand::SetCrossfadeCurve(curve) => format!("SetCrossfadeCurve({curve:?})"),
+        LiveCommand::SetCrossfadeSmartSilence(on) => format!("SetCrossfadeSmartSilence({on})"),
+        LiveCommand::ToggleSaveActiveContext => "ToggleSaveActiveContext".to_string(),
+        LiveCommand::ToggleLikeTrack { uri, track } => {
+            let name = track.as_ref().map(|t| t.title.as_str()).unwrap_or(uri.as_str());
+            format!("ToggleLikeTrack("{name}")")
+        }
+        LiveCommand::FetchLyrics { title, artist, .. } => {
+            format!("FetchLyrics("{title}" — "{artist}")")
+        }
+        LiveCommand::Search { query } => format!("Search("{query}")"),
+        LiveCommand::ClearSearch => "ClearSearch".to_string(),
+        LiveCommand::UpdateEq(eq) => format!("UpdateEq(on={}, preamp={:.1}dB, mono={})", eq.on, eq.preamp_db, eq.mono),
+        LiveCommand::UpdateSleep(s) => format!("UpdateSleep(timer={}m, screen_off={}, power_off={}, peak_limit={})", s.timer_minutes, s.screen_off, s.power_off_tv, s.peak_limit_on),
+        LiveCommand::PauseForBackground => "PauseForBackground".to_string(),
+        LiveCommand::ResumeFromForeground => "ResumeFromForeground".to_string(),
+        LiveCommand::ReleaseAudioFocus => "ReleaseAudioFocus".to_string(),
+        LiveCommand::ClearAudioCache => "ClearAudioCache".to_string(),
+        LiveCommand::ClearArtworkCache => "ClearArtworkCache".to_string(),
+        LiveCommand::ClearPlayHistory => "ClearPlayHistory".to_string(),
+        LiveCommand::RefreshStorageUsage => "RefreshStorageUsage".to_string(),
+        LiveCommand::SetAudioCacheQuotaMb(mb) => format!("SetAudioCacheQuotaMb({mb}MB)"),
+        LiveCommand::SetLocalFilesFolder(dir) => format!("SetLocalFilesFolder({dir:?})"),
+        LiveCommand::RescanLocalFiles => "RescanLocalFiles".to_string(),
+        LiveCommand::ClearSession => "ClearSession".to_string(),
+    };
+    Some(summary)
+}
+
 pub fn forward_audio_lifecycle_actions(
     actions: &[LifecycleAction],
     hook: Option<&AudioLifecycleHook>,
@@ -477,7 +612,9 @@ fn run_webos_inner(
     let mut events_buf: Vec<egui::Event> = Vec::new();
     let mut ev = SdlEvent { padding: [0u8; 64] };
     let mut last_telemetry_publish = Instant::now();
+    let mut fps_logger = PerSecondFpsLogger::new(last_telemetry_publish);
     let mut tv_ui = TvUiState::from_env();
+    let mut last_logged_page = tv_ui.page;
     tv_ui.load_saved_eq();
     tv_ui.load_saved_sleep();
     let gl_debug = std::env::var("SPOTIFAST_GL_DEBUG").as_deref() == Ok("1");
@@ -738,10 +875,20 @@ fn run_webos_inner(
                         if let Some(action) = mapped {
                             if is_blue {
                                 if blue_dispatch {
+                                    log_server::push_log(
+                                        "INFO",
+                                        &format!("[INPUT] {action:?} (page={:?})", tv_ui.page),
+                                    );
                                     tv_ui.handle_action_with_repeat(action, false);
                                     got_input_or_wake = true;
                                 }
                             } else if pressed {
+                                if key.repeat == 0 {
+                                    log_server::push_log(
+                                        "INFO",
+                                        &format!("[INPUT] {action:?} (page={:?})", tv_ui.page),
+                                    );
+                                }
                                 tv_ui.handle_action_with_repeat(action, key.repeat != 0);
                                 got_input_or_wake = true;
                             }
@@ -928,6 +1075,8 @@ fn run_webos_inner(
         }
         if !pacer.should_render_now(render_now, in_bg, got_input_or_wake) {
             telemetry.record_idle_wakeup_skipped();
+            fps_logger.record_idle_skip();
+            fps_logger.maybe_flush(render_now, tv_ui.page);
             if last_telemetry_publish.elapsed() >= Duration::from_secs(1) {
                 if cpu_telemetry_enabled {
                     telemetry.sample_process_cpu(render_now);
@@ -1062,8 +1211,18 @@ fn run_webos_inner(
             render_tv_ui(ui, &palette, &showcase_info, &mut tv_ui);
         });
         IN_UI_RUN.with(|flag| flag.set(false));
+        if tv_ui.page != last_logged_page {
+            log_server::push_log(
+                "INFO",
+                &format!("[UI] Page: {:?} -> {:?}", last_logged_page, tv_ui.page),
+            );
+            last_logged_page = tv_ui.page;
+        }
         if let Some(ref bridge) = live_bridge {
             for cmd in tv_ui.pending_live_commands.drain(..) {
+                if let Some(summary) = summarize_live_command(&cmd) {
+                    log_server::push_log("INFO", &format!("[ACTION] {summary}"));
+                }
                 bridge.send(cmd);
             }
         } else {
@@ -1074,12 +1233,16 @@ fn run_webos_inner(
         {
             match cmd {
                 TvAuthCommand::SignOut => {
+                    log_server::push_log("INFO", "[ACTION] Auth::SignOut");
                     auth.sign_out();
                     if let Some(ref bridge) = live_bridge {
                         bridge.send(LiveCommand::ClearSession);
                     }
                 }
-                TvAuthCommand::CancelSignIn => auth.cancel_sign_in(),
+                TvAuthCommand::CancelSignIn => {
+                    log_server::push_log("INFO", "[ACTION] Auth::CancelSignIn");
+                    auth.cancel_sign_in();
+                }
             }
         }
         let repaint_delay = full_output
@@ -1238,6 +1401,8 @@ fn run_webos_inner(
             vertices,
             triangles: effective_triangles,
         });
+        fps_logger.record_frame(frame_total_ms, egui_cpu_ms, gpu_swap_ms);
+        fps_logger.maybe_flush(frame_end, tv_ui.page);
         if frame_idx <= 5 || last_telemetry_publish.elapsed() >= Duration::from_secs(1) {
             if cpu_telemetry_enabled || frame_idx <= 3 {
                 telemetry.sample_process_cpu(frame_end);

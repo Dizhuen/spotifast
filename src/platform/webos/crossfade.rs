@@ -26,7 +26,7 @@ pub const MAX_CROSSFADE_MS: u32 = 12_000;
 
 /// Live ring-buffer cushion in milliseconds maintained before capturing the outgoing tail,
 /// bridging `librespot` track-switch and CDN/Vorbis decode startup latency.
-pub const CROSSFADE_CUSHION_MS: u32 = 1_000;
+pub const CROSSFADE_CUSHION_MS: u32 = 3_000;
 
 /// Minimum captured tail duration in milliseconds required to perform a partial-tail crossfade
 /// if the outgoing track ends or capture times out early.
@@ -366,31 +366,76 @@ pub fn crossfade_progress() -> f32 {
     (CROSSFADE_PROGRESS_PER_MILLE.load(Ordering::Relaxed) as f32 / 1_000.0).clamp(0.0, 1.0)
 }
 
+/// Compact diagnostic status string for per-second FPS/telemetry logging.
+#[must_use]
+pub fn crossfade_status_label() -> String {
+    match CROSSFADE_PHASE.load(Ordering::Relaxed) {
+        PHASE_IDLE => "idle".to_string(),
+        PHASE_CAPTURING => "capturing".to_string(),
+        PHASE_TAIL_READY => "tail_ready".to_string(),
+        PHASE_HANDOFF_ARMED => "handoff".to_string(),
+        PHASE_MIXING => {
+            let pct = (CROSSFADE_PROGRESS_PER_MILLE.load(Ordering::Relaxed) / 10).min(100);
+            format!("mixing({pct}%)")
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
 /// Arms crossfade handoff right when the incoming track takes over so `start()` or the first
 /// incoming `write()` begins blending against the captured outgoing tail.
 pub fn arm_crossfade_handoff() {
     // Only arm if we are in Capturing or TailReady (do not clobber Idle or an already-active mix).
-    let _ = CROSSFADE_PHASE.compare_exchange(
-        PHASE_TAIL_READY,
-        PHASE_HANDOFF_ARMED,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
-    let _ = CROSSFADE_PHASE.compare_exchange(
-        PHASE_CAPTURING,
-        PHASE_HANDOFF_ARMED,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
+    let armed_from_ready = CROSSFADE_PHASE
+        .compare_exchange(
+            PHASE_TAIL_READY,
+            PHASE_HANDOFF_ARMED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok();
+    let armed_from_cap = !armed_from_ready
+        && CROSSFADE_PHASE
+            .compare_exchange(
+                PHASE_CAPTURING,
+                PHASE_HANDOFF_ARMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+    if armed_from_ready || armed_from_cap {
+        super::log_server::push_log(
+            "INFO",
+            &format!(
+                "[XFADE] Handoff armed (from={}, tail_samples={}, ring={}ms)",
+                if armed_from_ready {
+                    "tail_ready"
+                } else {
+                    "capturing"
+                },
+                CROSSFADE_TAIL_CAPTURED_SAMPLES.load(Ordering::Relaxed),
+                super::audio::current_ring_buffered_ms(),
+            ),
+        );
+    }
 }
 
 /// Cancels any active, capturing, or armed crossfade (used on manual seek/pause/stop/skip).
 pub fn cancel_crossfade() {
+    let prev = CROSSFADE_PHASE.swap(PHASE_IDLE, Ordering::AcqRel);
     let seq = CROSSFADE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     CROSSFADE_CANCEL_SEQ.store(seq, Ordering::Release);
-    CROSSFADE_PHASE.store(PHASE_IDLE, Ordering::Release);
     CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
     CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
+    if prev != PHASE_IDLE {
+        super::log_server::push_log(
+            "INFO",
+            &format!(
+                "[XFADE] Cancelled (prev_phase={prev}, ring={}ms)",
+                super::audio::current_ring_buffered_ms()
+            ),
+        );
+    }
 }
 
 /// Result of feeding a pre-volume, post-EQ/Limiter/Resampler stereo packet into the crossfade
@@ -402,10 +447,14 @@ pub enum CaptureStep {
     /// Packet is part of the live cushion (first `cushion_len` interleaved samples must be
     /// played normally through volume/sleep/ring); any remaining samples were already captured
     /// into the outgoing tail.
-    CushionSlice { cushion_len: usize },
+    CushionSlice {
+        cushion_len: usize,
+        /// Yield briefly (`3 ms`) every few packets so cushion fill never starves TV UI.
+        should_yield: bool,
+    },
     /// Entire packet was absorbed into the outgoing tail (do not push to live ring).
     AbsorbedIntoTail {
-        /// Whether caller should yield briefly (`2 ms`) to pace CPU decode burst.
+        /// Whether caller should yield briefly (`3 ms`) to pace CPU decode burst.
         should_yield: bool,
     },
     /// Tail is already full and waiting for Track B handoff — drop packet before DSP.
@@ -431,6 +480,9 @@ pub struct CrossfadeEngine {
     leading_silence_skipped_frames: usize,
     max_leading_silence_frames: usize,
     underruns_at_handoff: u64,
+    capture_started_at: Option<std::time::Instant>,
+    mix_started_at: Option<std::time::Instant>,
+    cushion_logged: bool,
 }
 
 impl Default for CrossfadeEngine {
@@ -459,6 +511,9 @@ impl CrossfadeEngine {
             leading_silence_skipped_frames: 0,
             max_leading_silence_frames: 0,
             underruns_at_handoff: 0,
+            capture_started_at: None,
+            mix_started_at: None,
+            cushion_logged: false,
         }
     }
 
@@ -651,11 +706,15 @@ impl CrossfadeEngine {
             return false;
         }
 
-        // If the live cushion completely underran to silence while waiting for Track B over
-        // slow Wi-Fi, do NOT resurrect Track A's tail out of dead air.
-        if self.waiting_handoff && current_underruns > self.underruns_at_handoff {
-            self.clear();
-            return false;
+        let underrun_delta = current_underruns.saturating_sub(self.underruns_at_handoff);
+        if underrun_delta > 0 {
+            super::log_server::push_log(
+                "WARN",
+                &format!(
+                    "[XFADE] Mixing after {underrun_delta} underrun callbacks during slow load (ring={}ms)",
+                    super::audio::current_ring_buffered_ms()
+                ),
+            );
         }
 
         if self.smart_silence_active {
@@ -679,7 +738,18 @@ impl CrossfadeEngine {
         self.max_leading_silence_frames = ((output_sample_rate.max(8_000) as usize)
             * MAX_LEADING_SILENCE_SKIP_MS as usize)
             / 1_000;
+        self.mix_started_at = Some(std::time::Instant::now());
         CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
+        let dur_ms = (total_frames as u64 * 1_000) / output_sample_rate.max(8_000) as u64;
+        super::log_server::push_log(
+            "INFO",
+            &format!(
+                "[XFADE] Mixing started: frames={total_frames} ({dur_ms}ms), curve={:?}, smart_silence={}, ring={}ms",
+                self.active_curve,
+                self.smart_silence_active,
+                super::audio::current_ring_buffered_ms(),
+            ),
+        );
         true
     }
 
@@ -733,8 +803,17 @@ impl CrossfadeEngine {
         self.mix_total_frames = 0;
         self.smart_silence_active = crossfade_smart_silence();
         self.underruns_at_handoff = current_underruns;
+        self.capture_started_at = Some(std::time::Instant::now());
+        self.cushion_logged = false;
 
         CROSSFADE_TAIL_SAMPLE_RATE.store(self.tail_sample_rate, Ordering::Release);
+        super::log_server::push_log(
+            "INFO",
+            &format!(
+                "[XFADE] Capture armed: cf={}ms, target_samples={}, needed_cushion_samples={} (ring_buf={}), rate={}",
+                cf_ms, target_samples, needed_cushion, ring_buffered_samples, out_rate
+            ),
+        );
         CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
         CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
     }
@@ -785,13 +864,40 @@ impl CrossfadeEngine {
                 Ordering::Release,
             );
 
+            if !self.cushion_logged {
+                self.cushion_logged = true;
+                let elapsed_ms = self
+                    .capture_started_at
+                    .map(|t| t.elapsed().as_millis())
+                    .unwrap_or(0);
+                super::log_server::push_log(
+                    "INFO",
+                    &format!(
+                        "[XFADE] Cushion filled in {elapsed_ms}ms (ring={}ms)",
+                        super::audio::current_ring_buffered_ms()
+                    ),
+                );
+            }
             if self.tail.len() >= self.target_samples {
+                let raw_samples = self.tail.len();
                 if self.smart_silence_active {
                     self.trim_tail_silence();
                 }
+                let final_samples = self.tail.len();
                 self.capturing = false;
                 self.waiting_handoff = true;
                 self.underruns_at_handoff = current_underruns;
+                let elapsed_ms = self
+                    .capture_started_at
+                    .map(|t| t.elapsed().as_millis())
+                    .unwrap_or(0);
+                super::log_server::push_log(
+                    "INFO",
+                    &format!(
+                        "[XFADE] Tail ready in {elapsed_ms}ms: raw={raw_samples} trimmed={final_samples} samples, ring={}ms",
+                        super::audio::current_ring_buffered_ms()
+                    ),
+                );
                 // Only transition CAPTURING -> TAIL_READY so a concurrent cancel_crossfade()
                 // setting PHASE_IDLE can never be resurrected.
                 let _ = CROSSFADE_PHASE.compare_exchange(
@@ -803,13 +909,19 @@ impl CrossfadeEngine {
             }
         }
 
+        self.capture_packets = self.capture_packets.wrapping_add(1);
+        // Yield 3 ms every 3 packets (<= 8 s crossfade) or every 4 packets (> 8 s) so
+        // dual-core Cortex-A9 keeps UI/Wayland/SDL2 completely fluid while finishing capture
+        // well inside the 3000 ms live ring cushion.
+        let yield_stride = if crossfade_ms() > 8_000 { 4 } else { 3 };
+        let should_yield = self.capturing && self.capture_packets.is_multiple_of(yield_stride);
         if cushion_len > 0 {
-            CaptureStep::CushionSlice { cushion_len }
-        } else {
-            self.capture_packets = self.capture_packets.wrapping_add(1);
-            CaptureStep::AbsorbedIntoTail {
-                should_yield: self.capturing && (self.capture_packets & 3) == 0,
+            CaptureStep::CushionSlice {
+                cushion_len,
+                should_yield,
             }
+        } else {
+            CaptureStep::AbsorbedIntoTail { should_yield }
         }
     }
 
@@ -906,6 +1018,19 @@ impl CrossfadeEngine {
         if self.mix_pos_frames >= total_frames {
             self.mixing = false;
             self.tail.clear();
+            let elapsed_ms = self
+                .mix_started_at
+                .take()
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or(0);
+            super::log_server::push_log(
+                "INFO",
+                &format!(
+                    "[XFADE] Mixing completed in {elapsed_ms}ms (frames={total_frames}, skipped_silence_frames={}, ring={}ms)",
+                    self.leading_silence_skipped_frames,
+                    super::audio::current_ring_buffered_ms(),
+                ),
+            );
             let cf_ms = crossfade_ms();
             if cf_ms == 0 {
                 self.tail.shrink_to(0);
