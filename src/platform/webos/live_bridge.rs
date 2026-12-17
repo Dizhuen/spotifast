@@ -1003,9 +1003,7 @@ pub fn load_persisted_playback_session(config_dir: &Path) -> Option<PersistedPla
     let path = config_dir.join("webos_session.json");
     let raw = std::fs::read_to_string(path).ok()?;
     let sess: PersistedPlaybackSession = serde_json::from_str(&raw).ok()?;
-    if sess.now_playing.is_none() {
-        return None;
-    }
+    sess.now_playing.as_ref()?;
     Some(sess)
 }
 

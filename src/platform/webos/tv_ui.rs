@@ -535,6 +535,7 @@ pub struct TvUiState {
     pub lyrics_line_shown: Option<Option<usize>>,
     pub lyrics_manual_line_shown: Option<usize>,
     pub lyrics_unsynced_scroll_y: f32,
+    pub lyrics_animating: bool,
     pub lyrics_unsynced_content_h: f32,
     pub lyrics_unsynced_track_key: Option<String>,
     pub lyrics_sync_anchor_ms: u32,
@@ -646,6 +647,7 @@ impl Default for TvUiState {
             lyrics_line_shown: None,
             lyrics_manual_line_shown: None,
             lyrics_unsynced_scroll_y: 0.0,
+            lyrics_animating: false,
             lyrics_unsynced_content_h: 0.0,
             lyrics_unsynced_track_key: None,
             lyrics_sync_anchor_ms: 0,
@@ -1172,6 +1174,7 @@ impl TvUiState {
             || track_scroll_moving
             || queue_scroll_moving
             || droplet_animating
+            || self.lyrics_animating
             || self.input_active_tail_secs > 0.0
             || self.visualizer_open
             || self.press_pulse > 0.001
@@ -1204,6 +1207,9 @@ impl TvUiState {
             }
         }
 
+        if !self.player_open || !self.lyrics_open {
+            self.lyrics_animating = false;
+        }
         if self.input_active_tail_secs > 0.0 {
             self.input_active_tail_secs = (self.input_active_tail_secs - dt).max(0.0);
         }
@@ -7572,19 +7578,6 @@ fn lyrics_above_sung_line(viewport: f32, line_height: f32) -> f32 {
     (viewport * LYRICS_SUNG_LINE_AT - line_height / 2.0).max(0.0)
 }
 
-fn lyrics_show_sung_line(
-    ui: &egui::Ui,
-    line: Rect,
-    animation: Option<egui::style::ScrollAnimation>,
-) {
-    let above = lyrics_above_sung_line(ui.clip_rect().height(), line.height());
-    let target = Rect::from_min_max(Pos2::new(line.left(), line.top() - above), line.max);
-    match animation {
-        Some(animation) => ui.scroll_to_rect_animation(target, Some(egui::Align::Min), animation),
-        None => ui.scroll_to_rect(target, Some(egui::Align::Min)),
-    }
-}
-
 fn lyrics_room_after_sung_line(viewport: f32, line_height: f32, content_below: Option<f32>) -> f32 {
     content_below.map_or(0.0, |below| {
         (viewport - lyrics_above_sung_line(viewport, line_height) - line_height / 2.0 - below)
@@ -7899,15 +7892,15 @@ fn render_fullscreen_spotifast_lyrics(
             input.smooth_scroll_delta.y != 0.0
                 || (input.pointer.primary_down() && input.pointer.delta().y != 0.0)
         });
-    if state.lyrics_unsynced_track_key.as_deref() != Some(track_key.as_str()) {
+    let track_just_changed = state.lyrics_unsynced_track_key.as_deref() != Some(track_key.as_str());
+    if track_just_changed {
         state.lyrics_unsynced_track_key = Some(track_key.clone());
         state.lyrics_unsynced_scroll_y = 0.0;
         state.lyrics_unsynced_content_h = 0.0;
     }
 
+    let _ = prev_shown;
     let following = state.lyrics_following && !manual_scroll;
-    let follow = following && prev_shown != Some(active);
-    let animation = crate::motion::scroll(content.ctx(), LYRICS_SCROLL_SECONDS);
     let size = (content.available_width() * 0.046).clamp(28.0, 42.0);
     let quiet = Color32::WHITE.gamma_multiply(0.42);
     let active_white = Color32::WHITE;
@@ -7977,37 +7970,6 @@ fn render_fullscreen_spotifast_lyrics(
     }
     let mut seek_to_ms: Option<u32> = None;
 
-    // Byte-for-byte upstream Spotifast unsynced lyrics auto-scroll (upstream/src/ui/lyrics.rs:1130-1143):
-    // body_h = content_h - UNSYNCED_END_ROOM (60.0), y = body_h * fraction scrolled with Align::Center,
-    // which naturally produces the exact intro delay (while y < viewport.height()/2),
-    // exact linear reading speed (body_h / duration_ms), and exact end-stop.
-    let unsynced_auto = following && !synced && dur_ms > 0;
-    if unsynced_auto {
-        let body_h = (state.lyrics_unsynced_content_h - LYRICS_UNSYNCED_END_ROOM).max(0.0);
-        let max_scroll = (state.lyrics_unsynced_content_h - viewport.height()).max(0.0);
-        let fraction = (f64::from(pos_ms) / f64::from(dur_ms)).clamp(0.0, 1.0) as f32;
-        let target_y = (body_h * fraction - viewport.height() * 0.5).clamp(0.0, max_scroll);
-        let dt = content.ctx().input(|i| i.stable_dt).clamp(0.004, 0.1);
-        let alpha = (dt * 6.0).clamp(0.0, 1.0);
-        state.lyrics_unsynced_scroll_y += (target_y - state.lyrics_unsynced_scroll_y) * alpha;
-    }
-
-    let manual_target = (!following).then_some(state.lyrics_scroll);
-    let should_scroll_manual =
-        manual_target.is_some() && state.lyrics_manual_line_shown != manual_target;
-    let dpad_line_focus = chrome_alpha > 0.01
-        && state.focus == TvFocusId::PlayerPanel
-        && !following
-        && !state.lyrics_focus_follow;
-
-    content.spacing_mut().scroll.fade.strength = 0.0;
-    let mut scroll_area = egui::ScrollArea::vertical()
-        .id_salt(("fullscreen-lyrics-scroll", &track_key))
-        .auto_shrink([false, false]);
-    if unsynced_auto {
-        scroll_area = scroll_area.vertical_scroll_offset(state.lyrics_unsynced_scroll_y);
-    }
-
     let cache = &state.lyrics_galley_cache;
     let padding = if synced {
         (viewport.height() * LYRICS_SUNG_LINE_AT - size).max(12.0)
@@ -8019,12 +7981,31 @@ fn render_fullscreen_spotifast_lyrics(
         .and_then(|idx| cache.entries.get(idx))
         .map(|e| e.active_h)
         .unwrap_or(0.0);
+    // Compute smooth extra vertical space for the currently highlighted line so lines below
+    // glide down smoothly instead of overlapping when the active line grows to 1.15x.
+    let active_lit_now = if synced && let Some(idx) = active {
+        content.ctx().animate_bool_with_time(
+            egui::Id::unique("tv-lyric-line").with((&track_key, idx)),
+            true,
+            crate::motion::seconds(content.ctx(), LYRICS_LIGHT_UP_SECONDS),
+        )
+    } else {
+        0.0
+    };
+    let active_extra_h = if synced
+        && let Some(idx) = active
+        && let Some(entry) = cache.entries.get(idx)
+    {
+        (entry.active_h - entry.quiet_h).max(0.0) * active_lit_now
+    } else {
+        0.0
+    };
     let sung_center_rel = active.and_then(|idx| {
         let top = *cache.y_offsets.get(idx)?;
         let h = cache.entries.get(idx)?.active_h;
         Some(padding + top + h * 0.5)
     });
-    let last_bottom_rel = padding + total_lines_h;
+    let last_bottom_rel = padding + total_lines_h + active_extra_h;
     let end_room = lyrics_end_room(
         viewport.height(),
         synced,
@@ -8035,7 +8016,74 @@ fn render_fullscreen_spotifast_lyrics(
             LYRICS_FULLSCREEN_LINE_GAP,
         ),
     );
-    let total_content_h = padding + total_lines_h + end_room;
+    let total_content_h = padding + total_lines_h + active_extra_h + end_room;
+    let max_scroll = (total_content_h - viewport.height()).max(0.0);
+
+    let manual_target = (!following).then_some(state.lyrics_scroll);
+    let dpad_line_focus = chrome_alpha > 0.01
+        && state.focus == TvFocusId::PlayerPanel
+        && !following
+        && !state.lyrics_focus_follow;
+
+    // Deterministic, frame-rate-independent smooth scroll damper for synced, manual D-pad,
+    // and unsynced lyrics. Replaces flaky ScrollArea::scroll_to_rect_animation so scrolling
+    // glides cleanly at native 50 FPS with zero overshoot or 2-4 FPS stutter.
+    let desired_scroll_y: Option<f32> = if manual_scroll {
+        None
+    } else if synced && following {
+        let raw_y = if let Some(idx) = active
+            && let (Some(&y_off), Some(entry)) = (cache.y_offsets.get(idx), cache.entries.get(idx))
+        {
+            padding + y_off - lyrics_above_sung_line(viewport.height(), entry.active_h)
+        } else {
+            0.0
+        };
+        Some(raw_y.clamp(0.0, max_scroll))
+    } else if !synced && following && dur_ms > 0 {
+        let body_h = (total_content_h - LYRICS_UNSYNCED_END_ROOM).max(0.0);
+        let fraction = (f64::from(pos_ms) / f64::from(dur_ms)).clamp(0.0, 1.0) as f32;
+        Some((body_h * fraction - viewport.height() * 0.5).clamp(0.0, max_scroll))
+    } else if let Some(idx) = manual_target
+        && let (Some(&y_off), Some(entry)) = (cache.y_offsets.get(idx), cache.entries.get(idx))
+    {
+        let extra = if synced && active.is_some_and(|a| idx > a) {
+            active_extra_h
+        } else {
+            0.0
+        };
+        Some(
+            (padding + y_off + extra - lyrics_above_sung_line(viewport.height(), entry.quiet_h))
+                .clamp(0.0, max_scroll),
+        )
+    } else {
+        None
+    };
+
+    let mut any_lyrics_anim = false;
+    if let Some(target_y) = desired_scroll_y {
+        if track_just_changed {
+            state.lyrics_unsynced_scroll_y = target_y;
+        } else {
+            let dt = content.ctx().input(|i| i.stable_dt).clamp(0.004, 0.05);
+            let tau = (LYRICS_SCROLL_SECONDS / 3.2).max(0.08);
+            let alpha = 1.0 - (-dt / tau).exp();
+            let diff = target_y - state.lyrics_unsynced_scroll_y;
+            if diff.abs() <= 0.5 {
+                state.lyrics_unsynced_scroll_y = target_y;
+            } else {
+                state.lyrics_unsynced_scroll_y += diff * alpha;
+                any_lyrics_anim = true;
+            }
+        }
+    }
+
+    content.spacing_mut().scroll.fade.strength = 0.0;
+    let mut scroll_area = egui::ScrollArea::vertical()
+        .id_salt(("fullscreen-lyrics-scroll", &track_key))
+        .auto_shrink([false, false]);
+    if desired_scroll_y.is_some() {
+        scroll_area = scroll_area.vertical_scroll_offset(state.lyrics_unsynced_scroll_y);
+    }
 
     let scroll_out = scroll_area.show(&mut content, |ui| {
         let avail_w = ui.available_width();
@@ -8044,36 +8092,9 @@ fn render_fullscreen_spotifast_lyrics(
         let base_x = content_rect.left();
         let lines_origin_y = content_rect.top() + padding;
 
-        if follow && synced && active.is_none() {
-            ui.scroll_to_rect_animation(
-                Rect::from_min_size(content_rect.min, Vec2::new(1.0, 1.0)),
-                Some(egui::Align::Min),
-                animation,
-            );
-        }
-        if follow
-            && let Some(idx) = active
-            && let (Some(&y_off), Some(entry)) = (cache.y_offsets.get(idx), cache.entries.get(idx))
-        {
-            let target_rect = Rect::from_min_size(
-                Pos2::new(base_x, lines_origin_y + y_off),
-                Vec2::new(avail_w, entry.active_h),
-            );
-            lyrics_show_sung_line(ui, target_rect, Some(animation));
-        } else if should_scroll_manual
-            && let Some(idx) = manual_target
-            && let (Some(&y_off), Some(entry)) = (cache.y_offsets.get(idx), cache.entries.get(idx))
-        {
-            let target_rect = Rect::from_min_size(
-                Pos2::new(base_x, lines_origin_y + y_off),
-                Vec2::new(avail_w, entry.quiet_h),
-            );
-            lyrics_show_sung_line(ui, target_rect, Some(animation));
-        }
-
         // Strict viewport culling: binary search y_offsets to paint ONLY the 5-10 visible lines.
-        let vis_top = (viewport.top() - 120.0) - lines_origin_y;
-        let vis_bot = (viewport.bottom() + 120.0) - lines_origin_y;
+        let vis_top = (viewport.top() - 140.0 - active_extra_h) - lines_origin_y;
+        let vis_bot = (viewport.bottom() + 140.0) - lines_origin_y;
         let first_idx = cache
             .y_offsets
             .partition_point(|&y| y < vis_top)
@@ -8088,7 +8109,12 @@ fn render_fullscreen_spotifast_lyrics(
         for index in first_idx..last_idx {
             let line = &lines[index];
             let entry = &cache.entries[index];
-            let y_top = lines_origin_y + cache.y_offsets[index];
+            let shift_y = if synced && active.is_some_and(|a| index > a) {
+                active_extra_h
+            } else {
+                0.0
+            };
+            let y_top = lines_origin_y + cache.y_offsets[index] + shift_y;
             let is_active = active == Some(index);
             let is_dpad_selected = dpad_line_focus && manual_target == Some(index);
             let lit = ui.ctx().animate_bool_with_time(
@@ -8096,6 +8122,9 @@ fn render_fullscreen_spotifast_lyrics(
                 is_active,
                 crate::motion::seconds(ui.ctx(), LYRICS_LIGHT_UP_SECONDS),
             );
+            if synced && lit > 0.01 && lit < 0.99 {
+                any_lyrics_anim = true;
+            }
             let base_color = if is_dpad_selected {
                 Color32::WHITE
             } else if synced {
@@ -8103,7 +8132,7 @@ fn render_fullscreen_spotifast_lyrics(
             } else {
                 Color32::WHITE.gamma_multiply(0.92)
             };
-            let use_active = synced && lit >= 0.5;
+            let use_active = synced && lit >= 0.35;
             let galley = if use_active {
                 Arc::clone(&entry.active)
             } else {
@@ -8159,15 +8188,11 @@ fn render_fullscreen_spotifast_lyrics(
         }
     });
 
-    if !synced {
-        state.lyrics_unsynced_content_h = scroll_out.content_size.y;
-        if !following {
-            state.lyrics_unsynced_scroll_y = scroll_out.state.clamped_offset().y;
-        }
+    state.lyrics_unsynced_content_h = scroll_out.content_size.y;
+    if manual_scroll {
+        state.lyrics_unsynced_scroll_y = scroll_out.state.clamped_offset().y;
     }
-    if should_scroll_manual {
-        state.lyrics_manual_line_shown = manual_target;
-    }
+    state.lyrics_manual_line_shown = manual_target;
 
     if let Some(at_ms) = seek_to_ms {
         state
@@ -8184,27 +8209,22 @@ fn render_fullscreen_spotifast_lyrics(
     if manual_scroll && state.lyrics_following {
         state.lyrics_following = false;
     }
-    if is_playing {
-        if synced {
-            if let Some(next) = state
-                .live
-                .lyrics
-                .lines
-                .iter()
-                .filter_map(|line| line.at_ms)
-                .find(|at| *at > pos_ms)
-            {
-                content
-                    .ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(u64::from(
-                        next - pos_ms,
-                    )));
-            }
-        } else if following {
-            content
-                .ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
-        }
+    state.lyrics_animating = any_lyrics_anim || (is_playing && !synced && following);
+    if state.lyrics_animating {
+        content.ctx().request_repaint();
+    } else if is_playing
+        && synced
+        && let Some(next) = state
+            .live
+            .lyrics
+            .lines
+            .iter()
+            .filter_map(|line| line.at_ms)
+            .find(|at| *at > pos_ms)
+    {
+        content
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(u64::from(next - pos_ms)));
     }
 }
 
