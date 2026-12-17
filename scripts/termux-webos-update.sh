@@ -20,6 +20,7 @@ CONFIG_FILE="${CONFIG_DIR}/config"
 SSH_KEY="${CONFIG_DIR}/webos_rsa"
 STATE_FILE="${CONFIG_DIR}/last_installed.sha256"
 RENEW_TS_FILE="${CONFIG_DIR}/last_renew.ts"
+LOCK_DIR="${CONFIG_DIR}/update.lock"
 TMP_DIR="${TMPDIR:-${HOME}/.cache/spotifast-webos}"
 LOG_FILE="${CONFIG_DIR}/update.log"
 
@@ -244,10 +245,39 @@ install_ipk_on_tv() {
   '\'''
 }
 
+acquire_lock() {
+  if mkdir "${LOCK_DIR}" 2>/dev/null; then
+    printf '%s
+' "$$" > "${LOCK_DIR}/pid"
+    trap 'rm -rf "${LOCK_DIR}"' EXIT INT TERM
+    return 0
+  fi
+  local old_pid=""
+  if [ -f "${LOCK_DIR}/pid" ]; then
+    old_pid="$(tr -d '[:space:]' < "${LOCK_DIR}/pid" 2>/dev/null || true)"
+  fi
+  if [ -n "${old_pid}" ] && kill -0 "${old_pid}" 2>/dev/null; then
+    log "Обновление уже выполняется (PID ${old_pid}) — пропускаю параллельный запуск."
+    return 1
+  fi
+  rm -rf "${LOCK_DIR}"
+  if mkdir "${LOCK_DIR}" 2>/dev/null; then
+    printf '%s
+' "$$" > "${LOCK_DIR}/pid"
+    trap 'rm -rf "${LOCK_DIR}"' EXIT INT TERM
+    return 0
+  fi
+  return 1
+}
+
 do_update() {
   local force="${1:-0}"
   mkdir -p "${CONFIG_DIR}" "${TMP_DIR}"
   require_deps
+
+  if ! acquire_lock; then
+    exit 0
+  fi
 
   if [ ! -f "${CONFIG_FILE}" ] || [ ! -f "${SSH_KEY}" ]; then
     echo "Сначала выполни настройку: bash $0 --setup"
@@ -328,17 +358,39 @@ do_update() {
   fi
 
   local local_ipk="${TMP_DIR}/${ipk_name}"
-  log "Скачиваю обновление ${ipk_name} (${tag})..."
-  curl -fsSL --max-time 120 -H "User-Agent: spotifast-termux-updater" "${ipk_url}" -o "${local_ipk}"
+  local need_download=1
+  if [ -f "${local_ipk}" ] && [ -n "${sha_url}" ] && [ "${#remote_sig}" -eq 64 ]; then
+    local cached_sha
+    cached_sha="$(sha256sum "${local_ipk}" | awk '{print $1}')"
+    if [ "${cached_sha}" = "${remote_sig}" ]; then
+      need_download=0
+      log "Использую уже скачанный и проверенный ${ipk_name} (${tag})."
+    fi
+  fi
 
-  if [ -n "${sha_url}" ] && [ "${#remote_sig}" -eq 64 ]; then
-    local actual_sha
-    actual_sha="$(sha256sum "${local_ipk}" | awk '{print $1}')"
-    if [ "${actual_sha}" != "${remote_sig}" ]; then
-      log "Ошибка контрольной суммы SHA-256! Ожидалось ${remote_sig}, получено ${actual_sha}."
-      rm -f "${local_ipk}"
+  if [ "${need_download}" -eq 1 ]; then
+    local part_ipk="${local_ipk}.part.$$"
+    rm -f "${part_ipk}"
+    log "Скачиваю обновление ${ipk_name} (${tag})..."
+    local curl_progress=(-sS)
+    if [ -t 1 ]; then
+      curl_progress=(-#)
+    fi
+    if ! curl -fL "${curl_progress[@]}" --retry 2 --retry-delay 2 --max-time 300       -H "User-Agent: spotifast-termux-updater" "${ipk_url}" -o "${part_ipk}"; then
+      log "Не удалось скачать ${ipk_name}."
+      rm -f "${part_ipk}"
       exit 1
     fi
+    if [ -n "${sha_url}" ] && [ "${#remote_sig}" -eq 64 ]; then
+      local actual_sha
+      actual_sha="$(sha256sum "${part_ipk}" | awk '{print $1}')"
+      if [ "${actual_sha}" != "${remote_sig}" ]; then
+        log "Ошибка контрольной суммы SHA-256! Ожидалось ${remote_sig}, получено ${actual_sha}."
+        rm -f "${part_ipk}"
+        exit 1
+      fi
+    fi
+    mv -f "${part_ipk}" "${local_ipk}"
   fi
 
   # Проверяем, открыт ли сейчас Spotifast на ТВ, и закрываем его перед установкой,
