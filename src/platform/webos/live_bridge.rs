@@ -49,8 +49,8 @@ const LIKED_CHECKPOINT_STRIDE: usize = 500;
 const LIKED_PAGE_PACING: Duration = Duration::from_millis(1400);
 const CONNECT_MAX_URIS: usize = 100;
 const MAX_PLAYLIST_TRACKS_PAGINATED: usize = 200;
-const COVER_MAX_SIDE: u32 = 256;
-const COVER_HQ_MAX_SIDE: u32 = 512;
+const COVER_MAX_SIDE: u32 = 192;
+const COVER_HQ_MAX_SIDE: u32 = 320;
 
 /// Kind of catalog card displayed on Home / Library / Sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -923,6 +923,185 @@ pub fn save_persisted_playback_settings(config_dir: &std::path::Path, settings: 
     }
 }
 
+/// Maximum queue tracks persisted to `webos_session.json` to keep TV flash I/O
+/// fast and compact while preserving plenty of history and upcoming tracks.
+const MAX_PERSISTED_QUEUE_TRACKS: usize = 500;
+/// Periodic autosave interval while audio is actively playing so sudden TV
+/// power-off loses at most a few seconds of playback position.
+const SESSION_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Persisted snapshot of the currently playing track and its exact position.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PersistedNowPlaying {
+    pub uri: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u32,
+    pub position_ms: u32,
+    pub image_url: Option<String>,
+}
+
+/// Full playback session persisted across app restarts in `<config_dir>/webos_session.json`:
+/// last track, playback position, active queue (shuffled + original), queue index,
+/// and the source context (playlist/album/artist/liked songs) it was started from.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PersistedPlaybackSession {
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub now_playing: Option<PersistedNowPlaying>,
+    #[serde(default)]
+    pub queue_tracks: Vec<LiveTrackItem>,
+    #[serde(default)]
+    pub queue_original_tracks: Vec<LiveTrackItem>,
+    #[serde(default)]
+    pub queue_index: usize,
+    #[serde(default)]
+    pub is_liked_context: bool,
+    #[serde(default)]
+    pub source_context_kind: Option<LiveItemKind>,
+    #[serde(default)]
+    pub source_context_id: Option<String>,
+    #[serde(default)]
+    pub source_context_uri: Option<String>,
+    #[serde(default)]
+    pub source_context_image_url: Option<String>,
+    #[serde(default)]
+    pub source_context_saved: bool,
+    #[serde(default)]
+    pub source_list_title: String,
+    #[serde(default)]
+    pub source_list_subtitle: String,
+    #[serde(default)]
+    pub saved_at_unix: i64,
+}
+
+fn slice_queue_window(
+    tracks: &[LiveTrackItem],
+    index: usize,
+    cap: usize,
+) -> (Vec<LiveTrackItem>, usize) {
+    if tracks.is_empty() || cap == 0 {
+        return (Vec::new(), 0);
+    }
+    let clamped = index.min(tracks.len() - 1);
+    if tracks.len() <= cap {
+        return (tracks.to_vec(), clamped);
+    }
+    let keep_before = 50usize.min(cap / 4);
+    let start = clamped.saturating_sub(keep_before);
+    let end = (start + cap).min(tracks.len());
+    let adjusted_start = end.saturating_sub(cap);
+    (
+        tracks[adjusted_start..end].to_vec(),
+        clamped.saturating_sub(adjusted_start),
+    )
+}
+
+pub fn load_persisted_playback_session(config_dir: &Path) -> Option<PersistedPlaybackSession> {
+    let path = config_dir.join("webos_session.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let sess: PersistedPlaybackSession = serde_json::from_str(&raw).ok()?;
+    if sess.now_playing.is_none() {
+        return None;
+    }
+    Some(sess)
+}
+
+pub fn save_persisted_playback_session(config_dir: &Path, session: &PersistedPlaybackSession) {
+    let _ = std::fs::create_dir_all(config_dir);
+    let path = config_dir.join("webos_session.json");
+    let tmp = config_dir.join("webos_session.json.tmp");
+    if let Ok(json) = serde_json::to_string(session)
+        && std::fs::write(&tmp, json).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+pub fn clear_persisted_playback_session(config_dir: &Path) {
+    let _ = std::fs::remove_file(config_dir.join("webos_session.json"));
+    let _ = std::fs::remove_file(config_dir.join("webos_session.json.tmp"));
+}
+
+fn build_persisted_session_from_snapshot(
+    snapshot: &Arc<Mutex<LiveCatalogSnapshot>>,
+    account_id: Option<&str>,
+    is_liked_context: bool,
+    live_pos_override: Option<u32>,
+) -> Option<PersistedPlaybackSession> {
+    let (
+        np,
+        q_tracks,
+        q_orig,
+        q_idx,
+        ctx_kind,
+        ctx_id,
+        ctx_uri,
+        ctx_img,
+        ctx_saved,
+        list_title,
+        list_sub,
+    ) = {
+        let g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let np = g.now_playing.clone()?;
+        (
+            np,
+            Arc::clone(&g.queue_tracks),
+            Arc::clone(&g.queue_original_tracks),
+            g.queue_index,
+            g.active_context_kind,
+            g.active_context_id.clone(),
+            g.active_context_uri.clone(),
+            g.active_context_image_url.clone(),
+            g.active_context_saved,
+            g.active_list_title.clone(),
+            g.active_list_subtitle.clone(),
+        )
+    };
+    let pos_ms = live_pos_override
+        .unwrap_or(np.position_ms)
+        .min(np.duration_ms.max(1));
+    let (queue_tracks, queue_index) =
+        slice_queue_window(&q_tracks, q_idx, MAX_PERSISTED_QUEUE_TRACKS);
+    let orig_anchor = np
+        .uri
+        .as_deref()
+        .and_then(|u| q_orig.iter().position(|t| t.uri == u))
+        .unwrap_or(0);
+    let (queue_original_tracks, _) =
+        slice_queue_window(&q_orig, orig_anchor, MAX_PERSISTED_QUEUE_TRACKS);
+    let saved_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Some(PersistedPlaybackSession {
+        account_id: account_id.map(str::to_string),
+        now_playing: Some(PersistedNowPlaying {
+            uri: np.uri,
+            title: np.title,
+            artist: np.artist,
+            album: np.album,
+            duration_ms: np.duration_ms,
+            position_ms: pos_ms,
+            image_url: np.image_url,
+        }),
+        queue_tracks,
+        queue_original_tracks,
+        queue_index,
+        is_liked_context,
+        source_context_kind: ctx_kind,
+        source_context_id: ctx_id,
+        source_context_uri: ctx_uri,
+        source_context_image_url: ctx_img,
+        source_context_saved: ctx_saved,
+        source_list_title: list_title,
+        source_list_subtitle: list_sub,
+        saved_at_unix,
+    })
+}
+
 /// Entropy-seeded Fisher-Yates shuffle.
 /// When `anchor_index` is `Some(idx)`, that track stays at index `0` and all
 /// other tracks are randomly shuffled into `1..N`. When `None`, every track
@@ -1625,6 +1804,11 @@ fn run_live_worker(
     let mut shuffle_wanted: bool = playback_settings.shuffle;
     let mut shuffle_set_at: Option<Instant> = None;
     let mut queue_shuffle_pending: Option<QueueShufflePending> = None;
+    let mut playback_is_liked_context: bool = false;
+    let mut pending_session_restore: Option<PersistedPlaybackSession> = None;
+    let mut last_session_save_at: Instant = Instant::now();
+    let mut last_session_saved_uri: Option<String> = None;
+    let mut last_session_saved_pos_ms: u32 = 0;
     let resolved_track_cache: Arc<Mutex<HashMap<String, LiveTrackItem>>> =
         Arc::new(Mutex::new(HashMap::with_capacity(256)));
     let fetching_metadata_uris: Arc<Mutex<HashSet<String>>> =
@@ -1674,7 +1858,7 @@ fn run_live_worker(
 
     while !shutdown.load(Ordering::SeqCst) {
         let poll_ms = if crossfade_capture_state.is_some() || crossfade_handoff_pending.is_some() {
-            40
+            15
         } else {
             200
         };
@@ -1691,6 +1875,13 @@ fn run_live_worker(
                 {
                     let st = engine.state_snapshot();
                     let pos = engine.effective_position_ms(Instant::now());
+                    if pending_session_restore.is_some() {
+                        if st.track_uri.is_some() {
+                            pending_session_restore = None;
+                        } else {
+                            continue;
+                        }
+                    }
                     let current_np_uri = snapshot
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2103,6 +2294,30 @@ fn run_live_worker(
                         );
                     }
 
+                    if let Some(ref engine_uri) = st.track_uri {
+                        let uri_changed =
+                            last_session_saved_uri.as_deref() != Some(engine_uri.as_str());
+                        let periodic_due = st.playing
+                            && last_session_save_at.elapsed() >= SESSION_AUTOSAVE_INTERVAL
+                            && pos.abs_diff(last_session_saved_pos_ms) >= 5_000;
+                        if (uri_changed || periodic_due)
+                            && let Some(sess) = build_persisted_session_from_snapshot(
+                                &snapshot,
+                                active_account_id.as_deref(),
+                                playback_is_liked_context,
+                                Some(pos),
+                            )
+                        {
+                            last_session_save_at = Instant::now();
+                            last_session_saved_uri = Some(engine_uri.clone());
+                            last_session_saved_pos_ms = pos;
+                            let dir_bg = eq_config_dir.clone();
+                            rt.spawn_blocking(move || {
+                                save_persisted_playback_session(&dir_bg, &sess);
+                            });
+                        }
+                    }
+
                     // Mathematically optimized crossfade orchestration near the end of a track.
                     // Uses PlaybackCommand::CrossfadeNext / CrossfadeRepeatRestart so SinkBridge
                     // preserves the live 1000 ms ring cushion and captured outgoing tail.
@@ -2153,7 +2368,11 @@ fn run_live_worker(
                                 }
                             }
                         }
-                    } else if cf_ms > 0 && st.playing && st.duration_ms > cf_ms + 3_000 {
+                    } else if cf_ms > 0
+                        && st.playing
+                        && st.duration_ms
+                            > cf_ms + super::audio::effective_cushion_ms(cf_ms) + 1_000
+                    {
                         if let Some(ref uri) = st.track_uri {
                             // Never crossfade podcasts or ads.
                             let crossfade_eligible = !uri.starts_with("spotify:episode:")
@@ -2175,7 +2394,9 @@ fn run_live_worker(
                                 let timeout_ms = 2_500u64 + (cf_ms as u64 / 3);
                                 let timed_out =
                                     started_at.elapsed() >= Duration::from_millis(timeout_ms);
-                                if tail_ready || timed_out {
+                                let ring_low = super::audio::current_ring_buffered_ms() <= 450
+                                    && super::audio::has_captured_crossfade_tail();
+                                if tail_ready || timed_out || ring_low {
                                     crossfade_capture_state = None;
                                     crossfade_completed_uri = Some(uri.clone());
                                     if tail_ready || super::audio::has_captured_crossfade_tail() {
@@ -2213,7 +2434,8 @@ fn run_live_worker(
                                         super::audio::cancel_crossfade();
                                     }
                                 }
-                            } else if rem_ms <= cf_ms + super::audio::CROSSFADE_CUSHION_MS + 250
+                            } else if rem_ms
+                                <= cf_ms + super::audio::effective_cushion_ms(cf_ms) + 600
                                 && crossfade_completed_uri.as_deref() != Some(uri.as_str())
                             {
                                 let has_next = {
@@ -2389,6 +2611,11 @@ fn run_live_worker(
                 next_liked_page_at = None;
                 last_refresh_at = None;
                 active_account_id = None;
+                pending_session_restore = None;
+                playback_is_liked_context = false;
+                last_session_saved_uri = None;
+                last_session_saved_pos_ms = 0;
+                clear_persisted_playback_session(&eq_config_dir);
                 update_snapshot(&snapshot, &on_change, |s| {
                     *s = LiveCatalogSnapshot::default();
                 });
@@ -2458,6 +2685,84 @@ fn run_live_worker(
                             }
                             s.saved_tracks = saved_arc;
                         });
+                    }
+                }
+
+                let needs_session_restore = pending_session_restore.is_none()
+                    && snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .now_playing
+                        .is_none();
+                if needs_session_restore
+                    && let Some(sess) = load_persisted_playback_session(&eq_config_dir)
+                {
+                    let account_matches = sess.account_id.is_none()
+                        || active_account_id.is_none()
+                        || sess.account_id.as_deref() == active_account_id.as_deref();
+                    if account_matches && let Some(ref np) = sess.now_playing {
+                        let restored_np = LiveNowPlaying {
+                            uri: np.uri.clone(),
+                            title: np.title.clone(),
+                            artist: np.artist.clone(),
+                            album: np.album.clone(),
+                            duration_ms: np.duration_ms.max(1000),
+                            position_ms: np.position_ms.min(np.duration_ms.max(1000)),
+                            is_playing: false,
+                            local_audio_active: false,
+                            status_hint: None,
+                            image_url: np.image_url.clone(),
+                        };
+                        let q_tracks_arc = Arc::new(sess.queue_tracks.clone());
+                        let q_orig_arc = if sess.queue_original_tracks.is_empty() {
+                            Arc::clone(&q_tracks_arc)
+                        } else {
+                            Arc::new(sess.queue_original_tracks.clone())
+                        };
+                        let q_idx = if q_tracks_arc.is_empty() {
+                            0
+                        } else {
+                            sess.queue_index.min(q_tracks_arc.len() - 1)
+                        };
+                        let sess_clone = sess.clone();
+                        update_snapshot(&snapshot, &on_change, |s| {
+                            if s.now_playing.is_none() {
+                                s.now_playing = Some(restored_np);
+                                s.queue_tracks = Arc::clone(&q_tracks_arc);
+                                s.queue_original_tracks = Arc::clone(&q_orig_arc);
+                                s.queue_index = q_idx;
+                                if sess_clone.source_context_uri.is_some() && !q_orig_arc.is_empty()
+                                {
+                                    s.active_context_kind = sess_clone.source_context_kind;
+                                    s.active_context_id = sess_clone.source_context_id.clone();
+                                    s.active_context_uri = sess_clone.source_context_uri.clone();
+                                    s.active_context_image_url =
+                                        sess_clone.source_context_image_url.clone();
+                                    s.active_context_saved = sess_clone.source_context_saved;
+                                    if !sess_clone.source_list_title.is_empty() {
+                                        s.active_list_title = sess_clone.source_list_title.clone();
+                                        s.active_list_subtitle =
+                                            sess_clone.source_list_subtitle.clone();
+                                    }
+                                    s.active_tracks = Arc::clone(&q_orig_arc);
+                                }
+                            }
+                        });
+                        playback_is_liked_context = sess.is_liked_context;
+                        last_session_saved_uri = np.uri.clone();
+                        last_session_saved_pos_ms = np.position_ms;
+                        log_server::push_log(
+                            "INFO",
+                            &format!(
+                                "[SESSION] Restored last playback: '{}' @ {}ms (queue={} idx={} source='{}')",
+                                np.title,
+                                np.position_ms,
+                                sess.queue_tracks.len(),
+                                q_idx,
+                                sess.source_list_title
+                            ),
+                        );
+                        pending_session_restore = Some(sess);
                     }
                 }
 
@@ -3001,6 +3306,8 @@ fn run_live_worker(
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
+                pending_session_restore = None;
+                playback_is_liked_context = is_liked_context;
 
                 if local_engine.is_none()
                     && let Some(creds) = (auth.playback_credentials)()
@@ -3199,6 +3506,7 @@ fn run_live_worker(
                 last_published_pos_ms = u32::MAX;
             }
             LiveCommand::JumpToQueueIndex(idx) => {
+                pending_session_restore = None;
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
@@ -3315,18 +3623,102 @@ fn run_live_worker(
                 }
             }
             LiveCommand::Play => {
-                if let Some(ref mut engine) = local_engine
-                    && engine.has_live_player()
-                {
-                    let _ = engine.execute_command(PlaybackCommand::Play);
-                } else if let Ok(token) = (auth.fresh_web_token)() {
-                    let _ = rt.block_on(transport.put_empty(&token, "/me/player/play"));
-                }
-                update_snapshot(&snapshot, &on_change, |s| {
-                    if let Some(ref mut np) = s.now_playing {
-                        np.is_playing = true;
+                if let Some(restored) = pending_session_restore.take() {
+                    if local_engine.is_none()
+                        && let Some(creds) = (auth.playback_credentials)()
+                    {
+                        let initial_eq = snapshot.lock().unwrap_or_else(|e| e.into_inner()).eq;
+                        local_engine = rt.block_on(try_start_local_engine(
+                            creds,
+                            &cache_dir,
+                            initial_eq,
+                            playback_settings.audio_cache_quota_mb,
+                            Arc::clone(&audio_cache_manager),
+                            on_change.clone(),
+                            &auth.on_playback_connected,
+                        ));
+                        if let Some(ref mut eng) = local_engine {
+                            let _ = eng.execute_command(PlaybackCommand::SetRepeat(
+                                playback_settings.repeat_enum(),
+                            ));
+                            let _ = eng.execute_command(PlaybackCommand::SetShuffle(
+                                playback_settings.shuffle,
+                            ));
+                        }
                     }
-                });
+                    let start_ms = restored
+                        .now_playing
+                        .as_ref()
+                        .map(|n| n.position_ms)
+                        .unwrap_or(0);
+                    let start_uri = restored.now_playing.as_ref().and_then(|n| n.uri.clone());
+                    let uris: Vec<String> = if !restored.queue_tracks.is_empty() {
+                        restored
+                            .queue_tracks
+                            .iter()
+                            .map(|t| t.uri.clone())
+                            .collect()
+                    } else {
+                        start_uri.clone().into_iter().collect()
+                    };
+                    let start_idx = start_uri
+                        .as_deref()
+                        .and_then(|u| uris.iter().position(|x| x == u))
+                        .unwrap_or_else(|| restored.queue_index.min(uris.len().saturating_sub(1)));
+                    let mut resumed_locally = false;
+                    if let Some(ref mut engine) = local_engine
+                        && engine.has_live_player()
+                        && !uris.is_empty()
+                    {
+                        let collection_ctx = if restored.is_liked_context && engine.has_spirc() {
+                            liked_collection_uri(active_account_id.as_deref())
+                        } else {
+                            None
+                        };
+                        let cmd = if let Some(ctx_uri) = collection_ctx {
+                            PlaybackCommand::LoadContext {
+                                context_uri: ctx_uri,
+                                offset_uri: start_uri.clone(),
+                                start_ms,
+                                shuffle: playback_settings.shuffle,
+                            }
+                        } else {
+                            PlaybackCommand::LoadTracks {
+                                uris,
+                                start_index: start_idx,
+                                start_ms,
+                                shuffle: playback_settings.shuffle,
+                            }
+                        };
+                        resumed_locally = engine.execute_command(cmd).is_ok();
+                        last_published_pos_ms = u32::MAX;
+                        log_server::push_log(
+                            "INFO",
+                            &format!(
+                                "[SESSION] Resumed restored session (ok={resumed_locally} pos={start_ms}ms idx={start_idx})"
+                            ),
+                        );
+                    }
+                    update_snapshot(&snapshot, &on_change, |s| {
+                        if let Some(ref mut np) = s.now_playing {
+                            np.is_playing = resumed_locally;
+                            np.local_audio_active = resumed_locally;
+                        }
+                    });
+                } else {
+                    if let Some(ref mut engine) = local_engine
+                        && engine.has_live_player()
+                    {
+                        let _ = engine.execute_command(PlaybackCommand::Play);
+                    } else if let Ok(token) = (auth.fresh_web_token)() {
+                        let _ = rt.block_on(transport.put_empty(&token, "/me/player/play"));
+                    }
+                    update_snapshot(&snapshot, &on_change, |s| {
+                        if let Some(ref mut np) = s.now_playing {
+                            np.is_playing = true;
+                        }
+                    });
+                }
             }
             LiveCommand::Pause => {
                 super::audio::cancel_crossfade();
@@ -3339,11 +3731,30 @@ fn run_live_worker(
                 } else if let Ok(token) = (auth.fresh_web_token)() {
                     let _ = rt.block_on(transport.put_empty(&token, "/me/player/pause"));
                 }
+                let live_pos = local_engine
+                    .as_ref()
+                    .filter(|e| e.has_live_player())
+                    .map(|e| e.effective_position_ms(Instant::now()));
                 update_snapshot(&snapshot, &on_change, |s| {
                     if let Some(ref mut np) = s.now_playing {
                         np.is_playing = false;
+                        if let Some(p) = live_pos {
+                            np.position_ms = p;
+                        }
                     }
                 });
+                if let Some(sess) = build_persisted_session_from_snapshot(
+                    &snapshot,
+                    active_account_id.as_deref(),
+                    playback_is_liked_context,
+                    live_pos,
+                ) {
+                    last_session_save_at = Instant::now();
+                    let dir_bg = eq_config_dir.clone();
+                    rt.spawn_blocking(move || {
+                        save_persisted_playback_session(&dir_bg, &sess);
+                    });
+                }
             }
             LiveCommand::TogglePlayPause => {
                 let currently_playing = snapshot
@@ -3352,6 +3763,10 @@ fn run_live_worker(
                     .now_playing
                     .as_ref()
                     .is_some_and(|np| np.is_playing);
+                if !currently_playing && pending_session_restore.is_some() {
+                    pending_cmds.push_front(LiveCommand::Play);
+                    continue;
+                }
                 if currently_playing {
                     super::audio::cancel_crossfade();
                     crossfade_capture_state = None;
@@ -3376,11 +3791,36 @@ fn run_live_worker(
                     let _ = rt.block_on(transport.put_empty(&token, path));
                 }
 
+                let live_pos = if currently_playing {
+                    local_engine
+                        .as_ref()
+                        .filter(|e| e.has_live_player())
+                        .map(|e| e.effective_position_ms(Instant::now()))
+                } else {
+                    None
+                };
                 update_snapshot(&snapshot, &on_change, |s| {
                     if let Some(ref mut np) = s.now_playing {
                         np.is_playing = !currently_playing;
+                        if let Some(p) = live_pos {
+                            np.position_ms = p;
+                        }
                     }
                 });
+                if currently_playing
+                    && let Some(sess) = build_persisted_session_from_snapshot(
+                        &snapshot,
+                        active_account_id.as_deref(),
+                        playback_is_liked_context,
+                        live_pos,
+                    )
+                {
+                    last_session_save_at = Instant::now();
+                    let dir_bg = eq_config_dir.clone();
+                    rt.spawn_blocking(move || {
+                        save_persisted_playback_session(&dir_bg, &sess);
+                    });
+                }
             }
             LiveCommand::NextTrack => {
                 super::audio::cancel_crossfade();
@@ -3391,6 +3831,41 @@ fn run_live_worker(
                     continue;
                 }
                 last_track_switch = Some(Instant::now());
+                if let Some(mut restored) = pending_session_restore.take() {
+                    if !restored.queue_tracks.is_empty() {
+                        let next_idx = (restored.queue_index + 1) % restored.queue_tracks.len();
+                        restored.queue_index = next_idx;
+                        if let Some(tr) = restored.queue_tracks.get(next_idx).cloned() {
+                            restored.now_playing = Some(PersistedNowPlaying {
+                                uri: Some(tr.uri.clone()),
+                                title: tr.title.clone(),
+                                artist: tr.artist.clone(),
+                                album: tr.album.clone(),
+                                duration_ms: tr.duration_ms.max(1000),
+                                position_ms: 0,
+                                image_url: tr.image_url.clone(),
+                            });
+                            update_snapshot(&snapshot, &on_change, |s| {
+                                s.queue_index = next_idx;
+                                s.now_playing = Some(LiveNowPlaying {
+                                    uri: Some(tr.uri),
+                                    title: tr.title,
+                                    artist: tr.artist,
+                                    album: tr.album,
+                                    duration_ms: tr.duration_ms.max(1000),
+                                    position_ms: 0,
+                                    is_playing: true,
+                                    local_audio_active: false,
+                                    status_hint: None,
+                                    image_url: tr.image_url,
+                                });
+                            });
+                        }
+                    }
+                    pending_session_restore = Some(restored);
+                    pending_cmds.push_front(LiveCommand::Play);
+                    continue;
+                }
                 let spirc_active = local_engine.as_ref().is_some_and(|e| e.has_spirc());
                 if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
@@ -3433,6 +3908,56 @@ fn run_live_worker(
                     continue;
                 }
                 last_track_switch = Some(Instant::now());
+                if let Some(mut restored) = pending_session_restore.take() {
+                    let cur_pos = restored
+                        .now_playing
+                        .as_ref()
+                        .map(|n| n.position_ms)
+                        .unwrap_or(0);
+                    if cur_pos > 3_000 {
+                        if let Some(ref mut np) = restored.now_playing {
+                            np.position_ms = 0;
+                        }
+                        update_snapshot(&snapshot, &on_change, |s| {
+                            if let Some(ref mut np) = s.now_playing {
+                                np.position_ms = 0;
+                            }
+                        });
+                    } else if !restored.queue_tracks.is_empty() {
+                        let len = restored.queue_tracks.len();
+                        let prev_idx = (restored.queue_index + len - 1) % len;
+                        restored.queue_index = prev_idx;
+                        if let Some(tr) = restored.queue_tracks.get(prev_idx).cloned() {
+                            restored.now_playing = Some(PersistedNowPlaying {
+                                uri: Some(tr.uri.clone()),
+                                title: tr.title.clone(),
+                                artist: tr.artist.clone(),
+                                album: tr.album.clone(),
+                                duration_ms: tr.duration_ms.max(1000),
+                                position_ms: 0,
+                                image_url: tr.image_url.clone(),
+                            });
+                            update_snapshot(&snapshot, &on_change, |s| {
+                                s.queue_index = prev_idx;
+                                s.now_playing = Some(LiveNowPlaying {
+                                    uri: Some(tr.uri),
+                                    title: tr.title,
+                                    artist: tr.artist,
+                                    album: tr.album,
+                                    duration_ms: tr.duration_ms.max(1000),
+                                    position_ms: 0,
+                                    is_playing: true,
+                                    local_audio_active: false,
+                                    status_hint: None,
+                                    image_url: tr.image_url,
+                                });
+                            });
+                        }
+                    }
+                    pending_session_restore = Some(restored);
+                    pending_cmds.push_front(LiveCommand::Play);
+                    continue;
+                }
                 // Match upstream Spotifast (`PREVIOUS_RESTART_MS = 3_000`):
                 // past 3 seconds, restart the current track; within the first 3 seconds,
                 // step back to the previous track.
@@ -3531,7 +4056,11 @@ fn run_live_worker(
                 }
                 let target_ms = acc as u32;
 
-                if let Some(ref mut engine) = local_engine
+                if let Some(ref mut restored) = pending_session_restore {
+                    if let Some(ref mut np) = restored.now_playing {
+                        np.position_ms = target_ms;
+                    }
+                } else if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
                 {
                     let _ = engine.execute_command(PlaybackCommand::Seek(target_ms));
@@ -3547,6 +4076,19 @@ fn run_live_worker(
                         np.position_ms = target_ms;
                     }
                 });
+                if let Some(sess) = build_persisted_session_from_snapshot(
+                    &snapshot,
+                    active_account_id.as_deref(),
+                    playback_is_liked_context,
+                    Some(target_ms),
+                ) {
+                    last_session_save_at = Instant::now();
+                    last_session_saved_pos_ms = target_ms;
+                    let dir_bg = eq_config_dir.clone();
+                    rt.spawn_blocking(move || {
+                        save_persisted_playback_session(&dir_bg, &sess);
+                    });
+                }
             }
             LiveCommand::SeekRelativeMs(delta) => {
                 last_published_pos_ms = u32::MAX;
@@ -3578,7 +4120,11 @@ fn run_live_worker(
                 }
                 let target_ms = acc as u32;
 
-                if let Some(ref mut engine) = local_engine
+                if let Some(ref mut restored) = pending_session_restore {
+                    if let Some(ref mut np) = restored.now_playing {
+                        np.position_ms = target_ms;
+                    }
+                } else if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
                 {
                     let _ = engine.execute_command(PlaybackCommand::Seek(target_ms));
@@ -3594,6 +4140,19 @@ fn run_live_worker(
                         np.position_ms = target_ms;
                     }
                 });
+                if let Some(sess) = build_persisted_session_from_snapshot(
+                    &snapshot,
+                    active_account_id.as_deref(),
+                    playback_is_liked_context,
+                    Some(target_ms),
+                ) {
+                    last_session_save_at = Instant::now();
+                    last_session_saved_pos_ms = target_ms;
+                    let dir_bg = eq_config_dir.clone();
+                    rt.spawn_blocking(move || {
+                        save_persisted_playback_session(&dir_bg, &sess);
+                    });
+                }
             }
             LiveCommand::SetShuffle(enabled) => {
                 shuffle_wanted = enabled;
@@ -3927,6 +4486,18 @@ fn run_live_worker(
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
+                let live_pos = local_engine
+                    .as_ref()
+                    .filter(|e| e.has_live_player())
+                    .map(|e| e.effective_position_ms(Instant::now()));
+                if let Some(sess) = build_persisted_session_from_snapshot(
+                    &snapshot,
+                    active_account_id.as_deref(),
+                    playback_is_liked_context,
+                    live_pos,
+                ) {
+                    save_persisted_playback_session(&eq_config_dir, &sess);
+                }
                 if let Some(ref mut engine) = local_engine {
                     let _ = engine.execute_command(PlaybackCommand::PauseForBackground);
                 }
@@ -4115,6 +4686,18 @@ fn run_live_worker(
             g.last_applied_command_seq = g.last_applied_command_seq.saturating_add(1);
             SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
         }
+    }
+    let final_pos = local_engine
+        .as_ref()
+        .filter(|e| e.has_live_player())
+        .map(|e| e.effective_position_ms(Instant::now()));
+    if let Some(sess) = build_persisted_session_from_snapshot(
+        &snapshot,
+        active_account_id.as_deref(),
+        playback_is_liked_context,
+        final_pos,
+    ) {
+        save_persisted_playback_session(&eq_config_dir, &sess);
     }
 }
 

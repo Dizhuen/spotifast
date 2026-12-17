@@ -117,8 +117,9 @@ pub use super::crossfade::{
     CROSSFADE_CUSHION_MS, CrossfadeCurve, DEFAULT_CROSSFADE_MS, MAX_CROSSFADE_MS,
     arm_crossfade_handoff, begin_crossfade_capture, cancel_crossfade, crossfade_curve,
     crossfade_ms, crossfade_progress, crossfade_smart_silence, crossfade_status_label,
-    has_captured_crossfade_tail, is_crossfade_active, is_crossfade_capturing_or_ready,
-    is_crossfade_tail_ready, set_crossfade_curve, set_crossfade_ms, set_crossfade_smart_silence,
+    effective_cushion_ms, has_captured_crossfade_tail, is_crossfade_active,
+    is_crossfade_capturing_or_ready, is_crossfade_tail_ready, set_crossfade_curve,
+    set_crossfade_ms, set_crossfade_smart_silence,
 };
 
 /// Lock-free snapshot of the current audio ring fill level in milliseconds (for diagnostics/FPS log).
@@ -1429,6 +1430,20 @@ impl AudioTap {
         self.len() == 0
     }
 
+    /// Wait-free push of interleaved stereo `i16` samples mixed down to mono.
+    /// Called from the real-time SDL2 consumer callback so MilkDrop stays sample-accurate
+    /// with speaker output (zero 200–3000 ms producer-side lead).
+    pub fn push_stereo_i16(&self, interleaved: &[i16]) {
+        const INV_TWO_I16: f32 = 1.0 / (2.0 * 32_768.0);
+        let mut w = self.write_pos.load(Ordering::Relaxed);
+        for frame in interleaved.as_chunks::<2>().0 {
+            let mono = (f32::from(frame[0]) + f32::from(frame[1])) * INV_TWO_I16;
+            self.samples[(w & self.mask) as usize].store(mono.to_bits(), Ordering::Relaxed);
+            w = w.wrapping_add(1);
+        }
+        self.write_pos.store(w, Ordering::Release);
+    }
+
     /// Wait-free push of interleaved stereo `f32` samples mixed down to mono.
     pub fn push_stereo_f32(&self, interleaved: &[f32], gain: f32) {
         let mut w = self.write_pos.load(Ordering::Relaxed);
@@ -1714,6 +1729,9 @@ pub unsafe fn fill_sdl_audio_stream(
     if (stream as usize).is_multiple_of(std::mem::align_of::<i16>()) {
         let out = unsafe { std::slice::from_raw_parts_mut(stream.cast::<i16>(), sample_count) };
         ring.drain_into_with_rt(out, rt);
+        if is_visualizer_active() {
+            shared_audio_tap_ref().push_stereo_i16(out);
+        }
         let written_bytes = sample_count * std::mem::size_of::<i16>();
         if written_bytes < byte_len {
             unsafe {
@@ -3119,13 +3137,15 @@ impl Sink for WebOsAudioSink {
                 .extend_from_slice(&self.output.scratch_in_f32);
         }
 
-        // Capture branch (active only during the ~1 s cushion + tail capture window).
+        // Capture branch (active only during the net cushion + tail capture window).
         if self.crossfade.is_capturing() {
+            let ring_buffered = self.output.ring().len();
             let underruns = self.output.ring().underrun_callbacks();
-            match self
-                .crossfade
-                .process_capture_packet(&self.output.scratch_f32, underruns)
-            {
+            match self.crossfade.process_capture_packet(
+                &self.output.scratch_f32,
+                ring_buffered,
+                underruns,
+            ) {
                 CaptureStep::PassThrough => {}
                 CaptureStep::DropWaitingHandoff => {
                     if !self.output.headless {
@@ -3135,7 +3155,7 @@ impl Sink for WebOsAudioSink {
                 }
                 CaptureStep::AbsorbedIntoTail { should_yield } => {
                     if should_yield && !self.output.headless {
-                        std::thread::sleep(Duration::from_millis(3));
+                        std::thread::yield_now();
                     }
                     return Ok(());
                 }
@@ -3146,7 +3166,7 @@ impl Sink for WebOsAudioSink {
                     let mut cushion_buf = std::mem::take(&mut self.output.scratch_f32);
                     self.apply_volume_and_sleep(&mut cushion_buf[..cushion_len], vol, out_rate);
                     if let Some(tap) = &self.output.tap
-                        && (!Arc::ptr_eq(tap, shared_audio_tap_ref()) || is_visualizer_active())
+                        && (self.output.headless || !Arc::ptr_eq(tap, shared_audio_tap_ref()))
                     {
                         tap.push_stereo_f32(&cushion_buf[..cushion_len], 1.0);
                     }
@@ -3169,7 +3189,7 @@ impl Sink for WebOsAudioSink {
                         self.output.ring().push_s16(&self.output.scratch_i16);
                     }
                     if should_yield && !self.output.headless {
-                        std::thread::sleep(Duration::from_millis(3));
+                        std::thread::yield_now();
                     }
                     return Ok(());
                 }
@@ -3194,8 +3214,10 @@ impl Sink for WebOsAudioSink {
         self.apply_volume_and_sleep(&mut mix_buf, vol, out_rate);
         self.output.scratch_f32 = mix_buf;
 
+        // On real TV (!headless), shared_audio_tap is fed directly inside fill_sdl_audio_stream
+        // so MilkDrop stays sample-accurate with actual speaker playback (no 200-3000ms lead).
         if let Some(tap) = &self.output.tap
-            && (!Arc::ptr_eq(tap, shared_audio_tap_ref()) || is_visualizer_active())
+            && (self.output.headless || !Arc::ptr_eq(tap, shared_audio_tap_ref()))
         {
             tap.push_stereo_f32(&self.output.scratch_f32, 1.0);
         }

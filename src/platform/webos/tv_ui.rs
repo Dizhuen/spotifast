@@ -499,6 +499,8 @@ pub struct TvUiState {
     droplet_last_active_uri: Option<String>,
     droplet_hold_elapsed: f32,
     droplet_ring_progress: f32,
+    droplet_countdown_active: bool,
+    input_active_tail_secs: f32,
     pub sleep_open: bool,
     pub sleep_settings: SleepSettings,
     pub sleep_active: bool,
@@ -608,6 +610,8 @@ impl Default for TvUiState {
             droplet_last_active_uri: None,
             droplet_hold_elapsed: 0.0,
             droplet_ring_progress: 0.0,
+            droplet_countdown_active: false,
+            input_active_tail_secs: 0.0,
             sleep_open: false,
             sleep_settings: SleepSettings::default(),
             sleep_active: false,
@@ -1160,12 +1164,15 @@ impl TvUiState {
         let queue_scroll_moving =
             (self.queue_scroll_visual - self.queue_cursor as f32).abs() > 0.004;
         let droplet_animating = self.droplet_fade_phase != DropletFadePhase::Idle
-            || super::audio::is_crossfade_active();
+            || self.droplet_countdown_active
+            || super::audio::is_crossfade_active()
+            || super::audio::is_crossfade_capturing_or_ready();
         sheet_moving
             || idle_moving
             || track_scroll_moving
             || queue_scroll_moving
             || droplet_animating
+            || self.input_active_tail_secs > 0.0
             || self.visualizer_open
             || self.press_pulse > 0.001
             || self.sleep_peak_preview_secs > 0.0
@@ -1195,6 +1202,10 @@ impl TvUiState {
                 self.player_sheet_progress =
                     (self.player_sheet_progress - step).max(self.target_progress);
             }
+        }
+
+        if self.input_active_tail_secs > 0.0 {
+            self.input_active_tail_secs = (self.input_active_tail_secs - dt).max(0.0);
         }
 
         // Tactile press-bounce pulse decay for interactive TV controls.
@@ -1697,6 +1708,7 @@ impl TvUiState {
     }
 
     pub fn handle_action_with_repeat(&mut self, action: TvAction, is_repeat: bool) {
+        self.input_active_tail_secs = 0.25;
         const PREVIOUS_RESTART_MS: u32 = 3_000;
         const REPEAT_CADENCE: std::time::Duration = std::time::Duration::from_millis(90);
 
@@ -3606,25 +3618,8 @@ fn paint_focus_ring(
     if t <= 0.01 {
         return;
     }
-    let pulse = if focused {
-        let time = ctx.input(|i| i.time);
-        0.85 + 0.15 * (time * 3.0).sin() as f32
-    } else {
-        1.0
-    };
-    let expand_outer = 1.5 + 2.2 * t;
-    let expand_inner = 0.5 + 1.1 * t;
-    let glow_alpha = (76.0 * t * pulse) as u8;
+    let expand_inner = 0.5 + 1.2 * t;
     let ring_alpha = (255.0 * t) as u8;
-    painter.rect_stroke(
-        rect.expand(expand_outer),
-        corner_radius,
-        Stroke::new(
-            5.0,
-            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, glow_alpha),
-        ),
-        egui::StrokeKind::Outside,
-    );
     painter.rect_stroke(
         rect.expand(expand_inner),
         corner_radius,
@@ -8585,6 +8580,7 @@ fn paint_up_next_droplet(
     let countdown_frac = state.droplet_ring_progress.clamp(0.0, 1.0);
     let in_countdown =
         in_pre_countdown || holding_crossfade || (fading_out && countdown_frac > 0.01);
+    state.droplet_countdown_active = in_countdown;
 
     // Visible when chrome is shown, during pre-countdown, while holding for crossfade,
     // and throughout FadingOut (even in idle mode!) so fade-out is always smooth.
@@ -8615,9 +8611,11 @@ fn paint_up_next_droplet(
 
     let time = child.ctx().input(|i| i.time) as f32;
     if in_countdown {
-        child
-            .ctx()
-            .request_repaint_after(std::time::Duration::from_millis(100));
+        child.ctx().request_repaint();
+        // Pre-fetch next track's HQ cover before track switch so glTexImage2D never stalls fade.
+        if let Some(url) = next_track.image_url.as_deref() {
+            let _ = state.resolve_cover_hq(Some(url), fallback_cover);
+        }
     }
 
     // Harmonized tinted glass droplet blending softly with the active cover gradient.
@@ -8679,17 +8677,17 @@ fn paint_up_next_droplet(
             }
         };
 
-        const SAMPLES: usize = 32;
+        const SAMPLES: usize = 20;
         let sweep_len = perim * countdown_frac;
-        let mut pts = [Pos2::ZERO; SAMPLES + 1];
-        for (k, slot) in pts.iter_mut().enumerate() {
+        let mut pts = Vec::with_capacity(SAMPLES + 1);
+        for k in 0..=SAMPLES {
             let frac = k as f32 / SAMPLES as f32;
-            *slot = point_at(sweep_len * frac);
+            pts.push(point_at(sweep_len * frac));
         }
         let ring_stroke = Stroke::new(2.6, Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 235));
-        for seg in pts.windows(2) {
-            child.painter().line_segment([seg[0], seg[1]], ring_stroke);
-        }
+        child
+            .painter()
+            .add(egui::epaint::PathShape::line(pts, ring_stroke));
         let head = point_at(sweep_len);
         child.painter().circle_filled(
             head,
@@ -9129,12 +9127,14 @@ fn render_player_sheet(
                 && !state.sleep_screen_blanked
                 && !state.visualizer_open
             {
-                if state.is_animating() || state.seek_scrub_debounce_secs > 0.0 {
+                if state.is_animating()
+                    || state.seek_scrub_debounce_secs > 0.0
+                    || state.idle_secs < 15.0
+                {
                     ui.ctx().request_repaint();
                 } else {
-                    let interval_ms = if state.idle_secs >= 15.0 { 1000 } else { 500 };
                     ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(interval_ms));
+                        .request_repaint_after(std::time::Duration::from_millis(250));
                 }
             }
 

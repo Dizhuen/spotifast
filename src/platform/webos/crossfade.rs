@@ -28,6 +28,18 @@ pub const MAX_CROSSFADE_MS: u32 = 12_000;
 /// bridging `librespot` track-switch and CDN/Vorbis decode startup latency.
 pub const CROSSFADE_CUSHION_MS: u32 = 3_000;
 
+/// Returns the live ring cushion target in milliseconds for a given crossfade duration.
+/// Longer crossfades (>8 s) reserve 3.5 s so tail capture always finishes with >1.8 s headroom.
+#[must_use]
+#[inline]
+pub const fn effective_cushion_ms(cf_ms: u32) -> u32 {
+    if cf_ms > 8_000 {
+        3_500
+    } else {
+        CROSSFADE_CUSHION_MS
+    }
+}
+
 /// Minimum captured tail duration in milliseconds required to perform a partial-tail crossfade
 /// if the outgoing track ends or capture times out early.
 pub const MIN_CAPTURED_TAIL_MS: u32 = 250;
@@ -468,7 +480,6 @@ pub struct CrossfadeEngine {
     capturing: bool,
     waiting_handoff: bool,
     mixing: bool,
-    cushion_remaining: usize,
     target_samples: usize,
     tail: Vec<i16>,
     tail_sample_rate: u32,
@@ -480,7 +491,10 @@ pub struct CrossfadeEngine {
     leading_silence_skipped_frames: usize,
     max_leading_silence_frames: usize,
     underruns_at_handoff: u64,
+    target_cushion_samples: usize,
+    cushion_pushed_samples: usize,
     capture_started_at: Option<std::time::Instant>,
+    last_yield_at: Option<std::time::Instant>,
     mix_started_at: Option<std::time::Instant>,
     cushion_logged: bool,
 }
@@ -499,7 +513,6 @@ impl CrossfadeEngine {
             capturing: false,
             waiting_handoff: false,
             mixing: false,
-            cushion_remaining: 0,
             target_samples: 0,
             tail: Vec::new(),
             tail_sample_rate: 48_000,
@@ -511,7 +524,10 @@ impl CrossfadeEngine {
             leading_silence_skipped_frames: 0,
             max_leading_silence_frames: 0,
             underruns_at_handoff: 0,
+            target_cushion_samples: 0,
+            cushion_pushed_samples: 0,
             capture_started_at: None,
+            last_yield_at: None,
             mix_started_at: None,
             cushion_logged: false,
         }
@@ -606,7 +622,6 @@ impl CrossfadeEngine {
         self.capturing = false;
         self.waiting_handoff = false;
         self.mixing = false;
-        self.cushion_remaining = 0;
         self.target_samples = 0;
         self.capture_packets = 0;
         self.mix_pos_frames = 0;
@@ -782,11 +797,9 @@ impl CrossfadeEngine {
             .saturating_mul(2)
             .min((MAX_CROSSFADE_MS as usize) * 96 * 2);
 
+        let cushion_ms = effective_cushion_ms(cf_ms);
         let target_cushion_samples =
-            ((CROSSFADE_CUSHION_MS as usize).saturating_mul(out_rate) / 1_000).saturating_mul(2);
-        // Only push the delta needed to reach CROSSFADE_CUSHION_MS in the live ring.
-        // This guarantees zero ring overflow and consistent handoff latency.
-        let needed_cushion = target_cushion_samples.saturating_sub(ring_buffered_samples);
+            ((cushion_ms as usize).saturating_mul(out_rate) / 1_000).saturating_mul(2);
 
         self.tail.clear();
         if self.tail.capacity() < target_samples {
@@ -794,7 +807,9 @@ impl CrossfadeEngine {
         }
         self.tail_sample_rate = output_sample_rate.max(8_000);
         self.target_samples = target_samples;
-        self.cushion_remaining = needed_cushion;
+        let needed_cushion = target_cushion_samples.saturating_sub(ring_buffered_samples);
+        self.target_cushion_samples = target_cushion_samples;
+        self.cushion_pushed_samples = 0;
         self.capturing = true;
         self.waiting_handoff = false;
         self.mixing = false;
@@ -803,7 +818,9 @@ impl CrossfadeEngine {
         self.mix_total_frames = 0;
         self.smart_silence_active = crossfade_smart_silence();
         self.underruns_at_handoff = current_underruns;
-        self.capture_started_at = Some(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.capture_started_at = Some(now);
+        self.last_yield_at = Some(now);
         self.cushion_logged = false;
 
         CROSSFADE_TAIL_SAMPLE_RATE.store(self.tail_sample_rate, Ordering::Release);
@@ -827,7 +844,8 @@ impl CrossfadeEngine {
     pub fn process_capture_packet(
         &mut self,
         resampled_stereo: &[f32],
-        current_underruns: u64,
+        ring_buffered_samples: usize,
+        _current_underruns: u64,
     ) -> CaptureStep {
         if self.poll_cancel() {
             return CaptureStep::PassThrough;
@@ -842,11 +860,21 @@ impl CrossfadeEngine {
         let mut offset = 0usize;
         let mut cushion_len = 0usize;
 
-        if self.cushion_remaining > 0 {
-            let take = (resampled_stereo.len().min(self.cushion_remaining)) & !1;
+        // Dynamic net cushion: fill live ring until it genuinely holds `target_cushion_samples`
+        // (compensating for real-time SDL2 drain during cushion fill), capped at 1.5x target.
+        let max_cushion_push = self.target_cushion_samples.saturating_mul(3) / 2;
+        if self.tail.is_empty()
+            && ring_buffered_samples < self.target_cushion_samples
+            && self.cushion_pushed_samples < max_cushion_push
+        {
+            let deficit = self
+                .target_cushion_samples
+                .saturating_sub(ring_buffered_samples)
+                .min(max_cushion_push.saturating_sub(self.cushion_pushed_samples));
+            let take = (resampled_stereo.len().min(deficit)) & !1;
             if take > 0 {
                 cushion_len = take;
-                self.cushion_remaining -= take;
+                self.cushion_pushed_samples = self.cushion_pushed_samples.saturating_add(take);
                 offset = take;
             }
         }
@@ -886,7 +914,6 @@ impl CrossfadeEngine {
                 let final_samples = self.tail.len();
                 self.capturing = false;
                 self.waiting_handoff = true;
-                self.underruns_at_handoff = current_underruns;
                 let elapsed_ms = self
                     .capture_started_at
                     .map(|t| t.elapsed().as_millis())
@@ -910,11 +937,20 @@ impl CrossfadeEngine {
         }
 
         self.capture_packets = self.capture_packets.wrapping_add(1);
-        // Yield 3 ms every 3 packets (<= 8 s crossfade) or every 4 packets (> 8 s) so
-        // dual-core Cortex-A9 keeps UI/Wayland/SDL2 completely fluid while finishing capture
-        // well inside the 3000 ms live ring cushion.
-        let yield_stride = if crossfade_ms() > 8_000 { 4 } else { 3 };
-        let should_yield = self.capturing && self.capture_packets.is_multiple_of(yield_stride);
+        // Wall-clock-budgeted cooperative yield every 12 ms (invariant to Vorbis short blocks
+        // and immune to ARMv7 Linux timer_slack on thread::sleep).
+        let should_yield = if self.capturing {
+            let now = std::time::Instant::now();
+            let due = self.last_yield_at.is_none_or(|t| {
+                now.saturating_duration_since(t) >= std::time::Duration::from_millis(12)
+            });
+            if due {
+                self.last_yield_at = Some(now);
+            }
+            due
+        } else {
+            false
+        };
         if cushion_len > 0 {
             CaptureStep::CushionSlice {
                 cushion_len,

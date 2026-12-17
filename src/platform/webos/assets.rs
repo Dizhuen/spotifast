@@ -67,7 +67,7 @@ pub struct WebOsShowcaseInfo<'a> {
 #[must_use]
 pub fn effective_max_texture_side(gl_max_texture_size: Option<i32>) -> usize {
     match gl_max_texture_size {
-        Some(v) if v > 0 => (v as usize).max(64),
+        Some(v) if v > 0 => (v as usize).clamp(64, DEFAULT_MAX_TEXTURE_SIDE),
         _ => DEFAULT_MAX_TEXTURE_SIDE,
     }
 }
