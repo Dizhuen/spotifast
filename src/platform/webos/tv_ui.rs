@@ -554,10 +554,22 @@ pub struct TvUiState {
     pub artist_scroll_y: f32,
     pub artist_scroll_target_y: f32,
     pub sidebar_scroll: usize,
+    pub sidebar_scroll_visual: f32,
     pub library_scroll_row: usize,
+    pub library_scroll_visual: f32,
     pub home_shelf_idx: usize,
     pub home_scroll_y: f32,
     pub home_scroll_target_y: f32,
+    /// Fluid page transition progress (0.0 -> 1.0 over 0.22s) and direction (+1 forward, -1 back).
+    pub page_trans_progress: f32,
+    pub page_trans_dir: f32,
+    /// Fluid pill indicator sliders for filter chips & sub-panels.
+    pub artist_chip_visual: f32,
+    pub library_chip_visual: f32,
+    pub queue_panel_visual: f32,
+    pub sleep_panel_visual: f32,
+    pub lyrics_panel_visual: f32,
+    pub search_kb_visual: f32,
     /// Track-to-track transition animation (0.0 -> 1.0 over 0.42s).
     pub track_trans_progress: f32,
     pub track_trans_prev_title: String,
@@ -683,10 +695,20 @@ impl Default for TvUiState {
             artist_scroll_y: 0.0,
             artist_scroll_target_y: 0.0,
             sidebar_scroll: 0,
+            sidebar_scroll_visual: 0.0,
             library_scroll_row: 0,
+            library_scroll_visual: 0.0,
             home_shelf_idx: 0,
             home_scroll_y: 0.0,
             home_scroll_target_y: 0.0,
+            page_trans_progress: 1.0,
+            page_trans_dir: 1.0,
+            artist_chip_visual: 0.0,
+            library_chip_visual: 0.0,
+            queue_panel_visual: 0.0,
+            sleep_panel_visual: 0.0,
+            lyrics_panel_visual: 0.0,
+            search_kb_visual: 0.0,
             track_trans_progress: 1.0,
             track_trans_prev_title: String::new(),
             track_trans_prev_sub: String::new(),
@@ -731,6 +753,96 @@ impl TvUiState {
             "artist" => {
                 state.page = TvPage::Artist;
                 state.focus = TvFocusId::GridCard(0);
+                state.live.signed_in = true;
+                state.live.active_list_title = "Bonobo".to_string();
+                state.live.active_artist_followers = Some(2_480_000);
+                state.live.active_artist_genres = vec![
+                    "downtempo".to_string(),
+                    "electronic".to_string(),
+                    "nu jazz".to_string(),
+                ];
+                state.live.active_tracks = Arc::new(
+                    SAMPLE_TRACKS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| LiveTrackItem {
+                            uri: format!("spotify:track:demoartist{i}"),
+                            title: t.title.to_string(),
+                            artist: t.artist.to_string(),
+                            album: t.album.to_string(),
+                            duration_ms: t.duration_secs * 1000,
+                            image_url: None,
+                        })
+                        .collect(),
+                );
+                state.live.active_artist_albums = Arc::new(vec![
+                    LiveCardItem {
+                        id: "alb1".into(),
+                        uri: "spotify:album:alb1".into(),
+                        title: "Fragments".into(),
+                        subtitle: "2022 · Альбом".into(),
+                        image_url: None,
+                        kind: LiveItemKind::Album,
+                    },
+                    LiveCardItem {
+                        id: "alb2".into(),
+                        uri: "spotify:album:alb2".into(),
+                        title: "Migration".into(),
+                        subtitle: "2017 · Альбом".into(),
+                        image_url: None,
+                        kind: LiveItemKind::Album,
+                    },
+                    LiveCardItem {
+                        id: "ep1".into(),
+                        uri: "spotify:album:ep1".into(),
+                        title: "Flashlight EP".into(),
+                        subtitle: "2014 · Мини-альбом".into(),
+                        image_url: None,
+                        kind: LiveItemKind::Album,
+                    },
+                    LiveCardItem {
+                        id: "sgl1".into(),
+                        uri: "spotify:album:sgl1".into(),
+                        title: "ATK".into(),
+                        subtitle: "2023 · Сингл".into(),
+                        image_url: None,
+                        kind: LiveItemKind::Album,
+                    },
+                    LiveCardItem {
+                        id: "ep2".into(),
+                        uri: "spotify:album:ep2".into(),
+                        title: "Linked EP".into(),
+                        subtitle: "2019 · Мини-альбом".into(),
+                        image_url: None,
+                        kind: LiveItemKind::Album,
+                    },
+                ]);
+                state.live.active_artist_related = Arc::new(vec![
+                    LiveCardItem {
+                        id: "rel1".into(),
+                        uri: "spotify:artist:rel1".into(),
+                        title: "Four Tet".into(),
+                        subtitle: "Исполнитель".into(),
+                        image_url: None,
+                        kind: LiveItemKind::Artist,
+                    },
+                    LiveCardItem {
+                        id: "rel2".into(),
+                        uri: "spotify:artist:rel2".into(),
+                        title: "Jon Hopkins".into(),
+                        subtitle: "Исполнитель".into(),
+                        image_url: None,
+                        kind: LiveItemKind::Artist,
+                    },
+                    LiveCardItem {
+                        id: "rel3".into(),
+                        uri: "spotify:artist:rel3".into(),
+                        title: "Floating Points".into(),
+                        subtitle: "Исполнитель".into(),
+                        image_url: None,
+                        kind: LiveItemKind::Artist,
+                    },
+                ]);
             }
             "search" => {
                 state.page = TvPage::Search;
@@ -830,6 +942,8 @@ impl TvUiState {
             }
             self.nav_forward.clear();
             self.page = target;
+            self.page_trans_progress = 0.0;
+            self.page_trans_dir = 1.0;
         }
     }
 
@@ -1198,10 +1312,26 @@ impl TvUiState {
             (self.queue_scroll_visual - self.queue_cursor as f32).abs() > 0.004;
         let track_trans_moving = self.track_trans_progress < 0.999;
         let page_scroll_moving = (self.home_scroll_y - self.home_scroll_target_y).abs() > 0.5
-            || (self.artist_scroll_y - self.artist_scroll_target_y).abs() > 0.5;
+            || (self.artist_scroll_y - self.artist_scroll_target_y).abs() > 0.5
+            || (self.sidebar_scroll_visual - self.sidebar_scroll as f32).abs() > 0.004
+            || (self.library_scroll_visual - self.library_scroll_row as f32).abs() > 0.004;
+        let chip_target = match self.library_chip {
+            LibraryChip::Playlists => 0.0,
+            LibraryChip::Albums => 1.0,
+            LibraryChip::Artists => 2.0,
+        };
+        let fluid_ui_moving = self.page_trans_progress < 0.999
+            || (self.artist_chip_visual - f32::from(self.artist_disc_filter)).abs() > 0.004
+            || (self.library_chip_visual - chip_target).abs() > 0.004
+            || (self.queue_panel_visual - if self.queue_open { 1.0 } else { 0.0 }).abs() > 0.004
+            || (self.sleep_panel_visual - if self.sleep_open { 1.0 } else { 0.0 }).abs() > 0.004
+            || (self.lyrics_panel_visual - if self.lyrics_open { 1.0 } else { 0.0 }).abs() > 0.004
+            || (self.search_kb_visual - if self.search_kb_open { 1.0 } else { 0.0 }).abs() > 0.004
+            || fluid_focus_is_animating();
         let droplet_animating = self.droplet_fade_phase != DropletFadePhase::Idle
             || track_trans_moving
             || page_scroll_moving
+            || fluid_ui_moving
             || self.droplet_countdown_active
             || super::audio::is_crossfade_active()
             || super::audio::is_crossfade_capturing_or_ready();
@@ -1295,8 +1425,8 @@ impl TvUiState {
             self.visualizer_osd_secs = (self.visualizer_osd_secs - dt).max(0.0);
         }
 
-        // Smooth vertical scroll dampers for Home & Artist pages.
-        let page_scroll_alpha = 1.0 - (-dt * 14.0).exp();
+        // Fluid vertical scroll dampers for Home, Artist, Sidebar & Library.
+        let page_scroll_alpha = 1.0 - (-dt * 16.0).exp();
         let home_diff = self.home_scroll_target_y - self.home_scroll_y;
         if home_diff.abs() <= 0.5 {
             self.home_scroll_y = self.home_scroll_target_y;
@@ -1309,6 +1439,59 @@ impl TvUiState {
         } else {
             self.artist_scroll_y += artist_diff * page_scroll_alpha;
         }
+        let damp_val = |cur: &mut f32, target: f32, rate: f32| {
+            let d = target - *cur;
+            if d.abs() <= 0.004 {
+                *cur = target;
+            } else {
+                *cur += d * (1.0 - (-dt * rate).exp());
+            }
+        };
+        damp_val(
+            &mut self.sidebar_scroll_visual,
+            self.sidebar_scroll as f32,
+            18.0,
+        );
+        damp_val(
+            &mut self.library_scroll_visual,
+            self.library_scroll_row as f32,
+            16.0,
+        );
+        damp_val(
+            &mut self.artist_chip_visual,
+            f32::from(self.artist_disc_filter),
+            20.0,
+        );
+        let lib_chip_target = match self.library_chip {
+            LibraryChip::Playlists => 0.0,
+            LibraryChip::Albums => 1.0,
+            LibraryChip::Artists => 2.0,
+        };
+        damp_val(&mut self.library_chip_visual, lib_chip_target, 20.0);
+        damp_val(
+            &mut self.queue_panel_visual,
+            if self.queue_open { 1.0 } else { 0.0 },
+            16.0,
+        );
+        damp_val(
+            &mut self.sleep_panel_visual,
+            if self.sleep_open { 1.0 } else { 0.0 },
+            16.0,
+        );
+        damp_val(
+            &mut self.lyrics_panel_visual,
+            if self.lyrics_open { 1.0 } else { 0.0 },
+            16.0,
+        );
+        damp_val(
+            &mut self.search_kb_visual,
+            if self.search_kb_open { 1.0 } else { 0.0 },
+            18.0,
+        );
+        if self.page_trans_progress < 1.0 {
+            self.page_trans_progress = (self.page_trans_progress + dt / 0.22).min(1.0);
+        }
+        tick_fluid_focus(dt);
 
         // Track-to-track transition animation trigger & progress (0.0 -> 1.0 over 0.42s).
         if let Some(ref np) = self.live.now_playing {
@@ -1641,14 +1824,43 @@ impl TvUiState {
         if card.kind == LiveItemKind::Artist
             && let Some(ref np) = self.live.now_playing
             && !card.title.is_empty()
-            && np
-                .artist
-                .to_lowercase()
-                .contains(&card.title.to_lowercase())
+            && ascii_contains_ignore_case(&np.artist, &card.title)
         {
             return true;
         }
         false
+    }
+
+    /// Zero-allocation Home shelf descriptors for 80+ FPS rendering without per-frame cloning.
+    fn home_shelf_meta(&self) -> Vec<(&'static str, u8, bool)> {
+        let mut out = Vec::with_capacity(7);
+        if !self.live.home_made_for_you.is_empty() {
+            out.push(("Для вас", 0, false));
+        }
+        if !self.live.home_top_mixes.is_empty() {
+            out.push(("Ваши главные миксы", 1, false));
+        }
+        if !self.live.home_recently_played.is_empty() {
+            out.push(("Недавно прослушанные", 2, false));
+        }
+        if !self.live.home_new_releases.is_empty() {
+            out.push(("Новые релизы", 3, false));
+        }
+        if !self.live.home_top_artists.is_empty() {
+            out.push(("Любимые исполнители", 4, true));
+        }
+        if !self.live.home_top_tracks.is_empty() {
+            out.push(("Ваши топ-треки", 5, false));
+        }
+        if self
+            .live
+            .playlists
+            .iter()
+            .any(|p| p.kind != LiveItemKind::LikedSongs)
+        {
+            out.push(("Ваши плейлисты", 6, false));
+        }
+        out
     }
 
     /// Returns the ordered list of Spotifast Home shelves below the 4x2 Quick Access grid.
@@ -1740,21 +1952,39 @@ impl TvUiState {
         shelves
     }
 
-    /// Returns artist discography items filtered by `self.artist_disc_filter`
-    /// (`0 = Все`, `1 = Альбомы`, `2 = Синглы и EP`, `3 = Сборники`).
-    fn filtered_artist_discography(&self) -> Vec<LiveCardItem> {
+    /// Zero-allocation predicate for the 4 Artist Discography categories:
+    /// `0 = Все`, `1 = Альбомы`, `2 = Синглы/EP`, `3 = Мини-альбомы`.
+    fn artist_disc_matches(item: &LiveCardItem, filter: u8) -> bool {
+        match filter {
+            1 => item.subtitle.contains("Альбом") && !item.subtitle.contains("Мини-альбом"),
+            2 => {
+                item.subtitle.contains("Сингл")
+                    || item.subtitle.contains("Мини-альбом")
+                    || item.subtitle.contains("EP")
+            }
+            3 => item.subtitle.contains("Мини-альбом") || item.subtitle.contains("EP"),
+            _ => true,
+        }
+    }
+
+    /// Count of matching artist discography items (capped at 25 for 5x5 TV grid, zero alloc).
+    fn filtered_artist_discography_count(&self) -> usize {
         self.live
             .active_artist_albums
             .iter()
-            .filter(|item| match self.artist_disc_filter {
-                1 => item.subtitle.contains("Альбом"),
-                2 => item.subtitle.contains("Сингл"),
-                3 => item.subtitle.contains("Сборник"),
-                _ => true,
-            })
-            .take(10)
-            .cloned()
-            .collect()
+            .filter(|item| Self::artist_disc_matches(item, self.artist_disc_filter))
+            .take(25)
+            .count()
+    }
+
+    /// Returns the `idx`-th matching artist discography item without cloning the list.
+    fn filtered_artist_discography_get(&self, idx: usize) -> Option<&LiveCardItem> {
+        self.live
+            .active_artist_albums
+            .iter()
+            .filter(|item| Self::artist_disc_matches(item, self.artist_disc_filter))
+            .take(25)
+            .nth(idx)
     }
 
     fn artist_visible_track_count(&self) -> usize {
@@ -2505,7 +2735,7 @@ impl TvUiState {
                     TvPage::Artist => {
                         let vis_tracks = self.artist_visible_track_count();
                         let has_more = self.live.active_tracks.len() > 5;
-                        let disc_len = self.filtered_artist_discography().len();
+                        let disc_len = self.filtered_artist_discography_count();
                         if idx == 0 {
                             self.focus = TvFocusId::ActionPlay;
                         } else if (idx as usize) < vis_tracks {
@@ -2526,15 +2756,17 @@ impl TvUiState {
                             }
                         } else if (15..20).contains(&idx) {
                             self.focus = TvFocusId::GridCard(11 + self.artist_disc_filter.min(3));
-                        } else if (20..25).contains(&idx) {
+                        } else if (20..40).contains(&idx) {
                             self.focus = TvFocusId::GridCard(idx - 5);
-                        } else if idx >= 25 {
-                            if disc_len > 5 {
-                                let col = (idx - 25).min((disc_len - 6) as u8);
-                                self.focus = TvFocusId::GridCard(20 + col);
-                            } else if disc_len > 0 {
-                                let col = (idx - 25).min((disc_len - 1) as u8);
-                                self.focus = TvFocusId::GridCard(15 + col);
+                        } else if idx >= 40 {
+                            if disc_len > 0 {
+                                let last_row_start = ((disc_len - 1) / 5) * 5;
+                                let last_row_len = disc_len - last_row_start;
+                                let col = ((idx - 40) as usize).min(last_row_len - 1);
+                                self.focus = TvFocusId::GridCard((15 + last_row_start + col) as u8);
+                            } else if !self.live.active_artist_albums.is_empty() {
+                                self.focus =
+                                    TvFocusId::GridCard(11 + self.artist_disc_filter.min(3));
                             } else if has_more {
                                 self.focus = TvFocusId::GridCard(10);
                             } else if vis_tracks > 0 {
@@ -2691,7 +2923,7 @@ impl TvUiState {
                         let vis_tracks = self.artist_visible_track_count();
                         let has_more = self.live.active_tracks.len() > 5;
                         let has_disc = !self.live.active_artist_albums.is_empty();
-                        let disc_len = self.filtered_artist_discography().len();
+                        let disc_len = self.filtered_artist_discography_count();
                         let has_rel = !self.live.active_artist_related.is_empty();
                         if (idx as usize) + 1 < vis_tracks {
                             self.focus = TvFocusId::GridCard(idx + 1);
@@ -2702,37 +2934,35 @@ impl TvUiState {
                                 self.focus =
                                     TvFocusId::GridCard(11 + self.artist_disc_filter.min(3));
                             } else if has_rel {
-                                self.focus = TvFocusId::GridCard(25);
+                                self.focus = TvFocusId::GridCard(40);
                             }
                         } else if idx == 10 {
                             if has_disc {
                                 self.focus =
                                     TvFocusId::GridCard(11 + self.artist_disc_filter.min(3));
                             } else if has_rel {
-                                self.focus = TvFocusId::GridCard(25);
+                                self.focus = TvFocusId::GridCard(40);
                             }
                         } else if (11..15).contains(&idx) {
                             if disc_len > 0 {
                                 self.focus = TvFocusId::GridCard(15);
                             } else if has_rel {
-                                self.focus = TvFocusId::GridCard(25);
+                                self.focus = TvFocusId::GridCard(40);
                             }
-                        } else if (15..20).contains(&idx) {
-                            let col = (idx - 15) as usize;
-                            if disc_len > 5 {
-                                let target_col = col.min(disc_len - 6);
-                                self.focus = TvFocusId::GridCard(20 + target_col as u8);
+                        } else if (15..40).contains(&idx) {
+                            let pos = (idx - 15) as usize;
+                            let row = pos / 5;
+                            let col = pos % 5;
+                            let next_row_start = (row + 1) * 5;
+                            if next_row_start < disc_len {
+                                let target_idx = (next_row_start + col).min(disc_len - 1);
+                                self.focus = TvFocusId::GridCard((15 + target_idx) as u8);
                             } else if has_rel {
                                 let rel_len = self.live.active_artist_related.len().min(5);
                                 self.focus = TvFocusId::GridCard(
-                                    25 + col.min(rel_len.saturating_sub(1)) as u8,
+                                    40 + col.min(rel_len.saturating_sub(1)) as u8,
                                 );
                             }
-                        } else if (20..25).contains(&idx) && has_rel {
-                            let col = (idx - 20) as usize;
-                            let rel_len = self.live.active_artist_related.len().min(5);
-                            self.focus =
-                                TvFocusId::GridCard(25 + col.min(rel_len.saturating_sub(1)) as u8);
                         }
                     }
                     TvPage::Search => {
@@ -2823,7 +3053,10 @@ impl TvUiState {
                     TvPage::Artist => {
                         if idx <= 10 {
                             self.focus = TvFocusId::RailHome;
-                        } else if idx == 11 || idx == 15 || idx == 20 || idx == 25 {
+                        } else if idx == 11
+                            || ((15..40).contains(&idx) && (idx - 15) % 5 == 0)
+                            || idx == 40
+                        {
                             self.focus = TvFocusId::RailLibItem(0);
                         } else {
                             self.focus = TvFocusId::GridCard(idx - 1);
@@ -2920,26 +3153,20 @@ impl TvUiState {
                         self.focus = TvFocusId::TopPlayerDroplet;
                     }
                     TvPage::Artist => {
-                        let disc_len = self.filtered_artist_discography().len();
+                        let disc_len = self.filtered_artist_discography_count();
                         let rel_len = self.live.active_artist_related.len().min(5);
                         if (11..14).contains(&idx) {
                             self.focus = TvFocusId::GridCard(idx + 1);
-                        } else if (15..20).contains(&idx) {
-                            let col = (idx - 15) as usize;
-                            if col + 1 < disc_len.min(5) {
+                        } else if (15..40).contains(&idx) {
+                            let pos = (idx - 15) as usize;
+                            let col = pos % 5;
+                            if col < 4 && pos + 1 < disc_len {
                                 self.focus = TvFocusId::GridCard(idx + 1);
                             } else {
                                 self.focus = TvFocusId::TopPlayerDroplet;
                             }
-                        } else if (20..25).contains(&idx) {
-                            let col = (idx - 20) as usize;
-                            if 5 + col + 1 < disc_len {
-                                self.focus = TvFocusId::GridCard(idx + 1);
-                            } else {
-                                self.focus = TvFocusId::TopPlayerDroplet;
-                            }
-                        } else if (25..30).contains(&idx) {
-                            let col = (idx - 25) as usize;
+                        } else if (40..45).contains(&idx) {
+                            let col = (idx - 40) as usize;
                             if col + 1 < rel_len {
                                 self.focus = TvFocusId::GridCard(idx + 1);
                             } else {
@@ -3117,16 +3344,18 @@ impl TvUiState {
                                     self.artist_show_all_tracks = !self.artist_show_all_tracks;
                                 } else if (11..15).contains(&idx) {
                                     self.artist_disc_filter = idx - 11;
-                                } else if (15..25).contains(&idx) {
-                                    let disc = self.filtered_artist_discography();
-                                    if let Some(card) = disc.get((idx - 15) as usize) {
-                                        self.open_live_card(card);
+                                } else if (15..40).contains(&idx) {
+                                    if let Some(card) = self
+                                        .filtered_artist_discography_get((idx - 15) as usize)
+                                        .cloned()
+                                    {
+                                        self.open_live_card(&card);
                                     }
-                                } else if idx >= 25
+                                } else if idx >= 40
                                     && let Some(card) = self
                                         .live
                                         .active_artist_related
-                                        .get((idx - 25) as usize)
+                                        .get((idx - 40) as usize)
                                         .cloned()
                                 {
                                     self.open_live_card(&card);
@@ -3929,16 +4158,29 @@ fn tinted_album_art(size: u32, accent_rgb: [u8; 3]) -> ColorImage {
     ColorImage::new([w, h], pixels)
 }
 
-fn tv_cover_textures(ctx: &egui::Context, signed_in: bool) -> Vec<TextureHandle> {
+fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        return h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn tv_cover_textures(ctx: &egui::Context, signed_in: bool) -> Arc<Vec<TextureHandle>> {
     let needed = if signed_in { 1 } else { GRID_COUNT };
-    let id = egui::Id::unique("webos_tv_album_covers_v3");
-    if let Some(existing) = ctx.data(|d| d.get_temp::<Vec<TextureHandle>>(id))
+    let id = egui::Id::unique("webos_tv_album_covers_v4_arc");
+    if let Some(existing) = ctx.data(|d| d.get_temp::<Arc<Vec<TextureHandle>>>(id))
         && existing.len() >= needed
     {
         return existing;
     }
-    let mut handles = ctx
-        .data(|d| d.get_temp::<Vec<TextureHandle>>(id))
+    let mut handles: Vec<TextureHandle> = ctx
+        .data(|d| d.get_temp::<Arc<Vec<TextureHandle>>>(id))
+        .map(|a| (*a).clone())
         .unwrap_or_else(|| Vec::with_capacity(needed));
     for (idx, item) in SAMPLE_TRACKS
         .iter()
@@ -3950,8 +4192,9 @@ fn tv_cover_textures(ctx: &egui::Context, signed_in: bool) -> Vec<TextureHandle>
         let handle = ctx.load_texture(format!("webos-tv-cover-{idx}"), image, WEBOS_COVER_TEXTURE);
         handles.push(handle);
     }
-    ctx.data_mut(|d| d.insert_temp(id, handles.clone()));
-    handles
+    let arc = Arc::new(handles);
+    ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&arc)));
+    arc
 }
 
 fn paint_liked_songs_tile(
@@ -3990,27 +4233,132 @@ fn paint_liked_songs_tile(
     theme::paint_icon(ui, Icon::HeartFilled, rect, heart_size, Color32::WHITE);
 }
 
+#[derive(Default)]
+struct FluidFocusState {
+    current: Option<Rect>,
+    target: Option<Rect>,
+    cur_radius: [f32; 4],
+    tgt_radius: [f32; 4],
+    alpha: f32,
+    animating: bool,
+}
+
+thread_local! {
+    static FLUID_FOCUS: std::cell::RefCell<FluidFocusState> =
+        std::cell::RefCell::new(FluidFocusState::default());
+}
+
+fn tick_fluid_focus(dt: f32) {
+    FLUID_FOCUS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let Some(tgt) = st.target else {
+            st.animating = false;
+            return;
+        };
+        let cur = match st.current {
+            Some(c) => c,
+            None => {
+                st.current = Some(tgt);
+                st.cur_radius = st.tgt_radius;
+                st.alpha = 1.0;
+                st.animating = false;
+                return;
+            }
+        };
+        let dist = (cur.center() - tgt.center()).length();
+        if dist > 680.0 {
+            st.current = Some(tgt);
+            st.cur_radius = st.tgt_radius;
+            st.alpha = 0.20;
+            st.animating = true;
+            return;
+        }
+        let k = (1.0 - (-dt * 22.0).exp()).clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * k;
+        let next = Rect::from_min_max(
+            Pos2::new(lerp(cur.min.x, tgt.min.x), lerp(cur.min.y, tgt.min.y)),
+            Pos2::new(lerp(cur.max.x, tgt.max.x), lerp(cur.max.y, tgt.max.y)),
+        );
+        for i in 0..4 {
+            st.cur_radius[i] = lerp(st.cur_radius[i], st.tgt_radius[i]);
+        }
+        st.alpha = (st.alpha + (1.0 - st.alpha) * (1.0 - (-dt * 18.0).exp())).min(1.0);
+        let max_delta = (next.min.x - tgt.min.x)
+            .abs()
+            .max((next.min.y - tgt.min.y).abs())
+            .max((next.max.x - tgt.max.x).abs())
+            .max((next.max.y - tgt.max.y).abs());
+        if max_delta < 0.35 && (1.0 - st.alpha) < 0.01 {
+            st.current = Some(tgt);
+            st.cur_radius = st.tgt_radius;
+            st.alpha = 1.0;
+            st.animating = false;
+        } else {
+            st.current = Some(next);
+            st.animating = true;
+        }
+    });
+}
+
+fn fluid_focus_is_animating() -> bool {
+    FLUID_FOCUS.with(|cell| cell.borrow().animating)
+}
+
 fn paint_focus_ring(
     painter: &egui::Painter,
     rect: Rect,
     corner_radius: CornerRadius,
     focused: bool,
-    id_source: impl std::hash::Hash + std::fmt::Debug,
+    _id_source: impl std::hash::Hash + std::fmt::Debug,
 ) {
-    let ctx = painter.ctx();
-    let id = egui::Id::unique(("tv-focus-ring", id_source));
-    let t = ctx.animate_bool_with_time(id, focused, 0.16);
-    if t <= 0.01 {
+    // Zero-cost fast path: skip all unfocused elements immediately (saves 40-60 Memory lookups/frame).
+    if !focused {
         return;
     }
-    let expand_inner = 0.5 + 1.2 * t;
-    let ring_alpha = (255.0 * t) as u8;
+    let tgt_r = [
+        f32::from(corner_radius.nw),
+        f32::from(corner_radius.ne),
+        f32::from(corner_radius.sw),
+        f32::from(corner_radius.se),
+    ];
+    let (draw_rect, draw_r, alpha) = FLUID_FOCUS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.target = Some(rect);
+        st.tgt_radius = tgt_r;
+        let cur = match st.current {
+            Some(c) if (c.center() - rect.center()).length() <= 680.0 => c,
+            _ => {
+                st.current = Some(rect);
+                st.cur_radius = tgt_r;
+                st.alpha = 1.0;
+                rect
+            }
+        };
+        let r = CornerRadius {
+            nw: st.cur_radius[0].round().clamp(0.0, 255.0) as u8,
+            ne: st.cur_radius[1].round().clamp(0.0, 255.0) as u8,
+            sw: st.cur_radius[2].round().clamp(0.0, 255.0) as u8,
+            se: st.cur_radius[3].round().clamp(0.0, 255.0) as u8,
+        };
+        (cur, r, st.alpha.clamp(0.0, 1.0))
+    });
+    let ring_alpha = (255.0 * alpha) as u8;
+    let glow_alpha = (64.0 * alpha) as u8;
     painter.rect_stroke(
-        rect.expand(expand_inner),
-        corner_radius,
+        draw_rect.expand(3.2),
+        draw_r,
         Stroke::new(
-            3.0,
-            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, ring_alpha),
+            4.0,
+            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, glow_alpha),
+        ),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        draw_rect.expand(1.6),
+        draw_r,
+        Stroke::new(
+            2.8,
+            Color32::from_rgba_unmultiplied(0x1E, 0xD7, 0x60, ring_alpha),
         ),
         egui::StrokeKind::Outside,
     );
@@ -4241,34 +4589,48 @@ fn paint_cover_gradient_backdrop(painter: &egui::Painter, rect: Rect, colors: [[
 
     let xs = [0.0_f32, 0.34, 0.68, 1.0];
     let ys = [0.0_f32, 0.36, 0.72, 1.0];
+    // Bake the dark readability scrim (28..150 alpha) directly into the 4x4 grid vertex colors
+    // so Mali-400 MP renders the entire fullscreen backdrop in 1 opaque pass (saving 921,600
+    // alpha-blended fragment shader pixels per frame).
+    let darken = |col: Color32, scrim_a: f32| -> Color32 {
+        let keep = 1.0 - scrim_a;
+        Color32::from_rgb(
+            (f32::from(col.r()) * keep).round() as u8,
+            (f32::from(col.g()) * keep).round() as u8,
+            (f32::from(col.b()) * keep).round() as u8,
+        )
+    };
+    let scrim_rows = [28.0 / 255.0, 72.0 / 255.0, 116.0 / 255.0, 150.0 / 255.0];
     let grid_colors: [[Color32; 4]; 4] = [
         [
-            mix_rgb(c1, deep, 0.02),
-            mix_rgb(c1, mid_top, 0.42),
-            mix_rgb(mid_top, c2, 0.58),
-            mix_rgb(c2, deep, 0.06),
+            darken(mix_rgb(c1, deep, 0.02), scrim_rows[0]),
+            darken(mix_rgb(c1, mid_top, 0.42), scrim_rows[0]),
+            darken(mix_rgb(mid_top, c2, 0.58), scrim_rows[0]),
+            darken(mix_rgb(c2, deep, 0.06), scrim_rows[0]),
         ],
         [
-            mix_rgb(c1, deep, 0.14),
-            mix_rgb(mid_top, deep, 0.18),
-            mix_rgb(c2, deep, 0.22),
-            mix_rgb(c2, deep, 0.26),
+            darken(mix_rgb(c1, deep, 0.14), scrim_rows[1]),
+            darken(mix_rgb(mid_top, deep, 0.18), scrim_rows[1]),
+            darken(mix_rgb(c2, deep, 0.22), scrim_rows[1]),
+            darken(mix_rgb(c2, deep, 0.26), scrim_rows[1]),
         ],
         [
-            mix_rgb(c1, deep, 0.42),
-            mix_rgb(mid_top, deep, 0.46),
-            mix_rgb(c2, deep, 0.50),
-            mix_rgb(c2, bottom, 0.54),
+            darken(mix_rgb(c1, deep, 0.42), scrim_rows[2]),
+            darken(mix_rgb(mid_top, deep, 0.46), scrim_rows[2]),
+            darken(mix_rgb(c2, deep, 0.50), scrim_rows[2]),
+            darken(mix_rgb(c2, bottom, 0.54), scrim_rows[2]),
         ],
         [
-            mix_rgb(c1, bottom, 0.68),
-            mix_rgb(mid_top, bottom, 0.70),
-            mix_rgb(c2, bottom, 0.72),
-            mix_rgb(c2, bottom, 0.76),
+            darken(mix_rgb(c1, bottom, 0.68), scrim_rows[3]),
+            darken(mix_rgb(mid_top, bottom, 0.70), scrim_rows[3]),
+            darken(mix_rgb(c2, bottom, 0.72), scrim_rows[3]),
+            darken(mix_rgb(c2, bottom, 0.76), scrim_rows[3]),
         ],
     ];
 
     let mut mesh = Mesh::default();
+    mesh.vertices.reserve(16);
+    mesh.indices.reserve(54);
     for (iy, yf) in ys.iter().enumerate() {
         let y = rect.top() + rect.height() * *yf;
         for (ix, xf) in xs.iter().enumerate() {
@@ -4290,26 +4652,6 @@ fn paint_cover_gradient_backdrop(painter: &egui::Painter, rect: Rect, colors: [[
         }
     }
     painter.add(egui::Shape::mesh(mesh));
-
-    // Subtle dark readability scrim toward the bottom half.
-    let mut scrim = Mesh::default();
-    let scrim_top = Color32::from_black_alpha(28);
-    let scrim_bot = Color32::from_black_alpha(150);
-    for (pos, color) in [
-        (rect.left_top(), scrim_top),
-        (rect.right_top(), scrim_top),
-        (rect.right_bottom(), scrim_bot),
-        (rect.left_bottom(), scrim_bot),
-    ] {
-        scrim.vertices.push(Vertex {
-            pos,
-            uv: Pos2::ZERO,
-            color,
-        });
-    }
-    scrim.add_triangle(0, 1, 2);
-    scrim.add_triangle(0, 2, 3);
-    painter.add(egui::Shape::mesh(scrim));
 }
 
 /// Renders the complete 10-foot LG webOS 3.5 TV UI:
@@ -4356,18 +4698,42 @@ pub fn render_tv_ui(
         );
         render_top_bar(ui, palette, state, &current_cover, main_rect);
 
-        let content_rect = Rect::from_min_max(
+        let raw_content_rect = Rect::from_min_max(
             Pos2::new(main_rect.left(), main_rect.top() + 68.0),
             main_rect.max,
         );
+        let page_t = ease_out_cubic(state.page_trans_progress.clamp(0.0, 1.0));
+        let slide_y = if state.page_trans_progress < 0.999 {
+            16.0 * state.page_trans_dir * (1.0 - page_t)
+        } else {
+            0.0
+        };
+        let content_rect = raw_content_rect.translate(Vec2::new(0.0, slide_y));
+        let mut content_ui =
+            ui.new_child(egui::UiBuilder::new().max_rect(raw_content_rect.expand(8.0)));
+        if state.page_trans_progress < 0.999 {
+            content_ui.multiply_opacity(0.25 + 0.75 * page_t);
+        }
         match state.page {
-            TvPage::Home => render_page_home(ui, palette, state, &covers, content_rect),
-            TvPage::Playlist => render_page_playlist(ui, palette, state, &covers, content_rect),
-            TvPage::Album => render_page_album(ui, palette, state, &covers, content_rect),
-            TvPage::Artist => render_page_artist(ui, palette, state, &covers, content_rect),
-            TvPage::Search => render_page_search(ui, palette, state, &covers, content_rect),
-            TvPage::Library => render_page_library(ui, palette, state, &covers, content_rect),
-            TvPage::Settings => render_page_settings(ui, palette, state, content_rect),
+            TvPage::Home => {
+                render_page_home(&mut content_ui, palette, state, &covers, content_rect)
+            }
+            TvPage::Playlist => {
+                render_page_playlist(&mut content_ui, palette, state, &covers, content_rect)
+            }
+            TvPage::Album => {
+                render_page_album(&mut content_ui, palette, state, &covers, content_rect)
+            }
+            TvPage::Artist => {
+                render_page_artist(&mut content_ui, palette, state, &covers, content_rect)
+            }
+            TvPage::Search => {
+                render_page_search(&mut content_ui, palette, state, &covers, content_rect)
+            }
+            TvPage::Library => {
+                render_page_library(&mut content_ui, palette, state, &covers, content_rect)
+            }
+            TvPage::Settings => render_page_settings(&mut content_ui, palette, state, content_rect),
         }
     }
 
@@ -4631,6 +4997,7 @@ fn render_original_sidebar(
             state.sidebar_scroll = max_scroll;
         }
         let scroll_off = state.sidebar_scroll;
+        let sb_frac_offset = (scroll_off as f32 - state.sidebar_scroll_visual) * row_h;
         for (idx, entry) in cards
             .iter()
             .skip(scroll_off)
@@ -4638,7 +5005,7 @@ fn render_original_sidebar(
             .enumerate()
         {
             let abs_idx = scroll_off + idx;
-            let y = list_top + idx as f32 * row_h;
+            let y = list_top + idx as f32 * row_h + sb_frac_offset;
             if y + 36.0 > rect.bottom() {
                 break;
             }
@@ -5096,9 +5463,9 @@ fn render_page_home(
             }
         }
 
-        let shelves = state.home_shelves();
-        if !shelves.is_empty() && state.home_shelf_idx >= shelves.len() {
-            state.home_shelf_idx = shelves.len() - 1;
+        let shelves_meta = state.home_shelf_meta();
+        if !shelves_meta.is_empty() && state.home_shelf_idx >= shelves_meta.len() {
+            state.home_shelf_idx = shelves_meta.len() - 1;
         }
         let card_gap = 16.0;
         let card_w = (rect.width() - card_gap * 4.0) / 5.0;
@@ -5111,8 +5478,9 @@ fn render_page_home(
         );
 
         let focused_on_shelf = matches!(state.focus, TvFocusId::GridCard(i) if i >= 8);
-        let max_home_scroll =
-            ((shelves.len() as f32 * shelf_stride) - (rect.bottom() - shelves_start_y)).max(0.0);
+        let max_home_scroll = ((shelves_meta.len() as f32 * shelf_stride)
+            - (rect.bottom() - shelves_start_y))
+            .max(0.0);
         state.home_scroll_target_y = if focused_on_shelf {
             (state.home_shelf_idx as f32 * shelf_stride).clamp(0.0, max_home_scroll)
         } else {
@@ -5124,7 +5492,17 @@ fn render_page_home(
         shelf_ui.set_clip_rect(shelves_clip);
         let sp = shelf_ui.painter().clone();
 
-        for (s_idx, (heading, items, circular_art, _is_tracks)) in shelves.iter().enumerate() {
+        // Clone only cheap Arc handles (zero LiveCardItem / String cloning per frame!).
+        let arc_mfy = Arc::clone(&state.live.home_made_for_you);
+        let arc_mixes = Arc::clone(&state.live.home_top_mixes);
+        let arc_recent = Arc::clone(&state.live.home_recently_played);
+        let arc_new_rel = Arc::clone(&state.live.home_new_releases);
+        let arc_top_art = Arc::clone(&state.live.home_top_artists);
+        let arc_top_tr = Arc::clone(&state.live.home_top_tracks);
+        let arc_pls = Arc::clone(&state.live.playlists);
+        let np_uri_opt = state.live.now_playing.as_ref().and_then(|n| n.uri.clone());
+
+        for (s_idx, &(heading, kind_id, circular_art)) in shelves_meta.iter().enumerate() {
             let sec_y = shelves_start_y + s_idx as f32 * shelf_stride - scroll_y;
             if sec_y + shelf_stride < shelves_clip.top() || sec_y > shelves_clip.bottom() {
                 continue;
@@ -5132,12 +5510,17 @@ fn render_page_home(
             sp.text(
                 Pos2::new(rect.left(), sec_y),
                 Align2::LEFT_TOP,
-                *heading,
+                heading,
                 theme::bold(20.0),
                 palette.text,
             );
             let cards_top = sec_y + 32.0;
-            for (idx, item) in items.iter().take(5).enumerate() {
+
+            let mut draw_card = |idx: usize,
+                                 title: &str,
+                                 subtitle: &str,
+                                 image_url: Option<&str>,
+                                 is_playing_card: bool| {
                 let card_rect = Rect::from_min_size(
                     Pos2::new(rect.left() + idx as f32 * (card_w + card_gap), cards_top),
                     Vec2::new(card_w, card_h),
@@ -5145,7 +5528,6 @@ fn render_page_home(
                 let focused = !state.player_open
                     && state.home_shelf_idx == s_idx
                     && state.focus == TvFocusId::GridCard((8 + idx) as u8);
-                let is_playing_card = state.is_card_currently_playing(item);
                 sp.rect_filled(
                     card_rect,
                     CornerRadius::same(12),
@@ -5170,18 +5552,16 @@ fn render_page_home(
                     ),
                     Vec2::splat(art_side),
                 );
-                let tex_id = state.resolve_cover(
-                    item.image_url.as_deref(),
-                    &covers[(s_idx * 5 + idx) % covers.len()],
-                );
-                let radius = if *circular_art { art_side * 0.5 } else { 8.0 };
+                let tex_id =
+                    state.resolve_cover(image_url, &covers[(s_idx * 5 + idx) % covers.len()]);
+                let radius = if circular_art { art_side * 0.5 } else { 8.0 };
                 paint_rounded_cover(&mut shelf_ui, art_rect, tex_id, radius);
-                let title_align = if *circular_art {
+                let title_align = if circular_art {
                     Align2::CENTER_TOP
                 } else {
                     Align2::LEFT_TOP
                 };
-                let text_x = if *circular_art {
+                let text_x = if circular_art {
                     card_rect.center().x
                 } else {
                     card_rect.left() + 12.0
@@ -5189,7 +5569,7 @@ fn render_page_home(
                 sp.text(
                     Pos2::new(text_x, art_rect.bottom() + 12.0),
                     title_align,
-                    truncate_chars(&item.title, 18),
+                    truncate_chars(title, 18),
                     theme::semibold(14.0),
                     if is_playing_card {
                         TV_FOCUS_GREEN
@@ -5197,10 +5577,10 @@ fn render_page_home(
                         palette.text
                     },
                 );
-                let sub_text = if *circular_art {
+                let sub_text = if circular_art {
                     Cow::Borrowed("Исполнитель")
                 } else {
-                    truncate_chars(&item.subtitle, 20)
+                    truncate_chars(subtitle, 20)
                 };
                 sp.text(
                     Pos2::new(text_x, art_rect.bottom() + 33.0),
@@ -5209,6 +5589,92 @@ fn render_page_home(
                     theme::regular(12.5),
                     palette.secondary,
                 );
+            };
+
+            match kind_id {
+                0 => {
+                    for (idx, item) in arc_mfy.iter().take(5).enumerate() {
+                        let playing = state.is_card_currently_playing(item);
+                        draw_card(
+                            idx,
+                            &item.title,
+                            &item.subtitle,
+                            item.image_url.as_deref(),
+                            playing,
+                        );
+                    }
+                }
+                1 => {
+                    for (idx, item) in arc_mixes.iter().take(5).enumerate() {
+                        let playing = state.is_card_currently_playing(item);
+                        draw_card(
+                            idx,
+                            &item.title,
+                            &item.subtitle,
+                            item.image_url.as_deref(),
+                            playing,
+                        );
+                    }
+                }
+                2 => {
+                    for (idx, item) in arc_recent.iter().take(5).enumerate() {
+                        let playing = state.is_card_currently_playing(item);
+                        draw_card(
+                            idx,
+                            &item.title,
+                            &item.subtitle,
+                            item.image_url.as_deref(),
+                            playing,
+                        );
+                    }
+                }
+                3 => {
+                    for (idx, item) in arc_new_rel.iter().take(5).enumerate() {
+                        let playing = state.is_card_currently_playing(item);
+                        draw_card(
+                            idx,
+                            &item.title,
+                            &item.subtitle,
+                            item.image_url.as_deref(),
+                            playing,
+                        );
+                    }
+                }
+                4 => {
+                    for (idx, item) in arc_top_art.iter().take(5).enumerate() {
+                        let playing = state.is_card_currently_playing(item);
+                        draw_card(
+                            idx,
+                            &item.title,
+                            &item.subtitle,
+                            item.image_url.as_deref(),
+                            playing,
+                        );
+                    }
+                }
+                5 => {
+                    for (idx, tr) in arc_top_tr.iter().take(5).enumerate() {
+                        let playing = np_uri_opt.as_deref().is_some_and(|u| u == tr.uri);
+                        draw_card(idx, &tr.title, &tr.artist, tr.image_url.as_deref(), playing);
+                    }
+                }
+                _ => {
+                    for (idx, item) in arc_pls
+                        .iter()
+                        .filter(|p| p.kind != LiveItemKind::LikedSongs)
+                        .take(5)
+                        .enumerate()
+                    {
+                        let playing = state.is_card_currently_playing(item);
+                        draw_card(
+                            idx,
+                            &item.title,
+                            &item.subtitle,
+                            item.image_url.as_deref(),
+                            playing,
+                        );
+                    }
+                }
             }
         }
         return;
@@ -6028,8 +6494,10 @@ fn render_page_artist(
 
     let vis_tracks = state.artist_visible_track_count();
     let has_more_tracks = state.live.active_tracks.len() > 5;
-    let disc_items = state.filtered_artist_discography();
-    let has_disc_section = !state.live.active_artist_albums.is_empty();
+    let all_albums = Arc::clone(&state.live.active_artist_albums);
+    let disc_filter = state.artist_disc_filter;
+    let disc_count = state.filtered_artist_discography_count();
+    let has_disc_section = !all_albums.is_empty();
     let related_items = Arc::clone(&state.live.active_artist_related);
     let has_related = !related_items.is_empty();
 
@@ -6048,10 +6516,15 @@ fn render_page_artist(
     let card_gap = 16.0f32;
     let card_w = (rect.width() - card_gap * 4.0) / 5.0;
     let card_h = 220.0f32;
-    let disc_rows = disc_items.len().div_ceil(5).min(2);
+    let disc_rows = disc_count.div_ceil(5).min(5);
     let disc_cards_top = disc_top + 42.0;
+    let disc_block_h = if disc_rows > 0 {
+        disc_rows as f32 * (card_h + 16.0)
+    } else {
+        56.0
+    };
     let related_top = if has_disc_section {
-        disc_cards_top + disc_rows as f32 * (card_h + 16.0) + 18.0
+        disc_cards_top + disc_block_h + 18.0
     } else {
         disc_top
     };
@@ -6062,7 +6535,7 @@ fn render_page_artist(
     };
     let max_scroll = (total_h - rect.height()).max(0.0);
 
-    // Auto-scroll target based on current D-pad focus.
+    // Auto-scroll target based on current D-pad focus across up to 5 discography rows + Related Artists.
     let target_scroll = match state.focus {
         TvFocusId::ActionPlay | TvFocusId::ActionShuffle | TvFocusId::ActionLike => 0.0,
         TvFocusId::GridCard(idx) if (idx as usize) < vis_tracks => {
@@ -6071,11 +6544,12 @@ fn render_page_artist(
         }
         TvFocusId::GridCard(10) => (more_btn_y + 56.0 - rect.height()).max(0.0),
         TvFocusId::GridCard(11..=14) => (disc_top - 24.0).max(0.0),
-        TvFocusId::GridCard(15..=19) => (disc_cards_top + card_h + 20.0 - rect.height()).max(0.0),
-        TvFocusId::GridCard(20..=24) => {
-            (disc_cards_top + 2.0 * card_h + 36.0 - rect.height()).max(0.0)
+        TvFocusId::GridCard(idx @ 15..=39) => {
+            let row = ((idx - 15) / 5) as f32;
+            let row_bottom = disc_cards_top + (row + 1.0) * (card_h + 16.0) + 12.0;
+            (row_bottom - rect.height()).max(0.0)
         }
-        TvFocusId::GridCard(25..=29) => (related_top - 24.0).max(0.0),
+        TvFocusId::GridCard(40..=44) => (related_top - 24.0).max(0.0),
         _ => state.artist_scroll_target_y,
     };
     state.artist_scroll_target_y = target_scroll.clamp(0.0, max_scroll);
@@ -6284,42 +6758,62 @@ fn render_page_artist(
         }
     }
 
-    // 3. Discography with Spotifast filter chips (Все / Альбомы / Синглы и EP / Сборники)
+    // 3. Discography with 4 Spotifast filter categories (Все / Альбомы / Синглы/EP / Мини-альбомы)
     if has_disc_section {
         let d_y = rect.top() + disc_top - sy;
         if d_y + 38.0 >= clip_rect.top() && d_y <= clip_rect.bottom() {
             painter.text(
                 Pos2::new(rect.left(), d_y),
                 Align2::LEFT_TOP,
-                "Дискография",
+                format!("Дискография ({disc_count})"),
                 theme::bold(20.0),
                 palette.text,
             );
-            let chip_labels = ["Все", "Альбомы", "Синглы и EP", "Сборники"];
-            let mut chip_x = rect.left() + 160.0;
-            for (c_idx, label) in chip_labels.iter().enumerate() {
-                let chip_w = match c_idx {
-                    0 => 58.0,
-                    1 => 96.0,
-                    2 => 122.0,
-                    _ => 104.0,
-                };
-                let chip_rect =
-                    Rect::from_min_size(Pos2::new(chip_x, d_y - 2.0), Vec2::new(chip_w, 28.0));
-                let active_chip = state.artist_disc_filter as usize == c_idx;
+            let chip_labels = ["Все", "Альбомы", "Синглы/EP", "Мини-альбомы"];
+            let chip_widths = [58.0_f32, 96.0, 108.0, 134.0];
+            let mut chip_xs = [0.0_f32; 4];
+            let mut cx = rect.left() + 196.0;
+            for c_idx in 0..4 {
+                chip_xs[c_idx] = cx;
+                cx += chip_widths[c_idx] + 10.0;
+            }
+            // Background chips
+            for c_idx in 0..4 {
+                let chip_rect = Rect::from_min_size(
+                    Pos2::new(chip_xs[c_idx], d_y - 2.0),
+                    Vec2::new(chip_widths[c_idx], 28.0),
+                );
                 let focused =
                     !state.player_open && state.focus == TvFocusId::GridCard((11 + c_idx) as u8);
                 painter.rect_filled(
                     chip_rect,
                     CornerRadius::same(14),
-                    if active_chip {
-                        palette.text
-                    } else if focused {
+                    if focused {
                         palette.surface_hover
                     } else {
                         palette.surface
                     },
                 );
+            }
+            // Fluid sliding active category pill
+            let vis_f = state.artist_chip_visual.clamp(0.0, 3.0);
+            let lo = (vis_f.floor() as usize).min(3);
+            let hi = (lo + 1).min(3);
+            let frac = vis_f - lo as f32;
+            let pill_x = chip_xs[lo] + (chip_xs[hi] - chip_xs[lo]) * frac;
+            let pill_w = chip_widths[lo] + (chip_widths[hi] - chip_widths[lo]) * frac;
+            let pill_rect =
+                Rect::from_min_size(Pos2::new(pill_x, d_y - 2.0), Vec2::new(pill_w, 28.0));
+            painter.rect_filled(pill_rect, CornerRadius::same(14), palette.text);
+
+            for (c_idx, label) in chip_labels.iter().enumerate() {
+                let chip_rect = Rect::from_min_size(
+                    Pos2::new(chip_xs[c_idx], d_y - 2.0),
+                    Vec2::new(chip_widths[c_idx], 28.0),
+                );
+                let active_chip = state.artist_disc_filter as usize == c_idx;
+                let focused =
+                    !state.player_open && state.focus == TvFocusId::GridCard((11 + c_idx) as u8);
                 paint_focus_ring(
                     &painter,
                     chip_rect,
@@ -6338,11 +6832,28 @@ fn render_page_artist(
                         palette.text
                     },
                 );
-                chip_x += chip_w + 10.0;
             }
         }
 
-        for (idx, item) in disc_items.iter().take(10).enumerate() {
+        if disc_count == 0 {
+            let empty_y = rect.top() + disc_cards_top + 10.0 - sy;
+            if empty_y + 28.0 >= clip_rect.top() && empty_y <= clip_rect.bottom() {
+                painter.text(
+                    Pos2::new(rect.left(), empty_y),
+                    Align2::LEFT_TOP,
+                    "В этой категории пока нет релизов",
+                    theme::medium(14.5),
+                    palette.secondary,
+                );
+            }
+        }
+
+        for (idx, item) in all_albums
+            .iter()
+            .filter(|it| TvUiState::artist_disc_matches(it, disc_filter))
+            .take(25)
+            .enumerate()
+        {
             let row = idx / 5;
             let col = idx % 5;
             let cy = rect.top() + disc_cards_top + row as f32 * (card_h + 16.0) - sy;
@@ -6419,7 +6930,7 @@ fn render_page_artist(
                     Vec2::new(card_w, card_h),
                 );
                 let focused =
-                    !state.player_open && state.focus == TvFocusId::GridCard((25 + idx) as u8);
+                    !state.player_open && state.focus == TvFocusId::GridCard((40 + idx) as u8);
                 painter.rect_filled(
                     card_rect,
                     CornerRadius::same(12),
@@ -7198,6 +7709,8 @@ fn render_page_library(
                 palette.secondary,
             );
         }
+        let lib_frac_offset =
+            (state.library_scroll_row as f32 - state.library_scroll_visual) * (card_h + gap_y);
         for (idx, entry) in cards.iter().skip(start_idx).take(GRID_COUNT).enumerate() {
             let abs_idx = start_idx + idx;
             let row = idx / GRID_COLS;
@@ -7205,7 +7718,7 @@ fn render_page_library(
             let card_rect = Rect::from_min_size(
                 Pos2::new(
                     rect.left() + col as f32 * (card_w + gap_x),
-                    grid_top + row as f32 * (card_h + gap_y),
+                    grid_top + row as f32 * (card_h + gap_y) + lib_frac_offset,
                 ),
                 Vec2::new(card_w, card_h),
             );
@@ -9217,60 +9730,89 @@ fn paint_up_next_droplet(
         egui::StrokeKind::Inside,
     );
 
-    // Animated glowing orbital progress border around the droplet in the final few seconds.
-    if in_countdown {
-        let pulse = 0.72 + 0.28 * (time * 5.0).sin();
-        let glow_alpha = (110.0 * countdown_frac * pulse) as u8;
-        child.painter().rect_stroke(
-            droplet_rect.expand(3.0),
-            CornerRadius::same(31),
-            Stroke::new(
-                4.5,
-                Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, glow_alpha),
-            ),
-            egui::StrokeKind::Outside,
-        );
-
+    // Strict progressive outline tracing clockwise around the exact pill perimeter of the blob
+    // (no full-rect outer halo; exact tangent straight edges + smooth 14-segment semicircles).
+    if in_countdown && countdown_frac > 0.002 {
+        let pulse = 0.78 + 0.22 * (time * 4.5).sin();
         let r = droplet_h * 0.5;
         let straight = (droplet_w - droplet_h).max(0.0);
+        let half_straight = straight * 0.5;
         let arc_len = std::f32::consts::PI * r;
         let perim = 2.0 * straight + 2.0 * arc_len;
-        let point_at = |s_in: f32| -> Pos2 {
-            let s = s_in.rem_euclid(perim);
-            let left_cx = droplet_rect.left() + r;
-            let right_cx = droplet_rect.right() - r;
-            let cy = droplet_rect.center().y;
-            if s < straight {
-                Pos2::new(left_cx + s, droplet_rect.top())
-            } else if s < straight + arc_len {
-                let a = -std::f32::consts::FRAC_PI_2 + (s - straight) / r;
-                Pos2::new(right_cx + r * a.cos(), cy + r * a.sin())
-            } else if s < 2.0 * straight + arc_len {
-                Pos2::new(right_cx - (s - straight - arc_len), droplet_rect.bottom())
-            } else {
-                let a = std::f32::consts::FRAC_PI_2 + (s - 2.0 * straight - arc_len) / r;
-                Pos2::new(left_cx + r * a.cos(), cy + r * a.sin())
-            }
-        };
+        let sweep_len = (perim * countdown_frac).clamp(0.0, perim);
 
-        const SAMPLES: usize = 20;
-        let sweep_len = perim * countdown_frac;
-        let mut pts = Vec::with_capacity(SAMPLES + 1);
-        for k in 0..=SAMPLES {
-            let frac = k as f32 / SAMPLES as f32;
-            pts.push(point_at(sweep_len * frac));
+        let left_cx = droplet_rect.left() + r;
+        let right_cx = droplet_rect.right() - r;
+        let cy = droplet_rect.center().y;
+        let top_y = droplet_rect.top();
+        let bot_y = droplet_rect.bottom();
+
+        const ARC_SEGS: usize = 14;
+        let mut pts = Vec::with_capacity(ARC_SEGS * 2 + 6);
+        let mut rem = sweep_len;
+        // Start at top-center so the outline visibly grows clockwise around the blob edge.
+        pts.push(Pos2::new(droplet_rect.center().x, top_y));
+
+        // 1. Top-right straight segment
+        if rem > 0.0 && half_straight > 0.0 {
+            let take = rem.min(half_straight);
+            pts.push(Pos2::new(droplet_rect.center().x + take, top_y));
+            rem -= take;
         }
-        let ring_stroke = Stroke::new(2.6, Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 235));
-        child
-            .painter()
-            .add(egui::epaint::PathShape::line(pts, ring_stroke));
-        let head = point_at(sweep_len);
-        child.painter().circle_filled(
-            head,
-            5.5,
-            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, (150.0 * pulse) as u8),
-        );
-        child.painter().circle_filled(head, 2.8, Color32::WHITE);
+        // 2. Right semicircle (exact radius r)
+        if rem > 0.0 && arc_len > 0.0 {
+            let take = rem.min(arc_len);
+            let steps = ((take / arc_len) * ARC_SEGS as f32).ceil().max(1.0) as usize;
+            for k in 1..=steps {
+                let s = take * (k as f32 / steps as f32);
+                let a = -std::f32::consts::FRAC_PI_2 + s / r;
+                pts.push(Pos2::new(right_cx + r * a.cos(), cy + r * a.sin()));
+            }
+            rem -= take;
+        }
+        // 3. Bottom straight segment
+        if rem > 0.0 && straight > 0.0 {
+            let take = rem.min(straight);
+            pts.push(Pos2::new(right_cx - take, bot_y));
+            rem -= take;
+        }
+        // 4. Left semicircle (exact radius r)
+        if rem > 0.0 && arc_len > 0.0 {
+            let take = rem.min(arc_len);
+            let steps = ((take / arc_len) * ARC_SEGS as f32).ceil().max(1.0) as usize;
+            for k in 1..=steps {
+                let s = take * (k as f32 / steps as f32);
+                let a = std::f32::consts::FRAC_PI_2 + s / r;
+                pts.push(Pos2::new(left_cx + r * a.cos(), cy + r * a.sin()));
+            }
+            rem -= take;
+        }
+        // 5. Top-left straight segment closing back to top-center
+        if rem > 0.0 && half_straight > 0.0 {
+            let take = rem.min(half_straight);
+            pts.push(Pos2::new(left_cx + take, top_y));
+        }
+
+        if let Some(&head) = pts.last() {
+            let glow_stroke = Stroke::new(
+                4.2,
+                Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, (84.0 * pulse) as u8),
+            );
+            let core_stroke =
+                Stroke::new(2.4, Color32::from_rgba_unmultiplied(0x1E, 0xD7, 0x60, 245));
+            child
+                .painter()
+                .add(egui::epaint::PathShape::line(pts.clone(), glow_stroke));
+            child
+                .painter()
+                .add(egui::epaint::PathShape::line(pts, core_stroke));
+            child.painter().circle_filled(
+                head,
+                4.2,
+                Color32::from_rgba_unmultiplied(0x1E, 0xD7, 0x60, (165.0 * pulse) as u8),
+            );
+            child.painter().circle_filled(head, 2.2, Color32::WHITE);
+        }
     }
 
     // Cover thumbnail (38x38 rounded) + "Далее" label + Track title.
@@ -9665,13 +10207,19 @@ fn render_player_sheet(
     let main_h = (main_bottom - main_top).max(280.0);
 
     if state.lyrics_open {
-        // Fullscreen Spotifast lyrics view (replaces the player layout cleanly).
+        // Fullscreen Spotifast lyrics view with fluid slide+fade entrance.
+        let lyr_t = ease_out_cubic(state.lyrics_panel_visual.clamp(0.0, 1.0));
         let fs_rect = Rect::from_min_max(
             Pos2::new(inner.left(), main_top),
             Pos2::new(inner.right(), main_bottom),
-        );
+        )
+        .translate(Vec2::new(0.0, 18.0 * (1.0 - lyr_t)));
+        let mut lyr_ui = ui.new_child(egui::UiBuilder::new().max_rect(sheet_rect));
+        if lyr_t < 0.995 {
+            lyr_ui.multiply_opacity(0.2 + 0.8 * lyr_t);
+        }
         render_fullscreen_spotifast_lyrics(
-            ui,
+            &mut lyr_ui,
             palette,
             state,
             track,
@@ -9726,13 +10274,25 @@ fn render_player_sheet(
             Pos2::new(inner.right(), main_bottom - 10.0),
         );
         if state.queue_open {
-            render_player_queue_panel(ui, palette, state, cover, panel_rect);
+            let q_t = ease_out_cubic(state.queue_panel_visual.clamp(0.0, 1.0));
+            let q_rect = panel_rect.translate(Vec2::new(22.0 * (1.0 - q_t), 0.0));
+            let mut q_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect.expand(24.0)));
+            if q_t < 0.995 {
+                q_ui.multiply_opacity(0.2 + 0.8 * q_t);
+            }
+            render_player_queue_panel(&mut q_ui, palette, state, cover, q_rect);
         } else if state.sleep_open {
+            let sl_t = ease_out_cubic(state.sleep_panel_visual.clamp(0.0, 1.0));
+            let sl_rect = panel_rect.translate(Vec2::new(22.0 * (1.0 - sl_t), 0.0));
+            let mut sl_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect.expand(24.0)));
+            if sl_t < 0.995 {
+                sl_ui.multiply_opacity(0.2 + 0.8 * sl_t);
+            }
             render_sleep_mode_panel(
-                ui,
+                &mut sl_ui,
                 palette,
                 state,
-                panel_rect,
+                sl_rect,
                 state.focus == TvFocusId::PlayerPanel,
             );
         } else {

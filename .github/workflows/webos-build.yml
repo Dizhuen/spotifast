@@ -260,8 +260,10 @@ jobs:
             python3 \
             libc6-armel-cross \
             libgcc-s1-armel-cross \
+            cpulimit \
             glslang-tools \
             qemu-user \
+            time \
             xz-utils
           npm install -g @webos-tools/cli@3.2.6
           ares-package --version
@@ -344,6 +346,35 @@ jobs:
           source packaging/webos/webos-env.sh
           QEMU_SYSROOT=/usr/arm-linux-gnueabi bash packaging/webos/smoke-test-qemu.sh target/armv7-unknown-linux-gnueabi/release/spotifast
 
+      - name: Run ARMv7 QEMU 1.5x-constrained TV 80 FPS Benchmark (Cortex-A9, 682 MiB RAM, 66% 1-core CPU)
+        env:
+          WEBOS_SDK_DIR: ${{ runner.temp }}/webos-sdk
+          SPOTIFAST_VRAM_BUDGET_MB: "21"
+        run: |
+          set -euo pipefail
+          source packaging/webos/webos-env.sh
+          mkdir -p dist
+          BENCH_BIN="$(cargo test --locked --target armv7-unknown-linux-gnueabi --no-default-features --features webos --release --lib --no-run --message-format=json             | python3 -c "import sys, json; exes = [json.loads(l).get('executable') for l in sys.stdin if l.strip().startswith('{')]; print([e for e in exes if e][-1])")"
+          echo "Compiled ARMv7 benchmark binary: ${BENCH_BIN}"
+
+          echo "=== PASS 1: ARMv7 QEMU Cortex-A9 (1 core, 682 MiB VA cap = 1.5x stricter RAM, 21 MiB VRAM) ===" | tee dist/qemu-tv-bench.txt
+          /usr/bin/time -v taskset -c 0             qemu-arm -cpu cortex-a9 -R 682M -L /usr/arm-linux-gnueabi             "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture             2>&1 | tee -a dist/qemu-tv-bench.txt
+
+          echo "" | tee -a dist/qemu-tv-bench.txt
+          echo "=== PASS 2: ARMv7 QEMU Cortex-A9 + 1.5x CPU throttle (1 core @ 66% cpulimit, 682 MiB VA cap) ===" | tee -a dist/qemu-tv-bench.txt
+          /usr/bin/time -v taskset -c 0             cpulimit -f -l 66 --             qemu-arm -cpu cortex-a9 -R 682M -L /usr/arm-linux-gnueabi             "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios -- --nocapture             2>&1 | tee -a dist/qemu-tv-bench.txt
+
+          python3 - << 'PYEOF'
+          import re
+          from pathlib import Path
+          txt = Path("dist/qemu-tv-bench.txt").read_text()
+          rss_matches = re.findall(r"Maximum resident set size \(kbytes\):\s*(\d+)", txt)
+          for i, kb in enumerate(rss_matches, 1):
+              mb = int(kb) / 1024.0
+              print(f"Pass {i} Peak RSS: {mb:.1f} MiB (1.5x-stricter TV limit: 682.0 MiB)")
+              assert mb < 682.0, f"Peak RSS {mb:.1f} MiB exceeded 682 MiB 1.5x-stricter TV RAM limit!"
+          PYEOF
+
       - name: Package .ipk via ares-package and verify contents
         env:
           WEBOS_SDK_DIR: ${{ runner.temp }}/webos-sdk
@@ -376,6 +407,7 @@ jobs:
             dist/rocks.spotifast.app_*.ipk
             dist/rocks.spotifast.app_*.ipk.sha256
             dist/webos-binary-metrics.json
+            dist/qemu-tv-bench.txt
           if-no-files-found: error
 
   webos-clippy:

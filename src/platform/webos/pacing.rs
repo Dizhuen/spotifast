@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Default target frame rate when `SPOTIFAST_WEBOS_TARGET_FPS` is unset or invalid.
-pub const DEFAULT_TARGET_FPS: u32 = 60;
+pub const DEFAULT_TARGET_FPS: u32 = 80;
 
 /// Minimum allowed target frame rate.
 pub const MIN_TARGET_FPS: u32 = 15;
@@ -783,8 +783,8 @@ mod tests {
 
     #[test]
     fn target_fps_parses_and_clamps() {
-        assert_eq!(parse_target_fps(None), 60);
-        assert_eq!(parse_target_fps(Some("invalid")), 60);
+        assert_eq!(parse_target_fps(None), 80);
+        assert_eq!(parse_target_fps(Some("invalid")), 80);
         assert_eq!(parse_target_fps(Some("5")), 15);
         assert_eq!(parse_target_fps(Some("30")), 30);
         assert_eq!(parse_target_fps(Some("240")), 120);

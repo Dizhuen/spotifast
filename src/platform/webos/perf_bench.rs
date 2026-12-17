@@ -155,8 +155,13 @@ fn make_base_ui_state() -> TvUiState {
     state.live.signed_in = true;
     state.live.display_name = Some("Bench User".to_string());
     state.live.home_cards = Arc::new(make_cards(16, LiveItemKind::Playlist, "playlist"));
+    state.live.home_made_for_you = Arc::new(make_cards(8, LiveItemKind::Playlist, "mix"));
+    state.live.home_top_mixes = Arc::new(make_cards(8, LiveItemKind::Playlist, "topmix"));
+    state.live.home_recently_played = Arc::new(make_cards(8, LiveItemKind::Album, "recent"));
+    state.live.home_new_releases = Arc::new(make_cards(8, LiveItemKind::Album, "newrel"));
     state.live.home_top_artists = Arc::new(make_cards(12, LiveItemKind::Artist, "artist"));
-    state.live.playlists = Arc::new(make_cards(80, LiveItemKind::Playlist, "playlist"));
+    state.live.home_top_tracks = Arc::new(make_tracks(10));
+    state.live.playlists = Arc::new(make_cards(200, LiveItemKind::Playlist, "playlist"));
     state.live.albums = Arc::new(make_cards(24, LiveItemKind::Album, "album"));
     state.live.artists = Arc::new(make_cards(24, LiveItemKind::Artist, "artist"));
     let tracks = Arc::new(make_tracks(2000));
@@ -246,9 +251,15 @@ fn bench_b_fullscreen_player_active() -> ScenarioMetrics {
     state.player_sheet_progress = 1.0;
     state.target_progress = 1.0;
     state.focus = TvFocusId::PlayerPlayPause;
+    state.track_trans_progress = 0.25;
+    state.live.queue_tracks = Arc::new(make_tracks(12));
+    state.live.queue_index = 0;
     run_ui_scenario("B_fullscreen_player_active", state, |frame, st| {
         if let Some(ref mut np) = st.live.now_playing {
-            np.position_ms = 80_000 + (frame as u32) * 16;
+            np.position_ms = 239_000 + (frame as u32) * 120;
+        }
+        if frame % 12 == 0 {
+            st.track_trans_progress = 0.0;
         }
     })
 }
@@ -458,10 +469,91 @@ fn bench_g_gles_u32_downcast_60_draws() -> ScenarioMetrics {
     )
 }
 
+fn bench_home_7_shelves_fluid() -> ScenarioMetrics {
+    let mut state = make_base_ui_state();
+    state.page = TvPage::Home;
+    state.focus = TvFocusId::GridCard(8);
+    run_ui_scenario("H1_home_7_shelves_fluid", state, |frame, st| {
+        if frame % 3 == 0 {
+            st.handle_action(TvAction::Down);
+        } else {
+            st.handle_action(TvAction::Right);
+        }
+    })
+}
+
+fn bench_library_200_playlists() -> ScenarioMetrics {
+    let mut state = make_base_ui_state();
+    state.page = TvPage::Library;
+    state.focus = TvFocusId::GridCard(0);
+    run_ui_scenario("H2_library_200_playlists", state, |frame, st| {
+        if frame % 2 == 0 {
+            st.handle_action(TvAction::Down);
+        } else {
+            st.handle_action(TvAction::Right);
+        }
+    })
+}
+
+fn bench_artist_50_discog_4cat() -> ScenarioMetrics {
+    let mut state = make_base_ui_state();
+    state.page = TvPage::Artist;
+    state.focus = TvFocusId::GridCard(11);
+    state.live.active_artist_followers = Some(3_850_000);
+    state.live.active_artist_genres =
+        vec!["electronic".into(), "downtempo".into(), "ambient".into()];
+    let mut disc = Vec::with_capacity(50);
+    for i in 0..50 {
+        let label = match i % 4 {
+            0 => "2024 · Альбом",
+            1 => "2023 · Сингл",
+            2 => "2022 · Мини-альбом",
+            _ => "2021 · Сборник",
+        };
+        disc.push(LiveCardItem {
+            id: format!("disc_{i:02}"),
+            uri: format!("spotify:album:disc{i:04}"),
+            title: format!("Release #{i:02} — Horizon"),
+            subtitle: label.to_string(),
+            image_url: None,
+            kind: LiveItemKind::Album,
+        });
+    }
+    state.live.active_artist_albums = Arc::new(disc);
+    state.live.active_artist_related = Arc::new(make_cards(5, LiveItemKind::Artist, "rel"));
+    run_ui_scenario("H3_artist_50_discog_4cat", state, |frame, st| {
+        st.artist_disc_filter = (frame % 4) as u8;
+        st.handle_action(TvAction::Down);
+    })
+}
+
+fn bench_search_heavy_kb() -> ScenarioMetrics {
+    let mut state = make_base_ui_state();
+    state.page = TvPage::Search;
+    state.search_query = "bonobo".to_string();
+    state.search_kb_open = true;
+    state.live.search = Arc::new(LiveSearchResults {
+        query: "bonobo".to_string(),
+        loading: false,
+        error: None,
+        tracks: make_tracks(20),
+        artists: make_cards(8, LiveItemKind::Artist, "artist"),
+        albums: make_cards(6, LiveItemKind::Album, "album"),
+        playlists: make_cards(6, LiveItemKind::Playlist, "playlist"),
+    });
+    run_ui_scenario("H4_search_heavy_kb", state, |_frame, st| {
+        st.handle_action(TvAction::Right);
+    })
+}
+
 #[test]
 fn baseline_all_scenarios() {
     let results = [
+        bench_home_7_shelves_fluid(),
         bench_a_playlist_2000_scroll(),
+        bench_library_200_playlists(),
+        bench_artist_50_discog_4cat(),
+        bench_search_heavy_kb(),
         bench_b_fullscreen_player_active(),
         bench_c_fullscreen_lyrics_120(),
         bench_d_milkdrop_visualizer_heavy(),

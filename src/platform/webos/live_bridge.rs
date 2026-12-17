@@ -3331,7 +3331,7 @@ fn run_live_worker(
                                 .get_json(
                                     token,
                                     &format!(
-                                        "/artists/{id}/albums?include_groups=album,single,compilation&limit=30"
+                                        "/artists/{id}/albums?include_groups=album,single,compilation&limit=50"
                                     ),
                                 )
                                 .await
@@ -6841,14 +6841,38 @@ fn parse_artist_discography(val: &Value) -> Vec<LiveCardItem> {
             .and_then(Value::as_str)
             .map(|d| d.chars().take(4).collect::<String>())
             .unwrap_or_default();
+        let total_tracks = album
+            .get("total_tracks")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let name_lower = name.to_lowercase();
+        let looks_like_ep = name_lower.ends_with(" ep")
+            || name_lower.contains("(ep)")
+            || name_lower.contains("[ep]")
+            || name_lower.contains("- ep")
+            || name_lower.contains("mini-album")
+            || name_lower.contains("mini album")
+            || name_lower.contains("мини-альбом");
         let kind_label = match album
             .get("album_group")
             .or_else(|| album.get("album_type"))
             .and_then(Value::as_str)
         {
-            Some("single") => "Сингл",
+            Some("single") => {
+                if (2..=6).contains(&total_tracks) || looks_like_ep {
+                    "Мини-альбом"
+                } else {
+                    "Сингл"
+                }
+            }
             Some("compilation") => "Сборник",
-            _ => "Альбом",
+            _ => {
+                if looks_like_ep {
+                    "Мини-альбом"
+                } else {
+                    "Альбом"
+                }
+            }
         };
         let subtitle = if year.is_empty() {
             kind_label.to_string()
