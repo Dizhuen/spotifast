@@ -417,6 +417,11 @@ pub struct TvUiState {
     pub track_scroll_offset: usize,
     pub queue_cursor: usize,
     pub lyrics_scroll: usize,
+    pub lyrics_following: bool,
+    pub lyrics_line_shown: Option<Option<usize>>,
+    pub lyrics_sync_anchor_ms: u32,
+    pub lyrics_sync_anchor_time: f64,
+    pub lyrics_sync_anchor_uri: Option<String>,
     pub eq_settings: crate::eq::EqSettings,
     pub eq_preset_idx: usize,
     pub eq_focus_idx: usize,
@@ -462,6 +467,11 @@ impl Default for TvUiState {
             track_scroll_offset: 0,
             queue_cursor: 0,
             lyrics_scroll: 0,
+            lyrics_following: true,
+            lyrics_line_shown: None,
+            lyrics_sync_anchor_ms: 0,
+            lyrics_sync_anchor_time: 0.0,
+            lyrics_sync_anchor_uri: None,
             eq_settings: crate::eq::EqSettings::default(),
             eq_preset_idx: 0,
             eq_focus_idx: 0,
@@ -666,6 +676,8 @@ impl TvUiState {
             }
             self.last_lyrics_uri = Some(uri.clone());
             self.lyrics_scroll = 0;
+            self.lyrics_following = true;
+            self.lyrics_line_shown = None;
             self.pending_live_commands.push(LiveCommand::FetchLyrics {
                 uri,
                 title: np.title.clone(),
@@ -1661,6 +1673,7 @@ impl TvUiState {
                     if self.queue_open {
                         self.queue_cursor = self.queue_cursor.saturating_sub(1);
                     } else if self.lyrics_open {
+                        self.lyrics_following = false;
                         self.lyrics_scroll = self.lyrics_scroll.saturating_sub(1);
                     } else if self.eq_open {
                         if self.eq_focus_idx == 0 {
@@ -1686,6 +1699,7 @@ impl TvUiState {
                     } else if self.lyrics_open {
                         let total_lines = self.live.lyrics.lines.len().max(1);
                         if self.lyrics_scroll + 1 < total_lines {
+                            self.lyrics_following = false;
                             self.lyrics_scroll += 1;
                         } else {
                             self.return_from_player_panel();
@@ -1734,8 +1748,16 @@ impl TvUiState {
                             self.is_playing = true;
                         }
                     } else if self.lyrics_open {
-                        self.last_lyrics_uri = None;
-                        self.trigger_lyrics_fetch();
+                        if !self.lyrics_following
+                            && !self.live.lyrics.lines.is_empty()
+                            && !self.live.lyrics.instrumental
+                        {
+                            self.lyrics_following = true;
+                            self.lyrics_line_shown = None;
+                        } else {
+                            self.last_lyrics_uri = None;
+                            self.trigger_lyrics_fetch();
+                        }
                     } else if self.eq_open {
                         if self.eq_focus_idx == 0 {
                             self.apply_eq_preset(self.eq_preset_idx + 1);
@@ -1901,6 +1923,8 @@ impl TvUiState {
                     self.queue_open = false;
                     self.eq_open = false;
                     if self.lyrics_open {
+                        self.lyrics_following = true;
+                        self.lyrics_line_shown = None;
                         self.trigger_lyrics_fetch();
                         self.focus = TvFocusId::PlayerPanel;
                     }
@@ -5420,184 +5444,557 @@ fn render_player_queue_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiS
     }
 }
 
+/// Exact upstream Spotifast fullscreen lyrics constants (`src/ui/lyrics.rs`).
+const LYRICS_FULLSCREEN_LINE_GAP: f32 = 27.0;
+const LYRICS_SUNG_LINE_AT: f32 = 0.2;
+const LYRICS_SUNG_LINE_GROWTH: f32 = 1.15;
+const LYRICS_UNSYNCED_END_ROOM: f32 = 60.0;
+const LYRICS_BESIDE_WIDTH: f32 = 640.0;
+const LYRICS_LIGHT_UP_SECONDS: f32 = 0.3;
+const LYRICS_SCROLL_SECONDS: f32 = 0.45;
+const LYRICS_BACKDROP_LIGHT: [f32; 2] = [135.0 / 255.0, 135.0 / 255.0 * 160.0 / 255.0];
+const LYRICS_BACKDROP_ART: u8 = 180;
+
+fn lyrics_above_sung_line(viewport: f32, line_height: f32) -> f32 {
+    (viewport * LYRICS_SUNG_LINE_AT - line_height / 2.0).max(0.0)
+}
+
+fn lyrics_show_sung_line(
+    ui: &egui::Ui,
+    line: Rect,
+    animation: Option<egui::style::ScrollAnimation>,
+) {
+    let above = lyrics_above_sung_line(ui.clip_rect().height(), line.height());
+    let target = Rect::from_min_max(Pos2::new(line.left(), line.top() - above), line.max);
+    match animation {
+        Some(animation) => ui.scroll_to_rect_animation(target, Some(egui::Align::Min), animation),
+        None => ui.scroll_to_rect(target, Some(egui::Align::Min)),
+    }
+}
+
+fn lyrics_room_after_sung_line(viewport: f32, line_height: f32, content_below: Option<f32>) -> f32 {
+    content_below.map_or(0.0, |below| {
+        (viewport - lyrics_above_sung_line(viewport, line_height) - line_height / 2.0 - below)
+            .max(0.0)
+    })
+}
+
+fn lyrics_content_below_sung_line(
+    sung_center: Option<f32>,
+    last_bottom: f32,
+    trailing_gap: f32,
+) -> Option<f32> {
+    sung_center.map(|center| (last_bottom - center).max(0.0) + trailing_gap)
+}
+
+fn lyrics_end_room(
+    viewport: f32,
+    synced: bool,
+    line_height: f32,
+    content_below: Option<f32>,
+) -> f32 {
+    if synced {
+        lyrics_room_after_sung_line(viewport, line_height, content_below)
+    } else {
+        LYRICS_UNSYNCED_END_ROOM
+    }
+}
+
+fn lyrics_blend(from: Color32, to: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from(egui::Rgba::from(from) * (1.0 - t) + egui::Rgba::from(to) * t)
+}
+
+/// Lay out letters only at quiet (`1.0`) or sung (`LYRICS_SUNG_LINE_GROWTH`) size
+/// and scale in between to avoid bloating the font atlas on webOS ARMv7.
+fn lyrics_drawn_from(grown: f32) -> (f32, f32) {
+    if grown < (1.0 + LYRICS_SUNG_LINE_GROWTH) / 2.0 {
+        (1.0, grown)
+    } else {
+        (LYRICS_SUNG_LINE_GROWTH, grown / LYRICS_SUNG_LINE_GROWTH)
+    }
+}
+
+fn lyrics_scaled(galley: std::sync::Arc<egui::Galley>, scale: f32) -> std::sync::Arc<egui::Galley> {
+    if scale == 1.0 {
+        return galley;
+    }
+    let mut shape = egui::epaint::TextShape::new(Pos2::ZERO, galley, Color32::TRANSPARENT);
+    shape.transform(egui::emath::TSTransform::from_scaling(scale));
+    for placed in &mut std::sync::Arc::make_mut(&mut shape.galley).rows {
+        for glyph in &mut std::sync::Arc::make_mut(&mut placed.row).glyphs {
+            glyph.pos *= scale;
+            glyph.advance_width *= scale;
+            glyph.line_height *= scale;
+            glyph.font_ascent *= scale;
+            glyph.font_height *= scale;
+            glyph.font_face_ascent *= scale;
+            glyph.font_face_height *= scale;
+            glyph.uv_rect.offset *= scale;
+            glyph.uv_rect.size *= scale;
+        }
+    }
+    shape.galley
+}
+
+fn lyrics_cover_uv(view: Vec2, image: Vec2) -> Rect {
+    let ratio = (view.x / view.y.max(1.0)) / (image.x / image.y.max(1.0));
+    let size = if ratio > 1.0 {
+        Vec2::new(1.0, 1.0 / ratio)
+    } else {
+        Vec2::new(ratio, 1.0)
+    };
+    Rect::from_center_size(Pos2::new(0.5, 0.5), size)
+}
+
+fn lyrics_backdrop_layers(art: Option<bool>) -> (Option<[u8; 2]>, Option<[u8; 2]>) {
+    let black = LYRICS_BACKDROP_LIGHT.map(|light| (255.0 * (1.0 - light)).round() as u8);
+    match art {
+        Some(true) => {
+            let tint = |light: f32| (f32::from(LYRICS_BACKDROP_ART) * light).round() as u8;
+            (Some(LYRICS_BACKDROP_LIGHT.map(tint)), None)
+        }
+        Some(false) => (Some([LYRICS_BACKDROP_ART; 2]), Some(black)),
+        None => (None, Some(black)),
+    }
+}
+
+fn lyrics_shaded_image(
+    texture: egui::TextureId,
+    rect: Rect,
+    uv: Rect,
+    [top, bottom]: [Color32; 2],
+) -> egui::Shape {
+    let mut mesh = Mesh::with_texture(texture);
+    for (pos, uv, color) in [
+        (rect.left_top(), uv.left_top(), top),
+        (rect.right_top(), uv.right_top(), top),
+        (rect.right_bottom(), uv.right_bottom(), bottom),
+        (rect.left_bottom(), uv.left_bottom(), bottom),
+    ] {
+        mesh.vertices.push(Vertex { pos, uv, color });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    egui::Shape::mesh(mesh)
+}
+
+fn lyrics_paint_backdrop(painter: &egui::Painter, sheet_rect: Rect, cover_tex: egui::TextureId) {
+    painter.rect_filled(
+        sheet_rect,
+        CornerRadius::ZERO,
+        theme::Palette::dark().window,
+    );
+    let (tint, veil) = lyrics_backdrop_layers(Some(true));
+    if let Some(tint) = tint {
+        let uv = lyrics_cover_uv(sheet_rect.size(), Vec2::splat(1.0));
+        let tint_colors = tint.map(Color32::from_gray);
+        painter.add(lyrics_shaded_image(cover_tex, sheet_rect, uv, tint_colors));
+    }
+    if let Some([top_a, bottom_a]) = veil {
+        let mut mesh = Mesh::default();
+        let top = Color32::from_black_alpha(top_a);
+        let bottom = Color32::from_black_alpha(bottom_a);
+        for (pos, color) in [
+            (sheet_rect.left_top(), top),
+            (sheet_rect.right_top(), top),
+            (sheet_rect.right_bottom(), bottom),
+            (sheet_rect.left_bottom(), bottom),
+        ] {
+            mesh.vertices.push(Vertex {
+                pos,
+                uv: Pos2::ZERO,
+                color,
+            });
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+fn lyrics_interpolated_pos_ms(
+    state: &mut TvUiState,
+    track_key: &str,
+    reported_ms: u32,
+    duration_ms: u32,
+    is_playing: bool,
+    now_time: f64,
+) -> u32 {
+    if state.lyrics_sync_anchor_uri.as_deref() != Some(track_key)
+        || state.lyrics_sync_anchor_ms != reported_ms
+        || !is_playing
+    {
+        state.lyrics_sync_anchor_uri = Some(track_key.to_string());
+        state.lyrics_sync_anchor_ms = reported_ms;
+        state.lyrics_sync_anchor_time = now_time;
+        return reported_ms;
+    }
+    let elapsed_ms =
+        ((now_time - state.lyrics_sync_anchor_time).max(0.0) * 1000.0).min(1500.0) as u32;
+    let est = reported_ms.saturating_add(elapsed_ms);
+    if duration_ms > 0 {
+        est.min(duration_ms)
+    } else {
+        est
+    }
+}
+
+fn render_lyrics_big_cover(
+    ui: &mut egui::Ui,
+    cover_tex: egui::TextureId,
+    title: &str,
+    subtitle: &str,
+    column: Rect,
+    align: egui::Align,
+) {
+    let side = column.width();
+    let cover = Rect::from_min_size(column.min, Vec2::splat(side));
+    let radius = 10.0;
+    ui.painter().add(
+        egui::epaint::Shadow {
+            offset: [0, 18],
+            blur: 48,
+            spread: 0,
+            color: Color32::from_black_alpha(140),
+        }
+        .as_shape(cover, radius),
+    );
+    paint_rounded_cover(ui, cover, cover_tex, radius);
+    let words = Rect::from_min_max(Pos2::new(column.left(), cover.bottom() + 18.0), column.max);
+    let mut text = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(words)
+            .layout(egui::Layout::top_down(align)),
+    );
+    text.spacing_mut().item_spacing.y = 4.0;
+    text.add(
+        egui::Label::new(
+            egui::RichText::new(title)
+                .font(theme::semibold(22.0))
+                .color(Color32::WHITE),
+        )
+        .truncate(),
+    );
+    text.add(
+        egui::Label::new(
+            egui::RichText::new(subtitle)
+                .font(theme::regular(14.0))
+                .color(Color32::from_gray(225)),
+        )
+        .truncate(),
+    );
+}
+
 fn render_fullscreen_spotifast_lyrics(
     ui: &mut egui::Ui,
     palette: &Palette,
-    state: &TvUiState,
+    state: &mut TvUiState,
     track: TvTrackItem,
     cover_tex: egui::TextureId,
     rect: Rect,
 ) {
-    // Compact Spotifast-style top track header bar
-    let header_h = 56.0;
-    let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(48.0));
-    paint_rounded_cover(ui, cover_rect, cover_tex, 8.0);
-
-    let (title, artist, dur_secs) = if let Some(ref np) = state.live.now_playing {
-        (
-            np.title.clone(),
-            np.artist.clone(),
-            (np.duration_ms / 1000).max(1),
-        )
-    } else {
-        (
-            track.title.to_string(),
-            track.artist.to_string(),
-            track.duration_secs.max(1),
-        )
-    };
-    ui.painter().text(
-        Pos2::new(cover_rect.right() + 16.0, rect.top() + 4.0),
-        Align2::LEFT_TOP,
-        truncate_chars(&title, 44),
-        theme::bold(20.0),
-        Color32::WHITE,
-    );
-    ui.painter().text(
-        Pos2::new(cover_rect.right() + 16.0, rect.top() + 30.0),
-        Align2::LEFT_TOP,
-        truncate_chars(&artist, 48),
-        theme::regular(14.5),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 185),
-    );
-
-    let source_label = state
-        .live
-        .lyrics
-        .source
-        .as_deref()
-        .map(|s| {
-            format!(
-                "{s}  ·  {} / {}",
-                format_mm_ss(state.progress_secs),
-                format_mm_ss(dur_secs)
+    let dark_palette = theme::Palette::dark();
+    let (track_key, title, artist, dur_ms, is_playing, reported_ms) =
+        if let Some(ref np) = state.live.now_playing {
+            (
+                np.uri
+                    .clone()
+                    .unwrap_or_else(|| format!("{}:{}", np.artist, np.title)),
+                np.title.clone(),
+                np.artist.clone(),
+                np.duration_ms.max(1),
+                np.is_playing,
+                np.position_ms,
             )
-        })
-        .unwrap_or_else(|| {
-            format!(
-                "{} / {}",
-                format_mm_ss(state.progress_secs),
-                format_mm_ss(dur_secs)
+        } else {
+            (
+                format!("{}:{}", track.artist, track.title),
+                track.title.to_string(),
+                track.artist.to_string(),
+                track.duration_secs.max(1) * 1000,
+                state.is_playing,
+                state.progress_secs * 1000,
             )
+        };
+
+    // Upstream fullscreen header
+    let mut header = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(
+        rect.min,
+        Pos2::new(rect.right(), rect.top() + 36.0),
+    )));
+    header.horizontal(|ui| {
+        theme::text(ui, "Текст", theme::bold(18.0), dark_palette.text);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let loaded = !state.live.lyrics.loading
+                && !state.live.lyrics.instrumental
+                && !state.live.lyrics.lines.is_empty();
+            if loaded
+                && !state.lyrics_following
+                && theme::pill_button(ui, &dark_palette, "Следовать", false).clicked()
+            {
+                state.lyrics_following = true;
+                state.lyrics_line_shown = None;
+            }
+            if let Some(ref src) = state.live.lyrics.source {
+                ui.add_space(12.0);
+                theme::text(
+                    ui,
+                    src.as_str(),
+                    theme::regular(13.0),
+                    Color32::from_gray(200),
+                );
+            }
         });
-    ui.painter().text(
-        Pos2::new(rect.right(), rect.top() + 14.0),
-        Align2::RIGHT_TOP,
-        source_label,
-        theme::medium(13.5),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 175),
-    );
+    });
 
-    // Subtle divider under track header
-    let body_top = rect.top() + header_h + 10.0;
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.left(), body_top - 8.0),
-            Pos2::new(rect.right(), body_top - 8.0),
-        ],
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
-    );
+    let below = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 48.0), rect.max);
+    let has_words = !state.live.lyrics.loading
+        && !state.live.lyrics.instrumental
+        && !state.live.lyrics.lines.is_empty();
 
-    let body_rect = Rect::from_min_max(Pos2::new(rect.left(), body_top), rect.max);
-    let lyrics_col_w = body_rect.width().min(860.0);
-    let col_left = body_rect.center().x - lyrics_col_w * 0.5;
-
-    if state.live.lyrics.loading {
-        ui.painter().text(
-            body_rect.center(),
-            Align2::CENTER_CENTER,
-            "Загрузка текста песни…",
-            theme::semibold(22.0),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+    if !has_words {
+        // Calm centered cover layout matching upstream `with_cover` non-words branch.
+        let side = (below.height() - 140.0)
+            .min(below.width() * 0.5)
+            .clamp(200.0, 560.0);
+        let column = Rect::from_center_size(below.center(), Vec2::new(side, side + 90.0));
+        render_lyrics_big_cover(ui, cover_tex, &title, &artist, column, egui::Align::Center);
+        let (heading, detail) = if state.live.lyrics.loading {
+            ("Загрузка…".to_string(), String::new())
+        } else if state.live.lyrics.instrumental {
+            (
+                "Инструментальная композиция".to_string(),
+                "Для этого трека нет синхронизированного текста.".to_string(),
+            )
+        } else if let Some(ref error) = state.live.lyrics.error {
+            (
+                format!("Не удалось загрузить текст: {error}"),
+                String::new(),
+            )
+        } else {
+            (
+                "Нет текста".to_string(),
+                "Текст для этого трека не найден.".to_string(),
+            )
+        };
+        let heading_rect = ui.painter().text(
+            Pos2::new(column.center().x, column.bottom() + 8.0),
+            Align2::CENTER_TOP,
+            heading,
+            theme::semibold(13.0),
+            Color32::from_gray(200),
         );
+        if state.live.lyrics.error.is_some()
+            || (!state.live.lyrics.loading && !state.live.lyrics.instrumental)
+        {
+            let retry = Rect::from_center_size(
+                Pos2::new(column.center().x, heading_rect.bottom() + 24.0),
+                Vec2::new(column.width(), 32.0),
+            );
+            let mut retry_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(retry)
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            if theme::pill_button(&mut retry_ui, &dark_palette, "Повторить", false).clicked()
+            {
+                state.last_lyrics_uri = None;
+                state.trigger_lyrics_fetch();
+            }
+            if !detail.is_empty() {
+                ui.painter().text(
+                    Pos2::new(column.center().x, heading_rect.bottom() + 4.0),
+                    Align2::CENTER_TOP,
+                    detail,
+                    theme::regular(13.0),
+                    Color32::from_gray(170),
+                );
+            }
+        } else if !detail.is_empty() {
+            ui.painter().text(
+                Pos2::new(column.center().x, heading_rect.bottom() + 4.0),
+                Align2::CENTER_TOP,
+                detail,
+                theme::regular(13.0),
+                Color32::from_gray(170),
+            );
+        }
         return;
     }
-    if state.live.lyrics.instrumental {
-        ui.painter().text(
-            body_rect.center(),
-            Align2::CENTER_CENTER,
-            "Инструментальная композиция",
-            theme::semibold(24.0),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 185),
-        );
-        return;
+
+    // Two-column centered group: large cover art on left, scrolling lyrics on right.
+    let gap = 64.0;
+    let side = (below.width() * 0.38)
+        .min(below.height() - 90.0)
+        .clamp(200.0, 520.0);
+    let lyrics_width = (below.width() - side - gap).min(LYRICS_BESIDE_WIDTH);
+    let left = below.center().x - (side + gap + lyrics_width) / 2.0;
+    let column = Rect::from_min_size(
+        Pos2::new(left, below.center().y - (side + 90.0) / 2.0),
+        Vec2::new(side, side + 90.0),
+    );
+    render_lyrics_big_cover(ui, cover_tex, &title, &artist, column, egui::Align::Min);
+
+    let lyrics_rect = Rect::from_min_max(
+        Pos2::new(column.right() + gap, below.top()),
+        Pos2::new(column.right() + gap + lyrics_width, below.bottom()),
+    );
+    let mut content = ui.new_child(egui::UiBuilder::new().max_rect(lyrics_rect));
+
+    let now_time = content.ctx().input(|i| i.time);
+    let pos_ms =
+        lyrics_interpolated_pos_ms(state, &track_key, reported_ms, dur_ms, is_playing, now_time);
+    let synced = state.live.lyrics.synced;
+    let active = state.live.lyrics.active_line(pos_ms);
+    let prev_shown = state.lyrics_line_shown;
+    state.lyrics_line_shown = Some(active);
+
+    let viewport = content.available_rect_before_wrap();
+    let manual_scroll = content.rect_contains_pointer(viewport)
+        && content.input(|input| {
+            input.smooth_scroll_delta.y != 0.0
+                || (input.pointer.primary_down() && input.pointer.delta().y != 0.0)
+        });
+    let following = state.lyrics_following && !manual_scroll;
+    let follow = following && prev_shown != Some(active);
+    let animation = crate::motion::scroll(content.ctx(), LYRICS_SCROLL_SECONDS);
+    let size = (content.available_width() * 0.046).clamp(28.0, 42.0);
+    let quiet = dark_palette.text.gamma_multiply(0.42);
+    let accent = palette.accent;
+    let lines = state.live.lyrics.lines.clone();
+    let mut seek_to_ms: Option<u32> = None;
+
+    content.spacing_mut().scroll.fade.strength = 0.0;
+    egui::ScrollArea::vertical()
+        .id_salt(("fullscreen-lyrics-scroll", &track_key))
+        .auto_shrink([false, false])
+        .show(&mut content, |ui| {
+            if follow && synced && active.is_none() {
+                let top = ui.cursor().min;
+                ui.scroll_to_rect_animation(
+                    Rect::from_min_size(top, Vec2::new(1.0, 1.0)),
+                    Some(egui::Align::Min),
+                    animation,
+                );
+            }
+            let padding = if synced {
+                (viewport.height() * LYRICS_SUNG_LINE_AT - size).max(12.0)
+            } else {
+                12.0
+            };
+            ui.add_space(padding);
+            let mut sung_center = None;
+            let mut sung_height = 0.0;
+            let mut last_bottom = 0.0;
+            let manual_target = (!following).then_some(state.lyrics_scroll);
+
+            for (index, line) in lines.iter().enumerate() {
+                let is_active = active == Some(index);
+                let lit = ui.ctx().animate_bool_with_time(
+                    egui::Id::unique("tv-lyric-line").with((&track_key, index)),
+                    is_active,
+                    crate::motion::seconds(ui.ctx(), LYRICS_LIGHT_UP_SECONDS),
+                );
+                let color = if synced {
+                    lyrics_blend(quiet, accent, lit)
+                } else {
+                    dark_palette.text
+                };
+                let grown = if synced {
+                    1.0 + (LYRICS_SUNG_LINE_GROWTH - 1.0) * lit
+                } else {
+                    1.0
+                };
+                let (drawn, scale) = lyrics_drawn_from(grown);
+                let wrap = ui.available_width() / LYRICS_SUNG_LINE_GROWTH * drawn;
+                let font = theme::bold(size * drawn);
+                let text = if line.text.is_empty() && synced {
+                    "\u{266a}"
+                } else {
+                    line.text.as_str()
+                };
+                let galley =
+                    crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None);
+                let galley = lyrics_scaled(galley, scale);
+                let center = ui.cursor().top() + galley.size().y * 0.5;
+                let edge = ((center - viewport.top()).min(viewport.bottom() - center)
+                    / (size * 2.0))
+                    .clamp(0.0, 1.0);
+                let response = ui
+                    .scope(|ui| {
+                        ui.multiply_opacity(edge * edge * (3.0 - 2.0 * edge));
+                        ui.add(egui::Label::new(galley).sense(egui::Sense::click()))
+                    })
+                    .inner;
+                let line_rect = response.rect;
+                if is_active {
+                    sung_center = Some(line_rect.center().y);
+                    sung_height = line_rect.height();
+                }
+                last_bottom = line_rect.bottom();
+                if synced
+                    && response.clicked()
+                    && let Some(at_ms) = line.at_ms
+                {
+                    seek_to_ms = Some(at_ms);
+                }
+                if (is_active && follow) || manual_target == Some(index) {
+                    lyrics_show_sung_line(ui, line_rect, Some(animation));
+                }
+                ui.add_space(LYRICS_FULLSCREEN_LINE_GAP);
+            }
+            if following && !synced && dur_ms > 0 {
+                let fraction = (f64::from(pos_ms) / f64::from(dur_ms)).clamp(0.0, 1.0);
+                let content_rect = ui.min_rect();
+                let y = content_rect.top() + content_rect.height() * fraction as f32;
+                ui.scroll_to_rect_animation(
+                    Rect::from_min_max(
+                        Pos2::new(content_rect.left(), y),
+                        Pos2::new(content_rect.right(), y + 1.0),
+                    ),
+                    Some(egui::Align::Center),
+                    animation,
+                );
+            }
+            ui.add_space(lyrics_end_room(
+                viewport.height(),
+                synced,
+                sung_height,
+                lyrics_content_below_sung_line(
+                    sung_center,
+                    last_bottom,
+                    LYRICS_FULLSCREEN_LINE_GAP,
+                ),
+            ));
+        });
+
+    if let Some(at_ms) = seek_to_ms {
+        let delta = i64::from(at_ms) - i64::from(pos_ms);
+        state
+            .pending_live_commands
+            .push(LiveCommand::SeekRelativeMs(delta));
+        state.lyrics_following = true;
+        state.lyrics_line_shown = None;
+        state.lyrics_sync_anchor_ms = at_ms;
+        state.lyrics_sync_anchor_time = now_time;
     }
-    if state.live.lyrics.lines.is_empty() {
-        let msg = state
+    if manual_scroll && state.lyrics_following {
+        state.lyrics_following = false;
+    }
+    if is_playing
+        && synced
+        && let Some(next) = state
             .live
             .lyrics
-            .error
-            .as_deref()
-            .unwrap_or("Текст песни не найден. Нажмите OK для повторного поиска.");
-        ui.painter().text(
-            body_rect.center(),
-            Align2::CENTER_CENTER,
-            msg,
-            theme::medium(18.0),
-            palette.secondary,
-        );
-        return;
-    }
-
-    let pos_ms = state
-        .live
-        .now_playing
-        .as_ref()
-        .map(|n| n.position_ms)
-        .unwrap_or(state.progress_secs * 1000);
-    let active_idx = state.live.lyrics.active_line(pos_ms);
-    let line_h = 52.0;
-    let visible_lines = (body_rect.height() / line_h).floor().max(1.0) as usize;
-    let total = state.live.lyrics.lines.len();
-    // Anchor sung line around upper third (matching upstream SUNG_LINE_AT = 0.2..0.3)
-    let start = if let Some(act) = active_idx {
-        act.saturating_sub((visible_lines / 4).max(1))
-            .min(total.saturating_sub(visible_lines))
-    } else {
-        state.lyrics_scroll.min(total.saturating_sub(visible_lines))
-    };
-
-    let clipped = ui.painter().with_clip_rect(body_rect);
-    for (i, line) in state
-        .live
-        .lyrics
-        .lines
-        .iter()
-        .skip(start)
-        .take(visible_lines)
-        .enumerate()
+            .lines
+            .iter()
+            .filter_map(|line| line.at_ms)
+            .find(|at| *at > pos_ms)
     {
-        let abs_idx = start + i;
-        let is_active = active_idx == Some(abs_idx);
-        let is_past = active_idx.is_some_and(|a| abs_idx < a);
-        let y = body_rect.top() + 8.0 + i as f32 * line_h;
-
-        if is_active {
-            let accent_bar =
-                Rect::from_min_size(Pos2::new(col_left - 18.0, y + 6.0), Vec2::new(4.0, 28.0));
-            clipped.rect_filled(accent_bar, CornerRadius::same(2), TV_FOCUS_GREEN);
-        }
-
-        let font = if is_active {
-            theme::bold(30.0)
-        } else {
-            theme::semibold(22.0)
-        };
-        let color = if is_active {
-            Color32::WHITE
-        } else if is_past {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 100)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 195)
-        };
-
-        clipped.text(
-            Pos2::new(col_left, y),
-            Align2::LEFT_TOP,
-            truncate_chars(&line.text, 64),
-            font,
-            color,
-        );
+        content
+            .ctx()
+            .request_repaint_after(std::time::Duration::from_millis(u64::from(next - pos_ms)));
     }
 }
 
@@ -5763,7 +6160,17 @@ fn render_player_sheet(
     _margin_x: f32,
     _margin_y: f32,
 ) {
-    paint_player_atmosphere_mesh(ui.painter(), sheet_rect, track.accent_rgb);
+    let np_img = state
+        .live
+        .now_playing
+        .as_ref()
+        .and_then(|n| n.image_url.clone());
+    let player_tex = state.resolve_cover(np_img.as_deref(), cover);
+    if state.lyrics_open {
+        lyrics_paint_backdrop(ui.painter(), sheet_rect, player_tex);
+    } else {
+        paint_player_atmosphere_mesh(ui.painter(), sheet_rect, track.accent_rgb);
+    }
 
     let pad_x = 72.0;
     let pad_top = 56.0;
@@ -5779,13 +6186,6 @@ fn render_player_sheet(
     let main_top = inner.top();
     let main_bottom = inner.bottom() - options_h - 36.0;
     let main_h = (main_bottom - main_top).max(280.0);
-
-    let np_img = state
-        .live
-        .now_playing
-        .as_ref()
-        .and_then(|n| n.image_url.clone());
-    let player_tex = state.resolve_cover(np_img.as_deref(), cover);
 
     if state.lyrics_open {
         // Fullscreen Spotifast lyrics view (replaces the player layout cleanly).
