@@ -869,12 +869,14 @@ impl TvUiState {
                 self.playback_pos_displayed_ms = target_ms;
                 return (target_ms, dur_ms);
             } else if base_ms != self.playback_pos_anchor_ms {
-                // Ignore micro backward jitter (< 800 ms) from async 200 ms bridge polling so the
-                // seekbar knob never twitches backwards; still honor real seeks and pauses.
-                let is_micro_backstep = np.is_playing
-                    && base_ms < self.playback_pos_displayed_ms
-                    && self.playback_pos_displayed_ms - base_ms < 800;
-                if !is_micro_backstep {
+                // Always advance the clock anchor whenever the engine position moves forward
+                // (or on pause / real backward seek >= 800 ms). Only ignore true backward
+                // jitter relative to the previous anchor; displayed_ms clamping below keeps
+                // the seekbar knob from twitching backwards on sub-second poll skew.
+                let is_anchor_backstep = np.is_playing
+                    && base_ms < self.playback_pos_anchor_ms
+                    && self.playback_pos_anchor_ms - base_ms < 800;
+                if !is_anchor_backstep {
                     self.playback_pos_anchor_ms = base_ms;
                     self.playback_pos_anchor_time = now_time;
                 }
@@ -882,7 +884,7 @@ impl TvUiState {
             let raw_pos = if np.is_playing {
                 let elapsed = ((now_time - self.playback_pos_anchor_time).max(0.0) * 1000.0) as u32;
                 self.playback_pos_anchor_ms
-                    .saturating_add(elapsed.min(1_500))
+                    .saturating_add(elapsed.min(3_000))
                     .min(dur_ms)
             } else {
                 base_ms
@@ -9016,6 +9018,24 @@ mod tests {
         s.live.now_playing.as_mut().unwrap().position_ms = 50_000;
         let (p4, _) = s.interpolated_player_pos_ms(10.25);
         assert_eq!(p4, 50_000);
+
+        // Regression test: forward bridge updates slightly behind displayed_ms must still
+        // advance the clock anchor so the timeline never freezes at 1 second.
+        s.live.now_playing.as_mut().unwrap().uri = Some("spotify:track:b".into());
+        s.live.now_playing.as_mut().unwrap().position_ms = 0;
+        let (t0, _) = s.interpolated_player_pos_ms(20.0);
+        assert_eq!(t0, 0);
+        let (t1, _) = s.interpolated_player_pos_ms(21.0);
+        assert_eq!(t1, 1_000);
+        // Bridge reports 960 ms (40 ms behind displayed 1000 ms): anchor MUST advance!
+        s.live.now_playing.as_mut().unwrap().position_ms = 960;
+        let (t2, _) = s.interpolated_player_pos_ms(21.02);
+        assert!(t2 >= 1_000);
+        let (t3, _) = s.interpolated_player_pos_ms(23.5);
+        assert!(
+            t3 >= 3_000,
+            "timeline must keep advancing past 0:01 when forward bridge updates lag slightly: t3={t3}"
+        );
     }
 
     #[test]

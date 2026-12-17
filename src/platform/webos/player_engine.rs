@@ -2726,6 +2726,8 @@ impl WebOsPlaybackEngine {
         runtime.spirc_active.store(true, Ordering::Release);
 
         let mut cluster_rx = spirc.watch_cluster_state();
+        let mut queue_rx = spirc.watch_queue_list();
+        let player_state_rx = spirc.watch_player_state();
         let initial_device_id = cluster_rx.borrow().active_device_id.clone();
 
         {
@@ -2743,14 +2745,53 @@ impl WebOsPlaybackEngine {
             prev.abort();
         }
         runtime.cluster_task = Some(tokio::spawn(async move {
-            while cluster_rx.changed().await.is_ok() {
-                let device_id = cluster_rx.borrow().active_device_id.clone();
-                let snapshot = {
-                    let mut st = lock_unpoisoned(&cluster_state);
-                    set_if_changed(&mut st.active_device_id, device_id).then(|| st.clone())
-                };
-                if let Some(snapshot) = snapshot {
-                    fire_notify(&cluster_notify, snapshot);
+            loop {
+                tokio::select! {
+                    res = cluster_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let device_id = cluster_rx.borrow_and_update().active_device_id.clone();
+                        let snapshot = {
+                            let mut st = lock_unpoisoned(&cluster_state);
+                            set_if_changed(&mut st.active_device_id, device_id).then(|| st.clone())
+                        };
+                        if let Some(snapshot) = snapshot {
+                            fire_notify(&cluster_notify, snapshot);
+                        }
+                    }
+                    res = queue_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let q = queue_rx.borrow_and_update().clone();
+                        let cur_uri = player_state_rx
+                            .borrow()
+                            .as_ref()
+                            .and_then(|ps| ps.track.as_ref().map(|t| t.uri.clone()))
+                            .filter(|u| !u.is_empty());
+                        let snapshot = {
+                            let mut st = lock_unpoisoned(&cluster_state);
+                            let mut changed = false;
+                            changed |= set_if_changed(&mut st.queue_prev_uris, q.prev_tracks);
+                            changed |= set_if_changed(&mut st.queue_next_uris, q.next_tracks);
+                            if let Some(u) = cur_uri {
+                                changed |= set_if_changed(&mut st.queue_current_uri, Some(u));
+                            } else if st.queue_current_uri.is_none() && st.track_uri.is_some() {
+                                st.queue_current_uri = st.track_uri.clone();
+                                changed = true;
+                            }
+                            if changed {
+                                st.queue_sequence = st.queue_sequence.wrapping_add(1);
+                                Some(st.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(snapshot) = snapshot {
+                            fire_notify(&cluster_notify, snapshot);
+                        }
+                    }
                 }
             }
         }));

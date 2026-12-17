@@ -1346,7 +1346,6 @@ fn run_live_worker(
     let tracklist_cache: Arc<Mutex<HashMap<String, Arc<Vec<LiveTrackItem>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let context_load_gen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let queue_sync_gen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut loaded_albums = false;
     let mut loaded_artists = false;
     let mut last_track_switch: Option<Instant> = None;
@@ -1369,102 +1368,6 @@ fn run_live_worker(
     let mut last_published_playing: bool = false;
     let mut last_published_duration_ms: u32 = 0;
     let mut last_published_shuffle: bool = playback_settings.shuffle;
-
-    let spawn_sync_live_queue =
-        |delay_ms: u64,
-         gen_counter: &Arc<std::sync::atomic::AtomicUsize>,
-         auth_fn: &Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
-         http_c: &reqwest::Client,
-         snap_c: &Arc<Mutex<LiveCatalogSnapshot>>,
-         on_change_c: &Option<Arc<dyn Fn() + Send + Sync>>,
-         rt_handle: &tokio::runtime::Runtime| {
-            let expected_gen = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
-            let gen_ref = Arc::clone(gen_counter);
-            let auth_ref = Arc::clone(auth_fn);
-            let client = http_c.clone();
-            let snap = Arc::clone(snap_c);
-            let cb = on_change_c.clone();
-            rt_handle.spawn(async move {
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                for attempt in 0..2u8 {
-                    if gen_ref.load(Ordering::Acquire) != expected_gen {
-                        return;
-                    }
-                    let Ok(token) = (auth_ref)() else {
-                        return;
-                    };
-                    let url = format!("{SPOTIFY_API_BASE}/me/player/queue");
-                    let Ok(resp) = client
-                        .get(&url)
-                        .bearer_auth(&token)
-                        .timeout(Duration::from_secs(8))
-                        .send()
-                        .await
-                    else {
-                        return;
-                    };
-                    if !resp.status().is_success() {
-                        return;
-                    }
-                    let Ok(val) = resp.json::<Value>().await else {
-                        return;
-                    };
-                    let mut rebuilt: Vec<LiveTrackItem> = Vec::new();
-                    if let Some(cur) = val.get("currently_playing").and_then(parse_track_object) {
-                        rebuilt.push(cur);
-                    }
-                    if let Some(arr) = val.get("queue").and_then(Value::as_array) {
-                        for item in arr {
-                            if let Some(tr) = parse_track_object(item) {
-                                rebuilt.push(tr);
-                            }
-                        }
-                    }
-                    if gen_ref.load(Ordering::Acquire) != expected_gen {
-                        return;
-                    }
-                    if rebuilt.is_empty() {
-                        return;
-                    }
-                    let needs_retry = if attempt == 0 {
-                        let g = snap.lock().unwrap_or_else(|e| e.into_inner());
-                        if g.shuffle && rebuilt.len() >= 3 && g.queue_original_tracks.len() >= 3 {
-                            if let Some(orig_pos) = g
-                                .queue_original_tracks
-                                .iter()
-                                .position(|t| t.uri == rebuilt[0].uri)
-                            {
-                                let next1_same = g
-                                    .queue_original_tracks
-                                    .get(orig_pos + 1)
-                                    .is_some_and(|t| t.uri == rebuilt[1].uri);
-                                let next2_same = g
-                                    .queue_original_tracks
-                                    .get(orig_pos + 2)
-                                    .is_some_and(|t| t.uri == rebuilt[2].uri);
-                                next1_same && next2_same
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    update_snapshot(&snap, &cb, |s| {
-                        s.queue_tracks = Arc::new(rebuilt);
-                        s.queue_index = 0;
-                    });
-                    if !needs_retry {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                }
-            });
-        };
 
     let spawn_check_liked = |uri: String,
                              checked: &mut HashSet<String>,
@@ -1566,16 +1469,15 @@ fn run_live_worker(
                     if queue_updated {
                         last_synced_queue_seq = st.queue_sequence;
                     }
-                    // When shuffle is ON, librespot only emits SetQueue during handle_load
-                    // (unshuffled) and never emits SetQueue on spirc.shuffle(); let
-                    // spawn_sync_live_queue (/me/player/queue) remain authoritative.
-                    let apply_set_queue = queue_updated && !st.shuffle;
+                    // `st.queue_prev_uris` / `st.queue_next_uris` are kept live in-process
+                    // via `spirc.watch_queue_list()` (covering both shuffle=true and false).
+                    let apply_set_queue = queue_updated;
                     let new_uri_for_like = resolved_new_track.as_ref().map(|t| t.uri.clone());
                     let state_changed = st.playing != last_published_playing
                         || (st.duration_ms > 0 && st.duration_ms != last_published_duration_ms)
                         || st.shuffle != last_published_shuffle
                         || last_published_pos_ms == u32::MAX
-                        || (i64::from(pos) - i64::from(last_published_pos_ms)).abs() >= 950;
+                        || (i64::from(pos) - i64::from(last_published_pos_ms)).abs() >= 450;
                     if resolved_new_track.is_some()
                         || apply_set_queue
                         || (!in_crossfade_transition && state_changed)
@@ -1614,7 +1516,14 @@ fn run_live_worker(
                                     rebuilt.push(resolve_uri(u));
                                 }
                                 let cur_idx = rebuilt.len();
-                                if let Some(ref cur_u) = st.queue_current_uri {
+                                let cur_u_opt = st
+                                    .queue_current_uri
+                                    .as_deref()
+                                    .or(st.track_uri.as_deref())
+                                    .or_else(|| {
+                                        s.now_playing.as_ref().and_then(|np| np.uri.as_deref())
+                                    });
+                                if let Some(cur_u) = cur_u_opt {
                                     rebuilt.push(resolve_uri(cur_u));
                                 }
                                 for u in &st.queue_next_uris {
@@ -1866,7 +1775,7 @@ fn run_live_worker(
             LiveCommand::ClearSession => {
                 local_engine = None;
                 context_load_gen.fetch_add(1, Ordering::AcqRel);
-                queue_sync_gen.fetch_add(1, Ordering::AcqRel);
+                last_published_pos_ms = u32::MAX;
                 tracklist_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2651,22 +2560,13 @@ fn run_live_worker(
                         &rt,
                     );
                 }
-                if shuffle || played_locally {
-                    spawn_sync_live_queue(
-                        320,
-                        &queue_sync_gen,
-                        &auth.fresh_web_token,
-                        &http,
-                        &snapshot,
-                        &on_change,
-                        &rt,
-                    );
-                }
+                last_published_pos_ms = u32::MAX;
             }
             LiveCommand::JumpToQueueIndex(idx) => {
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
                 crossfade_completed_uri = None;
+                last_published_pos_ms = u32::MAX;
                 let (skip_uris, reload_uris, reload_idx, cur_shuffle, chosen) = {
                     let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     if idx < snap.queue_tracks.len() {
@@ -2851,17 +2751,8 @@ fn run_live_worker(
                             }
                         }
                     });
-                } else {
-                    spawn_sync_live_queue(
-                        280,
-                        &queue_sync_gen,
-                        &auth.fresh_web_token,
-                        &http,
-                        &snapshot,
-                        &on_change,
-                        &rt,
-                    );
                 }
+                last_published_pos_ms = u32::MAX;
             }
             LiveCommand::PrevTrack => {
                 super::audio::cancel_crossfade();
@@ -2935,19 +2826,11 @@ fn run_live_worker(
                             }
                         }
                     });
-                } else {
-                    spawn_sync_live_queue(
-                        280,
-                        &queue_sync_gen,
-                        &auth.fresh_web_token,
-                        &http,
-                        &snapshot,
-                        &on_change,
-                        &rt,
-                    );
                 }
+                last_published_pos_ms = u32::MAX;
             }
             LiveCommand::SeekToMs(initial_ms) => {
+                last_published_pos_ms = u32::MAX;
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
                 crossfade_completed_uri = None;
@@ -2994,6 +2877,7 @@ fn run_live_worker(
                 });
             }
             LiveCommand::SeekRelativeMs(delta) => {
+                last_published_pos_ms = u32::MAX;
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
                 crossfade_completed_uri = None;
@@ -3061,15 +2945,6 @@ fn run_live_worker(
                         transport.put_empty(&token, &format!("/me/player/shuffle?state={enabled}")),
                     );
                 }
-                spawn_sync_live_queue(
-                    260,
-                    &queue_sync_gen,
-                    &auth.fresh_web_token,
-                    &http,
-                    &snapshot,
-                    &on_change,
-                    &rt,
-                );
             }
             LiveCommand::SetRepeat(mode) => {
                 playback_settings.set_repeat_enum(mode);
