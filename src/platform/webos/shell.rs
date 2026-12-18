@@ -37,7 +37,7 @@ use crate::platform::webos::gles_renderer::{
     take_frame_gpu_counters,
 };
 use crate::platform::webos::input::{
-    SDL_SCANCODE_WEBOS_BLUE, SDL_SCANCODE_WEBOS_BLUE_HW, TvInputAdapter,
+    RemoteKey, SDL_SCANCODE_WEBOS_BLUE, SDL_SCANCODE_WEBOS_BLUE_HW, TvInputAdapter,
 };
 use crate::platform::webos::lifecycle::{
     LifecycleAction, LifecycleController, LifecycleEvent, LifecycleState, VramShutdownTracker,
@@ -858,7 +858,8 @@ fn run_webos_inner(
                                 blue_long_press_fired = false;
                             }
                         }
-                        let mapped = TvInputAdapter::map_key(key.scancode, key.sym, long_press);
+                        let remote_key = RemoteKey::from_sdl(key.scancode, key.sym, long_press);
+                        let mapped = remote_key.and_then(|rk| tv_ui.resolve_remote_key(rk));
                         let egui_key = mapped.and_then(TvInputAdapter::to_egui_key);
                         if log_input_enabled() {
                             let kind = if pressed { "KEY_DOWN" } else { "KEY_UP" };
@@ -870,7 +871,7 @@ fn run_webos_inner(
                             log_server::push_log(
                                 "REMOTE",
                                 &format!(
-                                    "{kind} abi={abi} scancode={} (0x{:x}) sym={} (0x{:x}) mod=0x{:x} state={} repeat={} long_press={long_press} mapped={mapped:?} egui={egui_key:?}",
+                                    "{kind} abi={abi} scancode={} (0x{:x}) sym={} (0x{:x}) mod=0x{:x} state={} repeat={} long_press={long_press} key={remote_key:?} mapped={mapped:?} egui={egui_key:?}",
                                     key.scancode,
                                     key.scancode as u32,
                                     key.sym,
@@ -881,7 +882,21 @@ fn run_webos_inner(
                                 ),
                             );
                         }
-                        if let Some(action) = mapped {
+                        if tv_ui.is_capturing_keymap() {
+                            let should_capture = if is_blue {
+                                blue_dispatch
+                            } else {
+                                pressed && key.repeat == 0
+                            };
+                            if should_capture && let Some(rk) = remote_key {
+                                log_server::push_log(
+                                    "INFO",
+                                    &format!("[KEYMAP] Captured physical button {rk:?}"),
+                                );
+                                tv_ui.capture_keymap_button(rk);
+                                got_input_or_wake = true;
+                            }
+                        } else if let Some(action) = mapped {
                             if is_blue {
                                 if blue_dispatch {
                                     log_server::push_log(

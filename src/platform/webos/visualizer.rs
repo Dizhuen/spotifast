@@ -17,7 +17,7 @@ pub const VIS_W: usize = 240;
 pub const VIS_H: usize = 135;
 
 /// Total number of hand-crafted pixel-art presets.
-pub const PRESET_COUNT: usize = 28;
+pub const PRESET_COUNT: usize = 29;
 
 /// Pre-normalized 4x4 Bayer threshold matrix in `(0, 1)`.
 const BAYER4_F32: [[f32; 4]; 4] = [
@@ -256,6 +256,11 @@ pub const PRESETS: [PresetInfo; PRESET_COUNT] = [
         id: 27,
         name: "Аркадный космос",
         subtitle: "Ретро-армада 8-бит и лазерные залпы",
+    },
+    PresetInfo {
+        id: 28,
+        name: "Новогодняя ночь",
+        subtitle: "Ёлка, салют, домик в снегу и сияние",
     },
 ];
 
@@ -923,7 +928,8 @@ impl PixelMilkdropVisualizer {
             24 => self.draw_laser_arena(cover_colors),
             25 => self.draw_quantum_hourglass(cover_colors),
             26 => self.draw_neon_spirograph(cover_colors),
-            _ => self.draw_arcade_invaders(cover_colors),
+            27 => self.draw_arcade_invaders(cover_colors),
+            _ => self.draw_new_year_pixel_art(),
         }
     }
 
@@ -2954,6 +2960,603 @@ impl PixelMilkdropVisualizer {
                 Color32::from_rgb(255, 255, 200),
                 true,
             );
+        }
+    }
+
+    /// Preset 28: New Year's Eve Pixel-Art Diorama — Bayer winter sky, aurora ribbons,
+    /// crescent moon, audio-reactive fireworks, cozy log cabin with flickering windows & smoke,
+    /// richly decorated multi-tier spruce tree with twinkling garlands & gifts, and 3-layer snow.
+    fn draw_new_year_pixel_art(&mut self) {
+        let t = self.time;
+        let bass = self.audio.bass;
+        let mid = self.audio.mid;
+        let treble = self.audio.treble;
+        let beat = self.audio.beat;
+        let lut = sin_lut();
+
+        // 1. Bayer-dithered winter midnight sky (y = 0..108).
+        let sky_top = Color32::from_rgb(5, 9, 26);
+        let sky_mid = Color32::from_rgb(12, 24, 58);
+        let sky_low = Color32::from_rgb(24, 46, 86);
+        for y in 0..108usize {
+            let f = y as f32 / 108.0;
+            let (c0, c1, sub) = if f < 0.55 {
+                (sky_top, sky_mid, f / 0.55)
+            } else {
+                (sky_mid, sky_low, (f - 0.55) / 0.45)
+            };
+            let row = y * VIS_W;
+            for x in 0..VIS_W {
+                self.curr_canvas.pixels[row + x] = bayer_pick(x, y, sub, c0, c1);
+            }
+        }
+
+        // 2. Gentle audio-reactive aurora ribbons across upper sky.
+        let aurora_strength = 0.24 + mid * 0.26 + treble * 0.16;
+        for x in 0..VIS_W {
+            let xf = x as f32;
+            let wave1 = 26.0
+                + fast_sin_lut(lut, xf * 0.032 + t * 0.45) * 6.5
+                + fast_sin_lut(lut, xf * 0.075 - t * 0.30) * 3.0;
+            let wave2 = 34.0
+                + fast_cos_lut(lut, xf * 0.028 - t * 0.38) * 5.5
+                + fast_sin_lut(lut, xf * 0.062 + t * 0.52) * 2.5;
+            for dy in -7i32..=7 {
+                let y1 = wave1 as i32 + dy;
+                if (4..78).contains(&y1) {
+                    let falloff = (1.0 - (dy.abs() as f32 / 8.0)).powi(2) * aurora_strength;
+                    self.curr_canvas.blend_px(
+                        x as i32,
+                        y1,
+                        Color32::from_rgb(52, 232, 168),
+                        falloff * 0.55,
+                    );
+                }
+                let y2 = wave2 as i32 + dy;
+                if (6..82).contains(&y2) {
+                    let falloff = (1.0 - (dy.abs() as f32 / 8.0)).powi(2) * aurora_strength;
+                    self.curr_canvas.blend_px(
+                        x as i32,
+                        y2,
+                        Color32::from_rgb(138, 92, 246),
+                        falloff * 0.42,
+                    );
+                }
+            }
+        }
+
+        // 3. Twinkling winter stars.
+        for i in 0..44u32 {
+            let sx = ((i.wrapping_mul(73).wrapping_add(19)) % (VIS_W as u32 - 4) + 2) as i32;
+            let sy = ((i.wrapping_mul(41).wrapping_add(7)) % 68 + 3) as i32;
+            let tw =
+                0.5 + 0.5 * fast_sin_lut(lut, t * (2.2 + (i % 5) as f32 * 0.5) + i as f32 * 1.7);
+            let bright = (115.0 + tw * 120.0 + treble * 45.0).min(255.0) as u8;
+            let star_col = if i % 6 == 0 {
+                Color32::from_rgb(bright, bright, (bright as f32 * 0.78) as u8)
+            } else {
+                Color32::from_rgb(
+                    (bright as f32 * 0.85) as u8,
+                    (bright as f32 * 0.92) as u8,
+                    bright,
+                )
+            };
+            self.curr_canvas.put(sx, sy, star_col);
+            if i % 9 == 0 && tw > 0.75 {
+                let dim =
+                    Color32::from_rgb(bright / 2, bright / 2, (bright / 2).saturating_add(18));
+                self.curr_canvas.blend_px(sx - 1, sy, dim, 0.55);
+                self.curr_canvas.blend_px(sx + 1, sy, dim, 0.55);
+                self.curr_canvas.blend_px(sx, sy - 1, dim, 0.55);
+                self.curr_canvas.blend_px(sx, sy + 1, dim, 0.55);
+            }
+        }
+
+        // 4. Crisp glowing crescent moon (upper-left).
+        let moon_cx = 34i32;
+        let moon_cy = 21i32;
+        for dy in -12i32..=12 {
+            for dx in -12i32..=12 {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= 144 {
+                    let halo = (1.0 - (d2 as f32).sqrt() / 12.0).max(0.0);
+                    self.curr_canvas.blend_px(
+                        moon_cx + dx,
+                        moon_cy + dy,
+                        Color32::from_rgb(190, 212, 255),
+                        halo * halo * 0.30,
+                    );
+                }
+                let cut_dx = dx - 3;
+                let cut_dy = dy + 2;
+                if d2 <= 52 && (cut_dx * cut_dx + cut_dy * cut_dy) > 38 {
+                    let shade = if d2 < 28 {
+                        Color32::from_rgb(255, 248, 218)
+                    } else {
+                        Color32::from_rgb(236, 224, 178)
+                    };
+                    self.curr_canvas.put(moon_cx + dx, moon_cy + dy, shade);
+                }
+            }
+        }
+
+        // 5. Audio-reactive pixel fireworks in the night sky.
+        const FW_SLOTS: [(f32, f32, f32, Color32, Color32); 4] = [
+            (
+                84.0,
+                28.0,
+                0.0,
+                Color32::from_rgb(255, 224, 96),
+                Color32::from_rgb(255, 118, 52),
+            ),
+            (
+                132.0,
+                22.0,
+                0.78,
+                Color32::from_rgb(255, 96, 152),
+                Color32::from_rgb(255, 212, 232),
+            ),
+            (
+                206.0,
+                26.0,
+                1.55,
+                Color32::from_rgb(86, 236, 255),
+                Color32::from_rgb(180, 252, 255),
+            ),
+            (
+                108.0,
+                38.0,
+                2.32,
+                Color32::from_rgb(104, 255, 156),
+                Color32::from_rgb(248, 244, 140),
+            ),
+        ];
+        let fw_period = 3.1_f32;
+        for (fi, &(fx0, fy0, phase, col_a, col_b)) in FW_SLOTS.iter().enumerate() {
+            let local = (t + phase) % fw_period;
+            let launch_dur = 0.55_f32;
+            let burst_dur = 1.65_f32;
+            let fx = fx0 + fast_sin_lut(lut, (t / fw_period).floor() * 2.1 + fi as f32) * 14.0;
+            let fy = fy0 + fast_cos_lut(lut, (t / fw_period).floor() * 1.7 + fi as f32) * 5.0;
+            if local < launch_dur {
+                let prog = local / launch_dur;
+                let ry = 94.0 + (fy - 94.0) * prog;
+                for tail in 0..5 {
+                    let ty = ry as i32 + tail;
+                    let a = (1.0 - tail as f32 / 5.0) * 0.85;
+                    self.curr_canvas
+                        .blend_px(fx as i32, ty, Color32::from_rgb(255, 214, 128), a);
+                }
+            } else if local < launch_dur + burst_dur {
+                let p = (local - launch_dur) / burst_dur;
+                let fade = (1.0 - p).powf(1.35) * (0.85 + beat * 0.35 + bass * 0.25).min(1.2);
+                let max_r = 15.0 + (fi as f32 % 2.0) * 4.0 + bass * 5.0;
+                let r = max_r * (1.0 - (1.0 - p).powi(3));
+                let droop = p * p * 11.0;
+                if p < 0.18 {
+                    let c_a = (1.0 - p / 0.18) * 0.9;
+                    self.curr_canvas
+                        .blend_px(fx as i32, fy as i32, Color32::WHITE, c_a);
+                    self.curr_canvas
+                        .blend_px(fx as i32 + 1, fy as i32, col_b, c_a * 0.7);
+                    self.curr_canvas
+                        .blend_px(fx as i32 - 1, fy as i32, col_b, c_a * 0.7);
+                }
+                for ray in 0..14u32 {
+                    let ang = ray as f32 * (TAU / 14.0) + fi as f32 * 0.37;
+                    let ca = fast_cos_lut(lut, ang);
+                    let sa = fast_sin_lut(lut, ang);
+                    let px = (fx + ca * r) as i32;
+                    let py = (fy + sa * r + droop) as i32;
+                    let spark_col = if (ray + (t * 10.0) as u32) % 2 == 0 {
+                        col_a
+                    } else {
+                        col_b
+                    };
+                    self.curr_canvas.blend_px(px, py, spark_col, fade.min(1.0));
+                    let tx = (fx + ca * r * 0.72) as i32;
+                    let ty = (fy + sa * r * 0.72 + droop * 0.72) as i32;
+                    self.curr_canvas
+                        .blend_px(tx, ty, col_a, (fade * 0.45).min(1.0));
+                }
+            }
+        }
+
+        // 6. Distant moonlit snow-capped mountains & valley pine silhouettes.
+        for x in 0..VIS_W {
+            let xf = x as f32;
+            let m_h = 84.0
+                - (fast_sin_lut(lut, xf * 0.025 + 0.6) * 10.0).abs()
+                - (fast_cos_lut(lut, xf * 0.055 + 1.8) * 6.0).abs();
+            let top_y = (m_h as i32).clamp(64, 102);
+            for y in top_y..108 {
+                let is_cap = y - top_y < 4 + ((x * 7) % 3) as i32;
+                let col = if is_cap {
+                    Color32::from_rgb(142, 168, 206)
+                } else {
+                    Color32::from_rgb(24, 38, 68)
+                };
+                self.curr_canvas.put(x as i32, y, col);
+            }
+        }
+        for i in 0..24i32 {
+            let tx = i * 11 + ((i * 7) % 5) - 2;
+            let th = 10 + (i * 5) % 9;
+            let base_y = 106 - (i % 3);
+            for dy in 0..th {
+                let half_w = (dy * 4) / th.max(1);
+                for dx in -half_w..=half_w {
+                    self.curr_canvas
+                        .put(tx + dx, base_y - th + dy, Color32::from_rgb(14, 32, 46));
+                }
+            }
+        }
+
+        // 7. Rolling snowdrifts foreground (y = 104..135).
+        for x in 0..VIS_W {
+            let xf = x as f32;
+            let hill = 106.0
+                + fast_sin_lut(lut, xf * 0.026 + 0.4) * 3.5
+                + fast_cos_lut(lut, xf * 0.062) * 1.5;
+            let hy = hill as i32;
+            for y in hy..VIS_H as i32 {
+                let depth = (y - hy) as f32 / (VIS_H as i32 - hy).max(1) as f32;
+                let col = bayer_pick(
+                    x,
+                    y as usize,
+                    depth,
+                    Color32::from_rgb(218, 232, 248),
+                    Color32::from_rgb(144, 174, 214),
+                );
+                self.curr_canvas.put(x as i32, y, col);
+            }
+        }
+
+        // 8. Cozy winter log cabin (left-mid, x = 24..62, base y = 112).
+        let cab_x = 24i32;
+        let cab_w = 38i32;
+        let cab_top = 89i32;
+        let cab_bot = 112i32;
+        for y in 74..89 {
+            for x in 50..56 {
+                let brick = if (x + y) % 2 == 0 {
+                    Color32::from_rgb(112, 48, 42)
+                } else {
+                    Color32::from_rgb(86, 36, 34)
+                };
+                self.curr_canvas.put(x, y, brick);
+            }
+        }
+        for puff in 0..7i32 {
+            let age = (t * 0.65 + puff as f32 / 7.0) % 1.0;
+            let sx = 53.0 + age * 14.0 + fast_sin_lut(lut, t * 1.8 + puff as f32) * 2.2;
+            let sy = 73.0 - age * 22.0;
+            let rad = (1.5 + age * 2.4) as i32;
+            let alpha = (1.0 - age) * 0.42;
+            for dy in -rad..=rad {
+                for dx in -rad..=rad {
+                    if dx * dx + dy * dy <= rad * rad {
+                        self.curr_canvas.blend_px(
+                            sx as i32 + dx,
+                            sy as i32 + dy,
+                            Color32::from_rgb(206, 218, 236),
+                            alpha,
+                        );
+                    }
+                }
+            }
+        }
+        for y in cab_top..cab_bot {
+            let log_col = if y % 3 == 0 {
+                Color32::from_rgb(56, 34, 22)
+            } else {
+                Color32::from_rgb(88, 54, 34)
+            };
+            for x in cab_x..(cab_x + cab_w) {
+                self.curr_canvas.put(x, y, log_col);
+            }
+        }
+        for row in 0..14i32 {
+            let y = cab_top - 13 + row;
+            let pad = (13 - row) + 2;
+            let lx = (cab_x - 4) + pad;
+            let rx = (cab_x + cab_w + 4) - pad;
+            for x in lx..=rx {
+                let roof_col = if row < 5 || x == lx || x == rx {
+                    Color32::from_rgb(232, 242, 255)
+                } else {
+                    Color32::from_rgb(176, 202, 232)
+                };
+                self.curr_canvas.put(x, y, roof_col);
+            }
+        }
+        for ix in (cab_x - 2..cab_x + cab_w + 2).step_by(5) {
+            let ilen = 2 + (ix.abs() % 3);
+            for dy in 0..ilen {
+                self.curr_canvas
+                    .put(ix, cab_top + 1 + dy, Color32::from_rgb(186, 224, 255));
+            }
+        }
+        for y in (cab_bot - 11)..cab_bot {
+            for x in (cab_x + 15)..(cab_x + 23) {
+                self.curr_canvas.put(x, y, Color32::from_rgb(64, 36, 20));
+            }
+        }
+        self.curr_canvas
+            .put(cab_x + 21, cab_bot - 6, Color32::from_rgb(245, 200, 90));
+        let flicker = 0.85 + 0.15 * fast_sin_lut(lut, t * 7.5) + bass * 0.12;
+        let win_hot = Color32::from_rgb(
+            255,
+            (206.0 * flicker).min(255.0) as u8,
+            (92.0 * flicker).min(255.0) as u8,
+        );
+        let win_warm = Color32::from_rgb(255, 162, 54);
+        for &wx in &[cab_x + 4, cab_x + 27] {
+            for dy in 0..8i32 {
+                for dx in 0..7i32 {
+                    let is_frame = dx == 3 || dy == 4;
+                    let col = if is_frame {
+                        Color32::from_rgb(62, 34, 18)
+                    } else if dy < 4 {
+                        win_hot
+                    } else {
+                        win_warm
+                    };
+                    self.curr_canvas.put(wx + dx, cab_top + 6 + dy, col);
+                }
+            }
+            for dy in 0..7i32 {
+                for dx in -3i32..=9 {
+                    let a = (1.0 - dy as f32 / 7.0) * 0.26 * flicker.min(1.1);
+                    self.curr_canvas.blend_px(
+                        wx + dx,
+                        cab_bot + dy,
+                        Color32::from_rgb(255, 186, 82),
+                        a,
+                    );
+                }
+            }
+        }
+
+        // 9. Hero New Year's Decorated Spruce Tree (right-center, cx = 166, base y = 119).
+        let tree_cx = 166i32;
+        let tree_base_y = 119i32;
+        for y in (tree_base_y - 9)..tree_base_y {
+            for x in (tree_cx - 4)..=(tree_cx + 4) {
+                self.curr_canvas.put(
+                    x,
+                    y,
+                    if x < tree_cx {
+                        Color32::from_rgb(76, 44, 24)
+                    } else {
+                        Color32::from_rgb(54, 30, 16)
+                    },
+                );
+            }
+        }
+        for dy in -3i32..=9 {
+            for dx in -36i32..=36 {
+                let nd = (dx as f32 / 36.0).powi(2) + (dy as f32 / 9.0).powi(2);
+                if nd < 1.0 {
+                    let a = (1.0 - nd) * (0.22 + beat * 0.14);
+                    self.curr_canvas.blend_px(
+                        tree_cx + dx,
+                        tree_base_y + dy,
+                        Color32::from_rgb(255, 212, 116),
+                        a,
+                    );
+                }
+            }
+        }
+        const TIERS: [(i32, i32, i32); 6] = [
+            (36, 13, 11),
+            (47, 14, 16),
+            (58, 15, 22),
+            (70, 16, 27),
+            (83, 16, 32),
+            (96, 16, 37),
+        ];
+        for &(top_y, h, max_half_w) in &TIERS {
+            for dy in 0..h {
+                let y = top_y + dy;
+                let frac = dy as f32 / (h - 1).max(1) as f32;
+                let hw = ((frac * max_half_w as f32).round() as i32).max(1);
+                for dx in -hw..=hw {
+                    let edge = dx.abs() >= hw - 1;
+                    let tip_snow = dy >= h - 3 && (dx.abs() >= hw - 3 || (dx + dy) % 5 == 0);
+                    let col = if tip_snow {
+                        Color32::from_rgb(222, 238, 252)
+                    } else if edge {
+                        Color32::from_rgb(24, 98, 56)
+                    } else if dx < 0 {
+                        Color32::from_rgb(18, 82, 46)
+                    } else {
+                        Color32::from_rgb(12, 60, 34)
+                    };
+                    self.curr_canvas.put(tree_cx + dx, y, col);
+                }
+            }
+        }
+
+        // Golden pulsing star on top of the tree (y = 32)
+        let star_y = 32i32;
+        let star_pulse = (0.72 + beat * 0.45 + bass * 0.25).min(1.25);
+        for dy in -8i32..=8 {
+            for dx in -8i32..=8 {
+                let d = ((dx * dx + dy * dy) as f32).sqrt();
+                if d <= 8.0 {
+                    let a = (1.0 - d / 8.0).powi(2) * 0.42 * star_pulse;
+                    self.curr_canvas.blend_px(
+                        tree_cx + dx,
+                        star_y + dy,
+                        Color32::from_rgb(255, 218, 84),
+                        a.min(0.85),
+                    );
+                }
+            }
+        }
+        const STAR_OFFSETS: [(i32, i32); 13] = [
+            (0, -4),
+            (0, -3),
+            (-1, -2),
+            (0, -2),
+            (1, -2),
+            (-3, -1),
+            (-2, -1),
+            (-1, -1),
+            (0, -1),
+            (1, -1),
+            (2, -1),
+            (3, -1),
+            (0, 0),
+        ];
+        for &(dx, dy) in &STAR_OFFSETS {
+            self.curr_canvas
+                .put(tree_cx + dx, star_y + dy, Color32::from_rgb(255, 238, 128));
+        }
+        for &(dx, dy) in &[(-2, 1), (-1, 1), (0, 1), (1, 1), (2, 1), (-2, 2), (2, 2)] {
+            self.curr_canvas
+                .put(tree_cx + dx, star_y + dy, Color32::from_rgb(255, 206, 68));
+        }
+
+        // 22 animated garland bulbs across all tiers, synced to FFT bands
+        const BULBS: [(i32, i32, u8); 22] = [
+            (-3, 44, 0),
+            (4, 46, 1),
+            (-7, 55, 2),
+            (0, 57, 3),
+            (8, 56, 4),
+            (-11, 66, 1),
+            (-3, 68, 0),
+            (6, 69, 2),
+            (13, 67, 3),
+            (-15, 79, 4),
+            (-6, 81, 1),
+            (3, 82, 0),
+            (12, 80, 2),
+            (18, 82, 3),
+            (-20, 93, 0),
+            (-10, 95, 2),
+            (0, 96, 1),
+            (10, 94, 4),
+            (21, 95, 0),
+            (-24, 106, 3),
+            (-7, 108, 1),
+            (14, 107, 2),
+        ];
+        const BULB_COLORS: [Color32; 5] = [
+            Color32::from_rgb(255, 68, 84),
+            Color32::from_rgb(255, 220, 72),
+            Color32::from_rgb(76, 232, 255),
+            Color32::from_rgb(92, 255, 138),
+            Color32::from_rgb(232, 112, 255),
+        ];
+        for (bi, &(bx, by, ci)) in BULBS.iter().enumerate() {
+            let band = self.audio.bands[(bi * 3) % 16];
+            let twinkle = 0.5 + 0.5 * fast_sin_lut(lut, t * 4.2 + bi as f32 * 0.9);
+            let intensity = (0.45 + twinkle * 0.45 + band * 0.55 + beat * 0.3).min(1.2);
+            let col = BULB_COLORS[ci as usize];
+            let px = tree_cx + bx;
+            let py = by;
+            for &(hx, hy) in &[(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                self.curr_canvas
+                    .blend_px(px + hx, py + hy, col, (intensity * 0.42).min(0.8));
+            }
+            self.curr_canvas.put(
+                px,
+                py,
+                if intensity > 0.95 {
+                    lerp_color(col, Color32::WHITE, 0.45)
+                } else {
+                    col
+                },
+            );
+        }
+
+        // 5 wrapped pixel gift boxes nestled beneath the tree
+        const GIFTS: [(i32, i32, i32, i32, Color32, Color32); 5] = [
+            (
+                138,
+                114,
+                11,
+                9,
+                Color32::from_rgb(214, 42, 62),
+                Color32::from_rgb(255, 214, 76),
+            ),
+            (
+                151,
+                116,
+                10,
+                8,
+                Color32::from_rgb(46, 152, 228),
+                Color32::from_rgb(240, 248, 255),
+            ),
+            (
+                163,
+                115,
+                12,
+                9,
+                Color32::from_rgb(42, 168, 92),
+                Color32::from_rgb(255, 212, 74),
+            ),
+            (
+                177,
+                116,
+                10,
+                8,
+                Color32::from_rgb(166, 72, 214),
+                Color32::from_rgb(255, 168, 224),
+            ),
+            (
+                189,
+                117,
+                9,
+                7,
+                Color32::from_rgb(236, 178, 42),
+                Color32::from_rgb(212, 42, 58),
+            ),
+        ];
+        for &(gx, gy, gw, gh, box_col, rib_col) in &GIFTS {
+            let mid_x = gw / 2;
+            let mid_y = gh / 2;
+            for dy in 0..gh {
+                for dx in 0..gw {
+                    let c = if dx == mid_x || dy == mid_y {
+                        rib_col
+                    } else {
+                        box_col
+                    };
+                    self.curr_canvas.put(gx + dx, gy + dy, c);
+                }
+            }
+            self.curr_canvas.put(gx + mid_x - 1, gy - 1, rib_col);
+            self.curr_canvas.put(gx + mid_x + 1, gy - 1, rib_col);
+        }
+
+        // 10. 3-layer parallax winter snowfall (64 crisp snowflakes).
+        for i in 0..64u32 {
+            let layer = i % 3;
+            let speed_y = match layer {
+                0 => 7.5_f32,
+                1 => 13.0_f32,
+                _ => 20.0_f32,
+            };
+            let seed_x = ((i.wrapping_mul(97).wrapping_add(13)) % VIS_W as u32) as f32;
+            let seed_y = ((i.wrapping_mul(53).wrapping_add(29)) % VIS_H as u32) as f32;
+            let sway = fast_sin_lut(lut, t * (0.9 + layer as f32 * 0.4) + i as f32 * 0.8)
+                * (2.5 + layer as f32 * 1.8);
+            let fx = (seed_x + t * (2.2 + layer as f32 * 1.4) + sway).rem_euclid(VIS_W as f32);
+            let fy = (seed_y + t * speed_y).rem_euclid(VIS_H as f32);
+            let (col, alpha) = match layer {
+                0 => (Color32::from_rgb(168, 194, 232), 0.50),
+                1 => (Color32::from_rgb(218, 234, 252), 0.78),
+                _ => (Color32::WHITE, 0.96),
+            };
+            self.curr_canvas.blend_px(fx as i32, fy as i32, col, alpha);
+            if layer == 2 && i % 4 == 0 {
+                self.curr_canvas
+                    .blend_px(fx as i32 + 1, fy as i32, col, 0.45);
+            }
         }
     }
 }

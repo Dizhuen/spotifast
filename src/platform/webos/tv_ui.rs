@@ -12,7 +12,7 @@ use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Stroke, TextureHandle, Vec
 use crate::platform::webos::assets::{
     WEBOS_COVER_TEXTURE, WebOsShowcaseInfo, generate_sample_album_art,
 };
-use crate::platform::webos::input::TvAction;
+use crate::platform::webos::input::{KeymapConfig, RemoteKey, TvAction};
 use crate::platform::webos::live_bridge::{
     LiveCardItem, LiveCatalogSnapshot, LiveCommand, LiveItemKind, LiveLibrarySection,
     LiveTrackItem, SleepSettings,
@@ -451,6 +451,111 @@ struct LyricsGalleyCache {
     y_offsets: Vec<f32>,
 }
 
+/// Persisted scheduled track alarm ("Трек по таймеру" — e.g. launch a chosen song at 00:00).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduledTrackTimer {
+    pub enabled: bool,
+    pub hour: u8,
+    pub minute: u8,
+    pub track_uri: String,
+    pub track_title: String,
+    pub track_artist: String,
+    pub image_url: Option<String>,
+    #[serde(skip)]
+    pub last_fired_key: Option<(i32, u32, u32, u8, u8)>,
+}
+
+impl Default for ScheduledTrackTimer {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hour: 0,
+            minute: 0,
+            track_uri: String::new(),
+            track_title: String::new(),
+            track_artist: String::new(),
+            image_url: None,
+            last_fired_key: None,
+        }
+    }
+}
+
+impl ScheduledTrackTimer {
+    pub fn has_track(&self) -> bool {
+        !self.track_uri.trim().is_empty()
+    }
+
+    pub fn time_label(&self) -> String {
+        format!("{:02}:{:02}", self.hour % 24, self.minute % 60)
+    }
+
+    pub fn countdown_label(&self) -> String {
+        let (_, _, _, nh, nm, ns) = local_wall_clock();
+        let now_s = i32::from(nh) * 3600 + i32::from(nm) * 60 + i32::from(ns);
+        let tgt_s = i32::from(self.hour % 24) * 3600 + i32::from(self.minute % 60) * 60;
+        let mut diff = tgt_s - now_s;
+        if diff <= 0 {
+            diff += 24 * 3600;
+        }
+        let dh = diff / 3600;
+        let dm = (diff % 3600) / 60;
+        let ds = diff % 60;
+        format!("{dh:02}:{dm:02}:{ds:02}")
+    }
+
+    pub fn load_or_default(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            } else {
+                let _ = std::fs::write(path, json);
+            }
+        }
+    }
+}
+
+/// Returns current local wall-clock `(year, month, day, hour, minute, second)`.
+fn local_wall_clock() -> (i32, u32, u32, u8, u8, u8) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            let mut raw: libc::time_t = 0;
+            libc::time(&mut raw);
+            let mut tm: libc::tm = std::mem::zeroed();
+            if !libc::localtime_r(&raw, &mut tm).is_null() {
+                return (
+                    tm.tm_year + 1900,
+                    (tm.tm_mon + 1).max(1) as u32,
+                    tm.tm_mday.max(1) as u32,
+                    tm.tm_hour.clamp(0, 23) as u8,
+                    tm.tm_min.clamp(0, 59) as u8,
+                    tm.tm_sec.clamp(0, 59) as u8,
+                );
+            }
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day_secs = secs % 86_400;
+    let h = (day_secs / 3600) as u8;
+    let m = ((day_secs % 3600) / 60) as u8;
+    let s = (day_secs % 60) as u8;
+    (2026, 12, 31, h, m, s)
+}
+
 #[derive(Clone, Debug)]
 pub struct TvUiState {
     pub page: TvPage,
@@ -463,6 +568,21 @@ pub struct TvUiState {
     pub playback_focus_idx: usize,
     pub settings_eq_focused: bool,
     pub settings_sleep_focused: bool,
+    pub settings_timer_focused: bool,
+    pub timer_focus_idx: usize,
+    pub settings_keymap_focused: bool,
+    pub keymap_focus_idx: usize,
+    pub keymap_col: u8,
+    pub keymap_scroll: usize,
+    pub keymap_capture_action: Option<TvAction>,
+    pub keymap: KeymapConfig,
+    pub scheduled_timer: ScheduledTrackTimer,
+    pub timer_check_accum: f32,
+    pub vinyl_open: bool,
+    pub vinyl_angle_rad: f32,
+    pub vinyl_rpm_factor: f32,
+    pub vinyl_tonearm_t: f32,
+    pub status_toast: Option<(String, f32)>,
     pub player_open: bool,
     pub player_sheet_progress: f32,
     pub target_progress: f32,
@@ -604,6 +724,29 @@ impl Default for TvUiState {
             playback_focus_idx: 0,
             settings_eq_focused: false,
             settings_sleep_focused: false,
+            settings_timer_focused: false,
+            timer_focus_idx: 0,
+            settings_keymap_focused: false,
+            keymap_focus_idx: 0,
+            keymap_col: 0,
+            keymap_scroll: 0,
+            keymap_capture_action: None,
+            keymap: {
+                let dirs = crate::platform::webos::paths::discover();
+                KeymapConfig::load_or_default(&crate::platform::webos::paths::keymap_file(&dirs))
+            },
+            scheduled_timer: {
+                let dirs = crate::platform::webos::paths::discover();
+                ScheduledTrackTimer::load_or_default(
+                    &crate::platform::webos::paths::scheduled_timer_file(&dirs),
+                )
+            },
+            timer_check_accum: 0.0,
+            vinyl_open: false,
+            vinyl_angle_rad: 0.0,
+            vinyl_rpm_factor: 0.0,
+            vinyl_tonearm_t: 0.0,
+            status_toast: None,
             player_open: false,
             player_sheet_progress: 0.0,
             target_progress: 0.0,
@@ -1334,7 +1477,12 @@ impl TvUiState {
             || fluid_ui_moving
             || self.droplet_countdown_active
             || super::audio::is_crossfade_active()
-            || super::audio::is_crossfade_capturing_or_ready();
+            || super::audio::is_crossfade_capturing_or_ready()
+            || (self.vinyl_open
+                && (self.is_playing
+                    || self.vinyl_rpm_factor > 0.005
+                    || (self.vinyl_tonearm_t > 0.005 && self.vinyl_tonearm_t < 0.995)))
+            || self.status_toast.is_some();
         sheet_moving
             || idle_moving
             || track_scroll_moving
@@ -1383,6 +1531,79 @@ impl TvUiState {
         // Tactile press-bounce pulse decay for interactive TV controls.
         if self.press_pulse > 0.0 {
             self.press_pulse = (self.press_pulse - dt * 5.5).max(0.0);
+        }
+
+        // Status toast OSD countdown.
+        if let Some((_, ref mut rem)) = self.status_toast {
+            *rem -= dt;
+            if *rem <= 0.0 {
+                self.status_toast = None;
+            }
+        }
+
+        // Smooth 33 1/3 RPM turntable physics & articulated tonearm animation.
+        if self.vinyl_open {
+            let target_rpm = if self.is_playing { 1.0_f32 } else { 0.0_f32 };
+            let rpm_rate = if self.is_playing { 3.2 } else { 2.2 };
+            self.vinyl_rpm_factor +=
+                (target_rpm - self.vinyl_rpm_factor) * (1.0 - (-dt * rpm_rate).exp());
+            if (target_rpm - self.vinyl_rpm_factor).abs() < 0.002 {
+                self.vinyl_rpm_factor = target_rpm;
+            }
+            const RAD_PER_SEC_33_RPM: f32 = std::f32::consts::TAU * (33.333_332 / 60.0);
+            self.vinyl_angle_rad = (self.vinyl_angle_rad
+                + dt * RAD_PER_SEC_33_RPM * self.vinyl_rpm_factor)
+                .rem_euclid(std::f32::consts::TAU);
+            let target_arm = if self.is_playing { 1.0_f32 } else { 0.0_f32 };
+            self.vinyl_tonearm_t += (target_arm - self.vinyl_tonearm_t) * (1.0 - (-dt * 5.0).exp());
+            if (target_arm - self.vinyl_tonearm_t).abs() < 0.002 {
+                self.vinyl_tonearm_t = target_arm;
+            }
+        }
+
+        // Scheduled track alarm check (every 0.5s, negligible CPU).
+        self.timer_check_accum += dt;
+        if self.timer_check_accum >= 0.5 {
+            self.timer_check_accum = 0.0;
+            if self.scheduled_timer.enabled && self.scheduled_timer.has_track() {
+                let (yr, mo, dy, hr, mn, _) = local_wall_clock();
+                let key = (yr, mo, dy, hr, mn);
+                if hr == self.scheduled_timer.hour % 24
+                    && mn == self.scheduled_timer.minute % 60
+                    && self.scheduled_timer.last_fired_key != Some(key)
+                {
+                    self.scheduled_timer.last_fired_key = Some(key);
+                    if self.sleep_screen_blanked {
+                        self.sleep_screen_blanked = false;
+                        crate::platform::webos::live_bridge::webos_turn_screen(true);
+                    }
+                    let uri = self.scheduled_timer.track_uri.clone();
+                    let title = self.scheduled_timer.track_title.clone();
+                    let artist = self.scheduled_timer.track_artist.clone();
+                    let img = self.scheduled_timer.image_url.clone();
+                    let item = LiveTrackItem {
+                        uri: uri.clone(),
+                        title: title.clone(),
+                        artist: artist.clone(),
+                        album: String::new(),
+                        duration_ms: 0,
+                        image_url: img,
+                    };
+                    self.is_playing = true;
+                    if self.is_live_active() {
+                        self.pending_live_commands.push(LiveCommand::PlayTracks {
+                            uris: vec![uri],
+                            tracks: vec![item.clone()],
+                            start_index: 0,
+                            track: Some(item),
+                            is_liked_context: false,
+                            shuffle: false,
+                            pick_random_first: false,
+                        });
+                    }
+                    self.show_toast(format!("⏰ Трек по таймеру: {title}"));
+                }
+            }
         }
 
         // Frame-rate-independent exponential smoothing for tracklist & queue scrolling.
@@ -2160,6 +2381,244 @@ impl TvUiState {
         }
     }
 
+    pub fn show_toast(&mut self, message: impl Into<String>) {
+        self.status_toast = Some((message.into(), 3.6));
+    }
+
+    /// Resolves a physical remote button strictly via the user's custom keymap.
+    pub fn resolve_remote_key(&self, key: RemoteKey) -> Option<TvAction> {
+        self.keymap.resolve(key)
+    }
+
+    /// Returns `true` when Settings → «Управление» is waiting for the user to press a button.
+    pub fn is_capturing_keymap(&self) -> bool {
+        self.keymap_capture_action.is_some()
+    }
+
+    /// Binds a captured physical [`RemoteKey`] to the currently selected action and persists it.
+    pub fn capture_keymap_button(&mut self, key: RemoteKey) {
+        let Some(action) = self.keymap_capture_action.take() else {
+            return;
+        };
+        self.keymap.bind_key(action, key);
+        self.save_keymap();
+        self.show_toast(format!("✓ «{}» → {}", action.label_ru(), key.label_ru()));
+    }
+
+    pub fn save_keymap(&self) {
+        let dirs = crate::platform::webos::paths::discover();
+        self.keymap
+            .save(&crate::platform::webos::paths::keymap_file(&dirs));
+    }
+
+    pub fn save_scheduled_timer(&self) {
+        let dirs = crate::platform::webos::paths::discover();
+        self.scheduled_timer
+            .save(&crate::platform::webos::paths::scheduled_timer_file(&dirs));
+    }
+
+    /// Captures the currently playing (or active showcase) track into `scheduled_timer`.
+    pub fn assign_current_track_to_timer(&mut self) {
+        if let Some(ref np) = self.live.now_playing {
+            self.scheduled_timer.track_uri = np.uri.clone();
+            self.scheduled_timer.track_title = np.title.clone();
+            self.scheduled_timer.track_artist = np.artist.clone();
+            self.scheduled_timer.image_url = np.image_url.clone();
+        } else {
+            let cur = self.current_track();
+            self.scheduled_timer.track_uri =
+                format!("spotify:track:showcase_{}", self.current_track_idx);
+            self.scheduled_timer.track_title = cur.title.to_string();
+            self.scheduled_timer.track_artist = cur.artist.to_string();
+            self.scheduled_timer.image_url = None;
+        }
+        self.scheduled_timer.last_fired_key = None;
+        self.save_scheduled_timer();
+        let label = self.scheduled_timer.time_label();
+        let title = self.scheduled_timer.track_title.clone();
+        self.show_toast(format!("⏰ На {label}: {title}"));
+    }
+
+    /// Toggles the full-screen Vinyl Turntable Player mode.
+    pub fn toggle_vinyl_player(&mut self) {
+        if self.vinyl_open {
+            self.vinyl_open = false;
+            self.focus = TvFocusId::PlayerPlayPause;
+        } else {
+            if !self.player_open {
+                self.open_player();
+            }
+            if self.visualizer_open {
+                self.set_visualizer_open(false);
+            }
+            self.queue_open = false;
+            self.lyrics_open = false;
+            self.sleep_open = false;
+            self.vinyl_open = true;
+            self.vinyl_tonearm_t = if self.is_playing { 0.15 } else { 0.0 };
+        }
+    }
+
+    fn handle_timer_panel_action(&mut self, action: TvAction) -> bool {
+        const ROWS: usize = 5;
+        match action {
+            TvAction::Up => {
+                if self.timer_focus_idx > 0 {
+                    self.timer_focus_idx -= 1;
+                }
+                true
+            }
+            TvAction::Down => {
+                if self.timer_focus_idx + 1 < ROWS {
+                    self.timer_focus_idx += 1;
+                }
+                true
+            }
+            TvAction::Left => match self.timer_focus_idx {
+                2 => {
+                    self.scheduled_timer.hour = (self.scheduled_timer.hour + 23) % 24;
+                    self.scheduled_timer.last_fired_key = None;
+                    self.save_scheduled_timer();
+                    true
+                }
+                3 => {
+                    self.scheduled_timer.minute = (self.scheduled_timer.minute + 59) % 60;
+                    self.scheduled_timer.last_fired_key = None;
+                    self.save_scheduled_timer();
+                    true
+                }
+                _ => false,
+            },
+            TvAction::Right => match self.timer_focus_idx {
+                2 => {
+                    self.scheduled_timer.hour = (self.scheduled_timer.hour + 1) % 24;
+                    self.scheduled_timer.last_fired_key = None;
+                    self.save_scheduled_timer();
+                    true
+                }
+                3 => {
+                    self.scheduled_timer.minute = (self.scheduled_timer.minute + 1) % 60;
+                    self.scheduled_timer.last_fired_key = None;
+                    self.save_scheduled_timer();
+                    true
+                }
+                _ => true,
+            },
+            TvAction::Select => {
+                match self.timer_focus_idx {
+                    0 => {
+                        if !self.scheduled_timer.has_track() {
+                            self.assign_current_track_to_timer();
+                        }
+                        self.scheduled_timer.enabled = !self.scheduled_timer.enabled;
+                        self.scheduled_timer.last_fired_key = None;
+                        self.save_scheduled_timer();
+                        let state_str = if self.scheduled_timer.enabled {
+                            format!("⏰ Таймер включён на {}", self.scheduled_timer.time_label())
+                        } else {
+                            "Таймер трека выключен".to_string()
+                        };
+                        self.show_toast(state_str);
+                    }
+                    1 => {
+                        self.assign_current_track_to_timer();
+                    }
+                    2 => {
+                        self.scheduled_timer.hour = 0;
+                        self.scheduled_timer.last_fired_key = None;
+                        self.save_scheduled_timer();
+                    }
+                    3 => {
+                        self.scheduled_timer.minute = 0;
+                        self.scheduled_timer.last_fired_key = None;
+                        self.save_scheduled_timer();
+                    }
+                    4 => {
+                        if !self.scheduled_timer.has_track() {
+                            self.assign_current_track_to_timer();
+                        }
+                        self.scheduled_timer.hour = 0;
+                        self.scheduled_timer.minute = 0;
+                        self.scheduled_timer.enabled = true;
+                        self.scheduled_timer.last_fired_key = None;
+                        self.save_scheduled_timer();
+                        self.show_toast("🎄 Таймер заряжен на 00:00 (Новый год!)");
+                    }
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_keymap_panel_action(&mut self, action: TvAction) -> bool {
+        // Row 0 = "Сбросить по умолчанию", rows 1..=ALL_BINDABLE.len() = actions.
+        let total_rows = TvAction::ALL_BINDABLE.len() + 1;
+        const VISIBLE_ROWS: usize = 8;
+        match action {
+            TvAction::Up => {
+                if self.keymap_focus_idx > 0 {
+                    self.keymap_focus_idx -= 1;
+                    if self.keymap_focus_idx > 0 && self.keymap_focus_idx - 1 < self.keymap_scroll {
+                        self.keymap_scroll = self.keymap_focus_idx - 1;
+                    } else if self.keymap_focus_idx == 0 {
+                        self.keymap_scroll = 0;
+                    }
+                }
+                true
+            }
+            TvAction::Down => {
+                if self.keymap_focus_idx + 1 < total_rows {
+                    self.keymap_focus_idx += 1;
+                    if self.keymap_focus_idx > 0 {
+                        let act_idx = self.keymap_focus_idx - 1;
+                        if act_idx >= self.keymap_scroll + VISIBLE_ROWS {
+                            self.keymap_scroll = act_idx + 1 - VISIBLE_ROWS;
+                        }
+                    }
+                }
+                true
+            }
+            TvAction::Left => {
+                if self.keymap_col > 0 {
+                    self.keymap_col = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            TvAction::Right => {
+                if self.keymap_focus_idx > 0 && self.keymap_col == 0 {
+                    self.keymap_col = 1;
+                }
+                true
+            }
+            TvAction::Select => {
+                if self.keymap_focus_idx == 0 {
+                    self.keymap.reset_defaults();
+                    self.save_keymap();
+                    self.show_toast("✓ Управление сброшено по умолчанию");
+                } else if let Some(&target_action) =
+                    TvAction::ALL_BINDABLE.get(self.keymap_focus_idx - 1)
+                {
+                    if self.keymap_col == 1 {
+                        self.keymap.clear_action(target_action);
+                        self.save_keymap();
+                        self.show_toast(format!(
+                            "Очищены кнопки для «{}»",
+                            target_action.label_ru()
+                        ));
+                    } else {
+                        self.keymap_capture_action = Some(target_action);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn handle_action(&mut self, action: TvAction) {
         self.handle_action_with_repeat(action, false);
     }
@@ -2351,11 +2810,171 @@ impl TvUiState {
                     self.focus = TvFocusId::ActionLike;
                 } else {
                     self.navigate_to_page(TvPage::Settings);
-                    self.focus = TvFocusId::GridCard(self.settings_category.min(7) as u8);
+                    self.focus = TvFocusId::GridCard(self.settings_category.min(9) as u8);
                 }
                 return;
             }
+            TvAction::ToggleVinylPlayer => {
+                self.toggle_vinyl_player();
+                return;
+            }
+            TvAction::ScheduleCurrentTrack => {
+                self.assign_current_track_to_timer();
+                return;
+            }
+            TvAction::ToggleShuffle => {
+                self.shuffle = !self.shuffle;
+                if self.is_live_active() {
+                    self.pending_live_commands
+                        .push(LiveCommand::SetShuffle(self.shuffle));
+                }
+                self.show_toast(if self.shuffle {
+                    "Перемешивание включено"
+                } else {
+                    "Перемешивание выключено"
+                });
+                return;
+            }
+            TvAction::CycleRepeat => {
+                self.repeat_mode = match self.repeat_mode {
+                    RepeatMode::Off => RepeatMode::All,
+                    RepeatMode::All => RepeatMode::One,
+                    RepeatMode::One => RepeatMode::Off,
+                };
+                if self.is_live_active() {
+                    self.pending_live_commands
+                        .push(LiveCommand::SetRepeat(self.repeat_mode));
+                }
+                return;
+            }
+            TvAction::ToggleLike => {
+                self.liked = !self.liked;
+                if self.is_live_active()
+                    && let Some(ref np) = self.live.now_playing
+                {
+                    self.pending_live_commands
+                        .push(LiveCommand::ToggleSaveTrack {
+                            uri: np.uri.clone(),
+                            save: self.liked,
+                        });
+                }
+                return;
+            }
+            TvAction::OpenHome => {
+                if self.player_open {
+                    self.close_player();
+                }
+                self.navigate_to_page(TvPage::Home);
+                self.focus = TvFocusId::GridCard(0);
+                return;
+            }
+            TvAction::OpenLibrary => {
+                if self.player_open {
+                    self.close_player();
+                }
+                self.navigate_to_page(TvPage::Library);
+                self.focus = TvFocusId::GridCard(0);
+                return;
+            }
+            TvAction::OpenSettings => {
+                if self.player_open {
+                    self.close_player();
+                }
+                self.navigate_to_page(TvPage::Settings);
+                self.focus = TvFocusId::GridCard(self.settings_category.min(9) as u8);
+                return;
+            }
+            TvAction::ToggleLyrics => {
+                if !self.player_open {
+                    self.open_player();
+                }
+                if self.visualizer_open {
+                    self.set_visualizer_open(false);
+                }
+                self.vinyl_open = false;
+                self.lyrics_open = !self.lyrics_open;
+                if self.lyrics_open {
+                    self.queue_open = false;
+                    self.sleep_open = false;
+                    self.lyrics_following = true;
+                    self.lyrics_focus_follow = false;
+                    self.focus = TvFocusId::PlayerPanel;
+                    self.trigger_lyrics_fetch();
+                } else {
+                    self.focus = TvFocusId::PlayerLyrics;
+                }
+                return;
+            }
+            TvAction::ToggleEqualizer => {
+                if self.player_open {
+                    self.close_player();
+                }
+                self.navigate_to_page(TvPage::Settings);
+                self.settings_category = 6;
+                self.settings_eq_focused = true;
+                self.focus = TvFocusId::GridCard(6);
+                return;
+            }
+            TvAction::ToggleVisualizer => {
+                if !self.player_open {
+                    self.open_player();
+                }
+                self.vinyl_open = false;
+                let next = !self.visualizer_open;
+                self.set_visualizer_open(next);
+                if next {
+                    self.queue_open = false;
+                    self.lyrics_open = false;
+                    self.sleep_open = false;
+                    self.visualizer_osd_secs = 3.2;
+                } else {
+                    self.focus = TvFocusId::PlayerVisualizer;
+                }
+                return;
+            }
+            TvAction::CycleVisualizerPreset => {
+                if !self.player_open {
+                    self.open_player();
+                }
+                if !self.visualizer_open {
+                    self.vinyl_open = false;
+                    self.set_visualizer_open(true);
+                }
+                self.visualizer.next_preset();
+                self.visualizer_osd_secs = 3.2;
+                return;
+            }
+            TvAction::ToggleVisualizerAutoCycle => {
+                self.visualizer.auto_cycle = !self.visualizer.auto_cycle;
+                self.visualizer_osd_secs = 3.2;
+                return;
+            }
+            TvAction::ToggleSleepScreen => {
+                self.sleep_screen_blanked = !self.sleep_screen_blanked;
+                crate::platform::webos::live_bridge::webos_turn_screen(!self.sleep_screen_blanked);
+                return;
+            }
             _ => {}
+        }
+
+        if self.vinyl_open {
+            match action {
+                TvAction::Back => {
+                    self.vinyl_open = false;
+                    self.focus = TvFocusId::PlayerPlayPause;
+                }
+                TvAction::Select => {
+                    self.is_playing = !self.is_playing;
+                    if self.is_live_active() {
+                        self.pending_live_commands
+                            .push(LiveCommand::TogglePlayPause);
+                    }
+                }
+                TvAction::Left => self.scrub_seek_by(-10_000),
+                TvAction::Right => self.scrub_seek_by(10_000),
+                _ => {}
+            }
+            return;
         }
 
         if self.visualizer_open {
@@ -2691,6 +3310,21 @@ impl TvUiState {
             }
             return;
         }
+        if self.page == TvPage::Settings && self.settings_timer_focused {
+            if matches!(action, TvAction::Back) || !self.handle_timer_panel_action(action) {
+                self.settings_timer_focused = false;
+                self.focus = TvFocusId::GridCard(8);
+            }
+            return;
+        }
+        if self.page == TvPage::Settings && self.settings_keymap_focused {
+            if matches!(action, TvAction::Back) || !self.handle_keymap_panel_action(action) {
+                self.settings_keymap_focused = false;
+                self.keymap_capture_action = None;
+                self.focus = TvFocusId::GridCard(9);
+            }
+            return;
+        }
 
         match action {
             TvAction::Back => {
@@ -2717,7 +3351,7 @@ impl TvUiState {
                 TvFocusId::RailLibItem(i) => self.focus = TvFocusId::RailLibItem(i - 1),
                 TvFocusId::GridCard(idx) => match self.page {
                     TvPage::Settings => {
-                        if idx == 0 || idx == 8 {
+                        if idx == 0 || idx == 10 {
                             self.focus = TvFocusId::TopSettings;
                         } else {
                             self.focus = TvFocusId::GridCard(idx - 1);
@@ -2869,7 +3503,7 @@ impl TvUiState {
                 }
                 TvFocusId::TopSettings => {
                     self.focus = if self.page == TvPage::Settings {
-                        TvFocusId::GridCard(self.settings_category.min(7) as u8)
+                        TvFocusId::GridCard(self.settings_category.min(9) as u8)
                     } else if matches!(self.page, TvPage::Playlist | TvPage::Album | TvPage::Artist)
                     {
                         TvFocusId::ActionPlay
@@ -2894,7 +3528,7 @@ impl TvUiState {
                 }
                 TvFocusId::GridCard(idx) => match self.page {
                     TvPage::Settings => {
-                        if idx < 7 {
+                        if idx < 9 {
                             self.focus = TvFocusId::GridCard(idx + 1);
                         }
                     }
@@ -3037,7 +3671,7 @@ impl TvUiState {
                 TvFocusId::ActionLike => self.focus = TvFocusId::ActionShuffle,
                 TvFocusId::GridCard(idx) => match self.page {
                     TvPage::Settings => {
-                        if idx == 8 {
+                        if idx == 10 {
                             self.focus = TvFocusId::GridCard(3);
                         } else {
                             self.focus = TvFocusId::RailHome;
@@ -3139,12 +3773,16 @@ impl TvUiState {
                     TvPage::Settings => {
                         if self.settings_category == 0 && idx == 0 {
                             self.settings_playback_focused = true;
-                        } else if self.settings_category == 3 && idx <= 7 {
-                            self.focus = TvFocusId::GridCard(8);
+                        } else if self.settings_category == 3 && idx <= 9 {
+                            self.focus = TvFocusId::GridCard(10);
                         } else if self.settings_category == 6 && idx == 6 {
                             self.settings_eq_focused = true;
                         } else if self.settings_category == 7 && idx == 7 {
                             self.settings_sleep_focused = true;
+                        } else if self.settings_category == 8 && idx == 8 {
+                            self.settings_timer_focused = true;
+                        } else if self.settings_category == 9 && idx == 9 {
+                            self.settings_keymap_focused = true;
                         } else {
                             self.focus = TvFocusId::TopPlayerDroplet;
                         }
@@ -3286,13 +3924,17 @@ impl TvUiState {
                 }
                 TvFocusId::GridCard(idx) => {
                     if self.page == TvPage::Settings {
-                        if idx <= 7 {
+                        if idx <= 9 {
                             if idx == 0 && self.settings_category == 0 {
                                 self.settings_playback_focused = true;
                             } else if idx == 6 && self.settings_category == 6 {
                                 self.settings_eq_focused = true;
                             } else if idx == 7 && self.settings_category == 7 {
                                 self.settings_sleep_focused = true;
+                            } else if idx == 8 && self.settings_category == 8 {
+                                self.settings_timer_focused = true;
+                            } else if idx == 9 && self.settings_category == 9 {
+                                self.settings_keymap_focused = true;
                             } else {
                                 self.settings_category = idx as usize;
                                 if self.settings_category == 4 && self.is_live_active() {
@@ -3300,7 +3942,7 @@ impl TvUiState {
                                         .push(LiveCommand::RefreshStorageUsage);
                                 }
                             }
-                        } else if idx == 8 && self.settings_category == 3 {
+                        } else if idx == 10 && self.settings_category == 3 {
                             if self.auth_snapshot.can_sign_out() {
                                 self.auth_action_pending = Some(TvAuthCommand::SignOut);
                             } else if self.auth_snapshot.is_waiting_oauth() {
@@ -4912,6 +5554,81 @@ pub fn render_tv_ui(
 
     // 4. Top-most Foreground Fluid Focus Ring (strictly above all covers, cards & panels).
     paint_fluid_focus_overlay(ui.ctx(), screen);
+
+    // 5. Keymap button capture modal overlay (when user is binding a remote button).
+    if let Some(target_action) = state.keymap_capture_action {
+        let fg = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("tv_keymap_capture_overlay"),
+        ));
+        fg.rect_filled(screen, 0.0, Color32::from_black_alpha(190));
+        let card = Rect::from_center_size(screen.center(), Vec2::new(620.0, 210.0));
+        fg.rect_filled(
+            card,
+            CornerRadius::same(18),
+            Color32::from_rgb(0x18, 0x1B, 0x22),
+        );
+        fg.rect_stroke(
+            card,
+            CornerRadius::same(18),
+            Stroke::new(2.0, TV_FOCUS_GREEN),
+            egui::StrokeKind::Inside,
+        );
+        fg.text(
+            Pos2::new(card.center().x, card.top() + 48.0),
+            Align2::CENTER_CENTER,
+            "Нажмите любую кнопку на пульте",
+            theme::bold(24.0),
+            palette.text,
+        );
+        fg.text(
+            Pos2::new(card.center().x, card.center().y + 2.0),
+            Align2::CENTER_CENTER,
+            format!("Действие: «{}»", target_action.label_ru()),
+            theme::semibold(18.0),
+            TV_FOCUS_GREEN,
+        );
+        fg.text(
+            Pos2::new(card.center().x, card.bottom() - 42.0),
+            Align2::CENTER_CENTER,
+            "Можно назначать несколько кнопок на одно действие",
+            theme::regular(14.5),
+            palette.secondary,
+        );
+    }
+
+    // 6. Floating status toast pill (timer armed/fired, key bound, etc.).
+    if let Some((ref msg, rem)) = state.status_toast {
+        let alpha = (rem / 0.45).clamp(0.0, 1.0);
+        let a = (alpha * 235.0).round() as u8;
+        let fg = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("tv_status_toast"),
+        ));
+        let pill_w = (msg.chars().count() as f32 * 9.6 + 44.0).clamp(240.0, 740.0);
+        let pill = Rect::from_center_size(
+            Pos2::new(screen.center().x, screen.top() + 42.0),
+            Vec2::new(pill_w, 42.0),
+        );
+        fg.rect_filled(
+            pill,
+            CornerRadius::same(21),
+            Color32::from_rgba_unmultiplied(18, 22, 28, a),
+        );
+        fg.rect_stroke(
+            pill,
+            CornerRadius::same(21),
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(29, 185, 84, a)),
+            egui::StrokeKind::Inside,
+        );
+        fg.text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            truncate_chars(msg, 64),
+            theme::semibold(15.5),
+            Color32::from_white_alpha(a),
+        );
+    }
 }
 
 /// Defense-in-depth guard ensuring raw Spotify URIs are never painted as titles.
@@ -8040,11 +8757,13 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
         "О приложении",
         "Эквалайзер",
         "Режим сна",
+        "Таймер трека",
+        "Управление",
     ];
     for (idx, cat) in categories.iter().enumerate() {
         let r = Rect::from_min_size(
-            Pos2::new(rect.left(), body_top + idx as f32 * 48.0),
-            Vec2::new(cat_w, 42.0),
+            Pos2::new(rect.left(), body_top + idx as f32 * 44.0),
+            Vec2::new(cat_w, 38.0),
         );
         let focused = !state.player_open && state.focus == TvFocusId::GridCard(idx as u8);
         let active = state.settings_category == idx;
@@ -8122,6 +8841,26 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
             state,
             detail_rect,
             !state.player_open && state.settings_sleep_focused,
+        );
+        return;
+    }
+    if state.settings_category == 8 {
+        render_scheduled_timer_panel(
+            ui,
+            palette,
+            state,
+            detail_rect,
+            !state.player_open && state.settings_timer_focused,
+        );
+        return;
+    }
+    if state.settings_category == 9 {
+        render_keymap_settings_panel(
+            ui,
+            palette,
+            state,
+            detail_rect,
+            !state.player_open && state.settings_keymap_focused,
         );
         return;
     }
@@ -8229,6 +8968,296 @@ fn render_page_settings(ui: &mut egui::Ui, palette: &Palette, state: &mut TvUiSt
             palette.secondary,
         );
     }
+}
+
+fn render_scheduled_timer_panel(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &TvUiState,
+    rect: Rect,
+    panel_focused: bool,
+) {
+    let inner = rect.shrink2(Vec2::new(26.0, 22.0));
+    let (_, _, _, nh, nm, ns) = local_wall_clock();
+    ui.painter().text(
+        inner.min,
+        Align2::LEFT_TOP,
+        "Трек по таймеру",
+        theme::bold(21.0),
+        palette.text,
+    );
+    ui.painter().text(
+        Pos2::new(inner.right(), inner.top() + 4.0),
+        Align2::RIGHT_TOP,
+        format!("Сейчас: {nh:02}:{nm:02}:{ns:02}"),
+        theme::semibold(14.5),
+        palette.secondary,
+    );
+    ui.painter().text(
+        Pos2::new(inner.left(), inner.top() + 30.0),
+        Align2::LEFT_TOP,
+        "Выбранная песня автоматически запустится в заданное время (например, ровно в 00:00).",
+        theme::regular(13.5),
+        palette.secondary,
+    );
+
+    let track_desc = if state.scheduled_timer.has_track() {
+        format!(
+            "{} — {}",
+            truncate_chars(&state.scheduled_timer.track_title, 26),
+            truncate_chars(&state.scheduled_timer.track_artist, 20),
+        )
+    } else {
+        "Не выбран (OK — взять текущий трек)".to_string()
+    };
+
+    let status_val = if state.scheduled_timer.enabled {
+        format!(
+            "Включён · через {}",
+            state.scheduled_timer.countdown_label()
+        )
+    } else {
+        "Выключен".to_string()
+    };
+
+    let rows: [(&str, String, &str); 5] = [
+        ("Статус таймера", status_val, "OK — вкл/выкл"),
+        ("Выбранный трек", track_desc, "OK — текущий трек"),
+        (
+            "Час запуска",
+            format!("◄  {:02}  ►", state.scheduled_timer.hour % 24),
+            "←/→ изменить · OK = 00",
+        ),
+        (
+            "Минута запуска",
+            format!("◄  {:02}  ►", state.scheduled_timer.minute % 60),
+            "←/→ изменить · OK = 00",
+        ),
+        (
+            "Быстрый пресет",
+            "Новый год — ровно в 00:00".to_string(),
+            "OK — зарядить на 00:00",
+        ),
+    ];
+
+    let list_top = inner.top() + 64.0;
+    for (idx, (label, val, hint)) in rows.iter().enumerate() {
+        let row_rect = Rect::from_min_size(
+            Pos2::new(inner.left(), list_top + idx as f32 * 64.0),
+            Vec2::new(inner.width(), 54.0),
+        );
+        let focused = panel_focused && state.timer_focus_idx == idx;
+        ui.painter().rect_filled(
+            row_rect,
+            CornerRadius::same(11),
+            if focused {
+                palette.surface_active
+            } else {
+                palette.panel
+            },
+        );
+        paint_focus_ring(
+            ui.painter(),
+            row_rect,
+            CornerRadius::same(11),
+            focused,
+            ("settings-timer-row", idx),
+        );
+        ui.painter().text(
+            Pos2::new(row_rect.left() + 16.0, row_rect.top() + 15.0),
+            Align2::LEFT_CENTER,
+            *label,
+            theme::semibold(15.0),
+            palette.text,
+        );
+        ui.painter().text(
+            Pos2::new(row_rect.left() + 16.0, row_rect.bottom() - 14.0),
+            Align2::LEFT_CENTER,
+            *hint,
+            theme::regular(12.0),
+            palette.secondary,
+        );
+        ui.painter().text(
+            Pos2::new(row_rect.right() - 16.0, row_rect.center().y),
+            Align2::RIGHT_CENTER,
+            val.as_str(),
+            theme::bold(15.0),
+            if idx == 0 && state.scheduled_timer.enabled {
+                TV_FOCUS_GREEN
+            } else if idx == 4 {
+                Color32::from_rgb(0xFF, 0xD2, 0x5A)
+            } else {
+                palette.text
+            },
+        );
+    }
+}
+
+fn render_keymap_settings_panel(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &TvUiState,
+    rect: Rect,
+    panel_focused: bool,
+) {
+    let inner = rect.shrink2(Vec2::new(24.0, 18.0));
+    ui.painter().text(
+        inner.min,
+        Align2::LEFT_TOP,
+        "Настраиваемое управление пультом",
+        theme::bold(20.0),
+        palette.text,
+    );
+    ui.painter().text(
+        Pos2::new(inner.left(), inner.top() + 28.0),
+        Align2::LEFT_TOP,
+        "OK — добавить кнопку (можно несколько на одно действие) · → «Очистить» — сбросить действие",
+        theme::regular(13.0),
+        palette.secondary,
+    );
+
+    // Row 0: Reset all bindings to default preset.
+    let reset_rect = Rect::from_min_size(
+        Pos2::new(inner.left(), inner.top() + 54.0),
+        Vec2::new(320.0, 38.0),
+    );
+    let reset_focused = panel_focused && state.keymap_focus_idx == 0;
+    ui.painter().rect_filled(
+        reset_rect,
+        CornerRadius::same(10),
+        if reset_focused {
+            palette.surface_active
+        } else {
+            palette.panel
+        },
+    );
+    paint_focus_ring(
+        ui.painter(),
+        reset_rect,
+        CornerRadius::same(10),
+        reset_focused,
+        "keymap-reset-btn",
+    );
+    ui.painter().text(
+        reset_rect.center(),
+        Align2::CENTER_CENTER,
+        "Сбросить все кнопки по умолчанию",
+        theme::semibold(14.0),
+        palette.text,
+    );
+
+    // Scrollable list of all 34 bindable actions.
+    let list_top = reset_rect.bottom() + 12.0;
+    const VISIBLE_ROWS: usize = 8;
+    let row_h = 42.0_f32;
+    let row_gap = 6.0_f32;
+    let clear_w = 96.0_f32;
+    let total_actions = TvAction::ALL_BINDABLE.len();
+    let start = state.keymap_scroll.min(total_actions.saturating_sub(1));
+
+    for vis_i in 0..VISIBLE_ROWS {
+        let act_idx = start + vis_i;
+        let Some(&action) = TvAction::ALL_BINDABLE.get(act_idx) else {
+            break;
+        };
+        let y = list_top + vis_i as f32 * (row_h + row_gap);
+        if y + row_h > inner.bottom() + 2.0 {
+            break;
+        }
+        let main_rect = Rect::from_min_size(
+            Pos2::new(inner.left(), y),
+            Vec2::new(inner.width() - clear_w - 10.0, row_h),
+        );
+        let clear_rect = Rect::from_min_size(
+            Pos2::new(main_rect.right() + 10.0, y),
+            Vec2::new(clear_w, row_h),
+        );
+        let row_selected = panel_focused && state.keymap_focus_idx == act_idx + 1;
+        let main_focused = row_selected && state.keymap_col == 0;
+        let clear_focused = row_selected && state.keymap_col == 1;
+
+        ui.painter().rect_filled(
+            main_rect,
+            CornerRadius::same(9),
+            if main_focused {
+                palette.surface_active
+            } else {
+                palette.panel
+            },
+        );
+        paint_focus_ring(
+            ui.painter(),
+            main_rect,
+            CornerRadius::same(9),
+            main_focused,
+            ("keymap-row", act_idx),
+        );
+        ui.painter().text(
+            Pos2::new(main_rect.left() + 14.0, main_rect.center().y),
+            Align2::LEFT_CENTER,
+            action.label_ru(),
+            theme::semibold(14.0),
+            if action == TvAction::ToggleVinylPlayer || action == TvAction::ScheduleCurrentTrack {
+                TV_FOCUS_GREEN
+            } else {
+                palette.text
+            },
+        );
+        let keys_str = state.keymap.keys_label_ru(action);
+        let has_keys = !state.keymap.keys_for(action).is_empty();
+        ui.painter().text(
+            Pos2::new(main_rect.right() - 14.0, main_rect.center().y),
+            Align2::RIGHT_CENTER,
+            truncate_chars(&keys_str, 26),
+            theme::medium(13.5),
+            if has_keys {
+                palette.text
+            } else {
+                palette.secondary
+            },
+        );
+
+        ui.painter().rect_filled(
+            clear_rect,
+            CornerRadius::same(9),
+            if clear_focused {
+                Color32::from_rgb(0x7A, 0x26, 0x2A)
+            } else {
+                palette.panel
+            },
+        );
+        paint_focus_ring(
+            ui.painter(),
+            clear_rect,
+            CornerRadius::same(9),
+            clear_focused,
+            ("keymap-clear", act_idx),
+        );
+        ui.painter().text(
+            clear_rect.center(),
+            Align2::CENTER_CENTER,
+            "Очистить",
+            theme::medium(13.0),
+            if clear_focused {
+                Color32::WHITE
+            } else {
+                palette.secondary
+            },
+        );
+    }
+
+    // Subtle scroll counter at bottom-right.
+    ui.painter().text(
+        Pos2::new(inner.right(), inner.bottom()),
+        Align2::RIGHT_BOTTOM,
+        format!(
+            "{} / {}",
+            state.keymap_focus_idx.min(total_actions),
+            total_actions
+        ),
+        theme::regular(12.5),
+        palette.secondary,
+    );
 }
 
 fn render_account_auth_panel(
@@ -8383,7 +9412,7 @@ fn render_account_auth_panel(
             Pos2::new(lp.left(), lp.bottom() - 44.0),
             Vec2::new(220.0, 44.0),
         );
-        let focused = !state.player_open && state.focus == TvFocusId::GridCard(8);
+        let focused = !state.player_open && state.focus == TvFocusId::GridCard(10);
         ui.painter().rect_filled(
             btn_rect,
             CornerRadius::same(10),
@@ -10201,6 +11230,314 @@ fn paint_rounded_cover_alpha(
     );
 }
 
+/// Renders a rotating circular album cover texture in 1 single GLES 2.0 draw call
+/// using a 36-segment triangle fan with rotated UV coordinates.
+fn paint_rotating_circular_cover(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    texture_id: egui::TextureId,
+    angle_rad: f32,
+) {
+    const SEGS: usize = 36;
+    let mut mesh = Mesh::with_texture(texture_id);
+    mesh.vertices.reserve(SEGS + 1);
+    mesh.indices.reserve(SEGS * 3);
+
+    mesh.vertices.push(Vertex {
+        pos: center,
+        uv: Pos2::new(0.5, 0.5),
+        color: Color32::WHITE,
+    });
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    for i in 0..SEGS {
+        let theta = i as f32 * (std::f32::consts::TAU / SEGS as f32);
+        let (st, ct) = theta.sin_cos();
+        let px = center.x + ct * radius;
+        let py = center.y + st * radius;
+        // Rotate UV opposite to screen angle so the label visually spins clockwise with the disc.
+        let lx = ct * 0.5;
+        let ly = st * 0.5;
+        let u = 0.5 + (lx * cos_a + ly * sin_a);
+        let v = 0.5 + (-lx * sin_a + ly * cos_a);
+        mesh.vertices.push(Vertex {
+            pos: Pos2::new(px, py),
+            uv: Pos2::new(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)),
+            color: Color32::WHITE,
+        });
+        let next = if i + 1 == SEGS { 1 } else { (i + 2) as u32 };
+        mesh.indices.push(0);
+        mesh.indices.push((i + 1) as u32);
+        mesh.indices.push(next);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Full-screen Vinyl Turntable Player: spinning 12-inch record (33 1/3 RPM), concentric
+/// micro-grooves, rotating specular light sheen, physically spinning circular album label,
+/// articulated brushed-aluminum tonearm tracking playback progress, and clean metadata.
+fn render_vinyl_player(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &TvUiState,
+    track: &TvTrackItem,
+    cover_tex: egui::TextureId,
+    sheet_rect: Rect,
+) {
+    let painter = ui.painter();
+    let turntable_cx = sheet_rect.left() + sheet_rect.width() * 0.34;
+    let turntable_cy = sheet_rect.center().y;
+    let center = Pos2::new(turntable_cx, turntable_cy);
+    let disc_r = (sheet_rect.height() * 0.34).clamp(180.0, 245.0);
+    let angle = state.vinyl_angle_rad;
+
+    // 1. Soft platter drop shadow + brushed aluminum outer platter rim.
+    painter.circle_filled(
+        center + Vec2::new(0.0, 12.0),
+        disc_r + 12.0,
+        Color32::from_black_alpha(120),
+    );
+    painter.circle_filled(center, disc_r + 8.0, Color32::from_rgb(0x28, 0x2C, 0x34));
+    painter.circle_stroke(
+        center,
+        disc_r + 8.0,
+        Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
+    );
+
+    // 2. Matte-black 12-inch vinyl body.
+    painter.circle_filled(center, disc_r, Color32::from_rgb(0x10, 0x11, 0x14));
+
+    // 3. Dual rotating specular light cones across the vinyl grooves.
+    for side in 0..2 {
+        let base_ang = angle * 0.35
+            + if side == 0 {
+                -0.65
+            } else {
+                std::f32::consts::PI - 0.65
+            };
+        let mut sheen = Mesh::default();
+        sheen.vertices.push(Vertex {
+            pos: center,
+            uv: Pos2::ZERO,
+            color: Color32::from_rgba_unmultiplied(255, 255, 255, 0),
+        });
+        const ARC_STEPS: usize = 10;
+        let spread = 0.42_f32;
+        for s in 0..=ARC_STEPS {
+            let f = s as f32 / ARC_STEPS as f32;
+            let a = base_ang - spread * 0.5 + f * spread;
+            let peak = (1.0 - (f - 0.5).abs() * 2.0).max(0.0);
+            let alpha = (peak * peak * 28.0).round() as u8;
+            sheen.vertices.push(Vertex {
+                pos: Pos2::new(center.x + a.cos() * disc_r, center.y + a.sin() * disc_r),
+                uv: Pos2::ZERO,
+                color: Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+            });
+            if s > 0 {
+                sheen.indices.push(0);
+                sheen.indices.push(s as u32);
+                sheen.indices.push((s + 1) as u32);
+            }
+        }
+        painter.add(egui::Shape::mesh(sheen));
+    }
+
+    // 4. Delicate concentric micro-grooves.
+    let label_r = disc_r * 0.39;
+    for g in 0..12 {
+        let frac = (g as f32 + 0.6) / 12.5;
+        let gr = label_r + 12.0 + frac * (disc_r - label_r - 20.0);
+        let alpha = if g % 4 == 0 { 30 } else { 15 };
+        painter.circle_stroke(
+            center,
+            gr,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
+        );
+    }
+
+    // 5. Physically spinning circular album cover label (1 single draw call!).
+    painter.circle_filled(center, label_r + 3.0, Color32::from_rgb(0x18, 0x1A, 0x1F));
+    paint_rotating_circular_cover(painter, center, label_r, cover_tex, angle);
+    painter.circle_stroke(
+        center,
+        label_r,
+        Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 50)),
+    );
+
+    // 6. Chrome center spindle.
+    painter.circle_filled(center, 9.0, Color32::from_rgb(0x14, 0x16, 0x1A));
+    painter.circle_filled(center, 6.0, Color32::from_rgb(0xD4, 0xD8, 0xE0));
+    painter.circle_filled(center + Vec2::new(-1.5, -1.5), 2.2, Color32::WHITE);
+
+    // 7. Articulated brushed-aluminum tonearm tracking playback progress across the record.
+    let dur_ms = state.current_playback_dur_ms().max(1);
+    let pos_ms = state.current_playback_pos_ms().min(dur_ms);
+    let song_prog = (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+    let pivot = Pos2::new(center.x + disc_r + 44.0, center.y - disc_r * 0.66);
+    // Rest angle: straight down (+1.50 rad); outer groove: ~1.84 rad; inner groove: ~2.18 rad.
+    let arm_t = ease_out_cubic(state.vinyl_tonearm_t.clamp(0.0, 1.0));
+    let target_groove_ang = 1.84 + song_prog * 0.34;
+    let arm_ang = 1.48 + (target_groove_ang - 1.48) * arm_t;
+    let arm_len = disc_r * 1.18;
+    let bend_pt = Pos2::new(
+        pivot.x + arm_ang.cos() * (arm_len * 0.72),
+        pivot.y + arm_ang.sin() * (arm_len * 0.72),
+    );
+    let head_ang = arm_ang + 0.24;
+    let tip_pt = Pos2::new(
+        bend_pt.x + head_ang.cos() * (arm_len * 0.28),
+        bend_pt.y + head_ang.sin() * (arm_len * 0.28),
+    );
+    let counter_pt = Pos2::new(
+        pivot.x - arm_ang.cos() * 34.0,
+        pivot.y - arm_ang.sin() * 34.0,
+    );
+
+    // Pivot gimbal base
+    painter.circle_filled(
+        pivot + Vec2::new(0.0, 4.0),
+        28.0,
+        Color32::from_black_alpha(110),
+    );
+    painter.circle_filled(pivot, 26.0, Color32::from_rgb(0x2B, 0x30, 0x3A));
+    painter.circle_stroke(
+        pivot,
+        26.0,
+        Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 55)),
+    );
+    // Counterweight + shadow + metallic tube
+    painter.line_segment(
+        [counter_pt, pivot],
+        Stroke::new(9.0, Color32::from_rgb(0x46, 0x4C, 0x58)),
+    );
+    painter.line_segment(
+        [pivot + Vec2::new(3.0, 6.0), bend_pt + Vec2::new(3.0, 6.0)],
+        Stroke::new(6.0, Color32::from_black_alpha(80)),
+    );
+    painter.line_segment(
+        [pivot, bend_pt],
+        Stroke::new(5.5, Color32::from_rgb(0xC8, 0xCE, 0xD8)),
+    );
+    painter.line_segment(
+        [bend_pt, tip_pt],
+        Stroke::new(5.0, Color32::from_rgb(0xB4, 0xBA, 0xC6)),
+    );
+    // Headshell + stylus indicator LED
+    let head_back = Pos2::new(
+        tip_pt.x - head_ang.cos() * 22.0,
+        tip_pt.y - head_ang.sin() * 22.0,
+    );
+    painter.line_segment(
+        [head_back, tip_pt],
+        Stroke::new(10.0, Color32::from_rgb(0x1E, 0x22, 0x28)),
+    );
+    painter.circle_filled(
+        tip_pt,
+        3.5,
+        if state.is_playing {
+            TV_FOCUS_GREEN
+        } else {
+            Color32::from_rgb(0xE8, 0x9A, 0x3C)
+        },
+    );
+    painter.circle_filled(pivot, 11.0, Color32::from_rgb(0x9A, 0xA2, 0xB0));
+
+    // 8. Right-column editorial track metadata & progress bar.
+    let right_x = sheet_rect.left() + sheet_rect.width() * 0.61;
+    let right_w = (sheet_rect.right() - right_x - 56.0).max(260.0);
+    let info_y = sheet_rect.center().y - 118.0;
+
+    let status_pill = Rect::from_min_size(Pos2::new(right_x, info_y), Vec2::new(196.0, 30.0));
+    painter.rect_filled(
+        status_pill,
+        CornerRadius::same(15),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+    );
+    painter.text(
+        status_pill.center(),
+        Align2::CENTER_CENTER,
+        if state.is_playing {
+            "● 33⅓ RPM · ВИНИЛ"
+        } else {
+            "⏸ 33⅓ RPM · ПАУЗА"
+        },
+        theme::bold(12.5),
+        if state.is_playing {
+            TV_FOCUS_GREEN
+        } else {
+            palette.secondary
+        },
+    );
+
+    let title = clean_track_title(track.title);
+    painter.text(
+        Pos2::new(right_x, info_y + 48.0),
+        Align2::LEFT_TOP,
+        truncate_chars(title, 26),
+        theme::bold(34.0),
+        palette.text,
+    );
+    painter.text(
+        Pos2::new(right_x, info_y + 96.0),
+        Align2::LEFT_TOP,
+        truncate_chars(track.artist, 34),
+        theme::semibold(20.0),
+        palette.secondary,
+    );
+    if !track.album.is_empty() {
+        painter.text(
+            Pos2::new(right_x, info_y + 128.0),
+            Align2::LEFT_TOP,
+            truncate_chars(track.album, 38),
+            theme::regular(15.0),
+            Color32::from_rgba_unmultiplied(210, 218, 228, 175),
+        );
+    }
+
+    // Minimal sleek progress bar
+    let bar_y = info_y + 184.0;
+    let bar_rect = Rect::from_min_size(Pos2::new(right_x, bar_y), Vec2::new(right_w, 5.0));
+    painter.rect_filled(
+        bar_rect,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+    );
+    let fill_w = (right_w * song_prog).clamp(0.0, right_w);
+    if fill_w > 1.0 {
+        painter.rect_filled(
+            Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 5.0)),
+            CornerRadius::same(3),
+            TV_FOCUS_GREEN,
+        );
+    }
+    let pos_s = pos_ms / 1000;
+    let dur_s = dur_ms / 1000;
+    painter.text(
+        Pos2::new(right_x, bar_y + 14.0),
+        Align2::LEFT_TOP,
+        format!("{:02}:{:02}", pos_s / 60, pos_s % 60),
+        theme::medium(13.5),
+        palette.secondary,
+    );
+    painter.text(
+        Pos2::new(right_x + right_w, bar_y + 14.0),
+        Align2::RIGHT_TOP,
+        format!("{:02}:{:02}", dur_s / 60, dur_s % 60),
+        theme::medium(13.5),
+        palette.secondary,
+    );
+
+    // Bottom hint showing the user's currently bound Vinyl button!
+    let vinyl_key = state.keymap.keys_label_ru(TvAction::ToggleVinylPlayer);
+    painter.text(
+        Pos2::new(right_x, sheet_rect.bottom() - 42.0),
+        Align2::LEFT_BOTTOM,
+        format!("OK — пауза  ·  ←/→ — перемотка  ·  [{vinyl_key}] / Назад — выход"),
+        theme::regular(13.5),
+        Color32::from_rgba_unmultiplied(210, 218, 228, 160),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_player_sheet(
     ui: &mut egui::Ui,
@@ -10344,6 +11681,44 @@ fn render_player_sheet(
         ui.ctx().request_repaint();
     }
     paint_cover_gradient_backdrop(ui.painter(), sheet_rect, cover_colors);
+
+    // Full-screen Vinyl Turntable Player mode (triggered by configurable remote button).
+    if state.vinyl_open {
+        render_vinyl_player(ui, palette, state, &track, player_tex, sheet_rect);
+        return;
+    }
+
+    // Subtle armed track-timer pill in the top-left of the player when enabled.
+    if state.scheduled_timer.enabled && state.scheduled_timer.has_track() {
+        let badge_text = format!(
+            "⏰ {} · {}",
+            state.scheduled_timer.time_label(),
+            truncate_chars(&state.scheduled_timer.track_title, 22),
+        );
+        let bw = (badge_text.chars().count() as f32 * 7.8 + 28.0).clamp(160.0, 340.0);
+        let badge = Rect::from_min_size(
+            Pos2::new(sheet_rect.left() + 44.0, sheet_rect.top() + 24.0),
+            Vec2::new(bw, 32.0),
+        );
+        ui.painter().rect_filled(
+            badge,
+            CornerRadius::same(16),
+            Color32::from_rgba_unmultiplied(16, 20, 26, 175),
+        );
+        ui.painter().rect_stroke(
+            badge,
+            CornerRadius::same(16),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(29, 185, 84, 150)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            badge_text,
+            theme::semibold(13.0),
+            palette.text,
+        );
+    }
 
     // Smoothly fade out non-essential UI chrome after 15 seconds of inactivity.
     let chrome_alpha = (1.0 - ease_out_cubic(state.idle_fade)).clamp(0.0, 1.0);

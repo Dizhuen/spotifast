@@ -129,6 +129,16 @@ pub fn migrate_legacy_covers_cache(dirs: &AppDirs) -> io::Result<usize> {
 }
 
 /// Play history file path (`<state>/history.json`), matching upstream [`AppDirs::history_file`].
+/// User-customized TV remote keymap JSON (`<config>/keymap.json`).
+pub fn keymap_file(dirs: &AppDirs) -> PathBuf {
+    dirs.config.join("keymap.json")
+}
+
+/// Persisted scheduled track timer JSON (`<config>/scheduled_timer.json`).
+pub fn scheduled_timer_file(dirs: &AppDirs) -> PathBuf {
+    dirs.config.join("scheduled_timer.json")
+}
+
 pub fn history_file(dirs: &AppDirs) -> PathBuf {
     dirs.history_file()
 }
