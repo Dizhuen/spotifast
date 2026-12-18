@@ -1311,7 +1311,7 @@ pub(super) fn paint_up_next_droplet(
     state: &mut TvUiState,
     fallback_cover: &TextureHandle,
     next_track: &LiveTrackItem,
-    cover_colors: [Color32; 4],
+    cover_colors: [[u8; 3]; 2],
     sheet_rect: Rect,
     chrome_alpha: f32,
 ) {
@@ -1356,11 +1356,11 @@ pub(super) fn paint_up_next_droplet(
     );
 
     // Cover-tinted frosted glass surface.
-    let tint = cover_colors[0];
+    let [tr, tg, tb] = cover_colors[0];
     let bg = Color32::from_rgba_unmultiplied(
-        (u16::from(tint.r()) / 3 + 16) as u8,
-        (u16::from(tint.g()) / 3 + 18) as u8,
-        (u16::from(tint.b()) / 3 + 22) as u8,
+        (u16::from(tr) / 3 + 16) as u8,
+        (u16::from(tg) / 3 + 18) as u8,
+        (u16::from(tb) / 3 + 22) as u8,
         168,
     );
     child
