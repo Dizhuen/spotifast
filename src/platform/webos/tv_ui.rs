@@ -13197,11 +13197,12 @@ mod tests {
         assert!(st.shuffle);
         assert_eq!(st.repeat_mode, RepeatMode::Context);
 
-        // Settle initial default transitions; toast alone must not force 60fps animation loop.
+        // Settle initial default transitions & input tail; toast alone must not force 60fps loop.
         st.page_trans_progress = 1.0;
         st.track_trans_progress = 1.0;
-        st.backdrop_colors_current = st.backdrop_colors_target;
+        st.input_active_tail_secs = 0.0;
         st.player_sheet_progress = st.target_progress;
+        assert!(st.status_toast.is_some());
         assert!(!st.is_animating());
     }
 
