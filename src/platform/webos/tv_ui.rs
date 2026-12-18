@@ -15,7 +15,7 @@ use crate::platform::webos::assets::{
 use crate::platform::webos::input::{KeymapConfig, RemoteKey, TvAction};
 use crate::platform::webos::live_bridge::{
     LiveCardItem, LiveCatalogSnapshot, LiveCommand, LiveItemKind, LiveLibrarySection,
-    LiveTrackItem, SleepSettings,
+    LiveSearchResults, LiveTrackItem, SleepSettings,
 };
 use crate::platform::webos::player_engine::RepeatMode;
 use crate::platform::webos::tv_auth::{
@@ -1513,12 +1513,29 @@ impl TvUiState {
     }
 
     fn current_lyrics_active_line(&self) -> usize {
-        let pos_ms = self.current_playback_pos_ms();
-        self.live
-            .lyrics
-            .active_line(pos_ms)
-            .unwrap_or(self.lyrics_scroll)
-            .min(self.live.lyrics.lines.len().saturating_sub(1))
+        let max_idx = self.live.lyrics.lines.len().saturating_sub(1);
+        if self.live.lyrics.synced {
+            if let Some(Some(shown)) = self.lyrics_line_shown {
+                return shown.min(max_idx);
+            }
+            let pos_ms = self.current_playback_pos_ms();
+            return self
+                .live
+                .lyrics
+                .active_line(pos_ms)
+                .unwrap_or(self.lyrics_scroll)
+                .min(max_idx);
+        }
+        if let Some(ref np) = self.live.now_playing
+            && np.duration_ms > 0
+            && !self.live.lyrics.lines.is_empty()
+        {
+            let frac = (f64::from(self.current_playback_pos_ms()) / f64::from(np.duration_ms))
+                .clamp(0.0, 1.0);
+            let idx = (frac * self.live.lyrics.lines.len() as f64).floor() as usize;
+            return idx.min(max_idx);
+        }
+        self.lyrics_scroll.min(max_idx)
     }
 
     #[must_use]
@@ -11445,8 +11462,8 @@ fn render_fullscreen_spotifast_lyrics(
     // fading out smoothly after 15 seconds of inactivity.
     if chrome_alpha > 0.01 {
         let mut header = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(
-            rect.min,
-            Pos2::new(rect.right(), rect.top() + 36.0),
+            Pos2::new(rect.left(), rect.top() - 24.0),
+            Pos2::new(rect.right(), rect.top() + 12.0),
         )));
         header.multiply_opacity(chrome_alpha);
         header.horizontal_centered(|ui| {
@@ -11509,7 +11526,7 @@ fn render_fullscreen_spotifast_lyrics(
         });
     }
 
-    let below = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 48.0), rect.max);
+    let below = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 36.0), rect.max);
     let has_words = !state.live.lyrics.loading
         && !state.live.lyrics.instrumental
         && !state.live.lyrics.lines.is_empty();
@@ -14270,6 +14287,35 @@ mod tests {
             c,
             LiveCommand::Search { query } if query == "aа"
         )));
+    }
+
+    #[test]
+    fn lyrics_up_from_following_starts_one_above_tracked_active_line() {
+        let mut s = TvUiState::default();
+        s.player_open = true;
+        s.lyrics_open = true;
+        s.lyrics_following = true;
+        s.lyrics_focus_follow = false;
+        s.focus = TvFocusId::PlayerPanel;
+        s.lyrics_scroll = 0;
+        let lines: Vec<crate::lyrics::Line> = (0..20)
+            .map(|i| crate::lyrics::Line {
+                at_ms: Some((i as u32) * 5_000),
+                text: format!("Line {i}"),
+            })
+            .collect();
+        s.live.lyrics.synced = true;
+        s.live.lyrics.lines = Arc::new(lines);
+        // Tracked active line on screen is 12 even if stale now_playing.position_ms is 0.
+        s.lyrics_line_shown = Some(Some(12));
+
+        s.handle_action(TvAction::Up);
+        assert!(!s.lyrics_following);
+        assert_eq!(s.lyrics_scroll, 11);
+
+        // Next Up continues smoothly to line 10.
+        s.handle_action(TvAction::Up);
+        assert_eq!(s.lyrics_scroll, 10);
     }
 
     #[test]
