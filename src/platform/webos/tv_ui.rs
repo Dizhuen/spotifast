@@ -541,7 +541,7 @@ fn local_wall_clock() -> (i32, u32, u32, u8, u8, u8) {
     (2026, 12, 31, h, m, s)
 }
 
-#[derive(Clone, Debug, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackMenuAction {
     Share,
     AddToPlaylist,
@@ -6094,7 +6094,7 @@ fn render_track_context_menu_overlay(
     let Some(ref menu) = state.track_menu else {
         return;
     };
-    egui::Area::new(egui::Id::new("tv_track_context_menu_area"))
+    egui::Area::new(egui::Id::unique("tv_track_context_menu_area"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .interactable(false)
@@ -6116,24 +6116,7 @@ fn render_track_context_menu_inner(
     fg.rect_filled(screen, 0.0, Color32::from_black_alpha(205));
 
     let paint_qr_grid = |painter: &egui::Painter, qr: &QrMatrix, rect: Rect| {
-        painter.rect_filled(rect, CornerRadius::same(10), Color32::WHITE);
-        let pad = 10.0;
-        let inner = rect.shrink(pad);
-        let n = qr.width.max(1) as f32;
-        let cell = (inner.width().min(inner.height()) / n).floor().max(1.0);
-        let ox = inner.left() + (inner.width() - cell * n) * 0.5;
-        let oy = inner.top() + (inner.height() - cell * n) * 0.5;
-        for y in 0..qr.width {
-            for x in 0..qr.width {
-                if qr.is_dark(x, y) {
-                    let r = Rect::from_min_size(
-                        Pos2::new(ox + x as f32 * cell, oy + y as f32 * cell),
-                        Vec2::splat(cell),
-                    );
-                    painter.rect_filled(r, 0.0, Color32::BLACK);
-                }
-            }
-        }
+        crate::platform::webos::tv_auth::paint_qr_code(painter, rect, qr);
     };
 
     match menu.submodal {

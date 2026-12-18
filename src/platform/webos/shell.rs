@@ -37,7 +37,8 @@ use crate::platform::webos::gles_renderer::{
     take_frame_gpu_counters,
 };
 use crate::platform::webos::input::{
-    RemoteKey, SDL_SCANCODE_WEBOS_BLUE, SDL_SCANCODE_WEBOS_BLUE_HW, TvInputAdapter,
+    RemoteKey, SDL_SCANCODE_KP_ENTER, SDL_SCANCODE_RETURN, SDL_SCANCODE_WEBOS_BLUE,
+    SDL_SCANCODE_WEBOS_BLUE_HW, TvInputAdapter,
 };
 use crate::platform::webos::lifecycle::{
     LifecycleAction, LifecycleController, LifecycleEvent, LifecycleState, VramShutdownTracker,

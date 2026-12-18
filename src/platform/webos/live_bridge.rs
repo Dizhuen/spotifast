@@ -1549,6 +1549,11 @@ impl BoundedTracklistCache {
         self.entries.insert(key, val);
     }
 
+    fn invalidate(&mut self, key: &str) {
+        self.entries.remove(key);
+        self.order.retain(|k| k != key);
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -4556,11 +4561,7 @@ fn run_live_worker(
                 if local_engine.is_none()
                     && let Some(creds) = (auth.playback_credentials)()
                 {
-                    let initial_eq = snapshot
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .eq_settings
-                        .clone();
+                    let initial_eq = snapshot.lock().unwrap_or_else(|e| e.into_inner()).eq;
                     local_engine = rt.block_on(try_start_local_engine(
                         creds,
                         &cache_dir,
@@ -4944,24 +4945,31 @@ fn run_live_worker(
                         }
                         return;
                     };
-                    let mut bg_t = QuotaTransport::new(http_c);
+                    let mut bg_t = QuotaTransport::new(http_c.clone());
                     let tok = (auth_fn)().ok();
-                    let top_tracks = fetch_artist_top_tracks_with_fallback(
-                        session_owned.as_ref(),
-                        &mut bg_t,
-                        tok.as_deref(),
-                        &a_id,
-                    )
-                    .await
-                    .unwrap_or_default();
-                    let disc = if let Some(ref sess) = session_owned {
-                        fetch_artist_discography_via_session(sess, &a_id)
-                            .await
-                            .unwrap_or_default()
+                    let top_tracks = if let Some(ref sess) = session_owned
+                        && let Ok(mapped) = fetch_artist_top_tracks_via_session(sess, &a_id).await
+                        && !mapped.is_empty()
+                    {
+                        mapped
                     } else if let Some(ref t) = tok {
-                        fetch_artist_discography_web_api(&mut bg_t, t, &a_id)
+                        fetch_artist_top_tracks_with_fallback(&mut bg_t, t, &a_id)
                             .await
                             .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let disc = if let Some(ref sess) = session_owned {
+                        let via_sess = fetch_artist_discography_via_session(sess, &a_id).await;
+                        if !via_sess.is_empty() {
+                            via_sess
+                        } else if let Some(ref t) = tok {
+                            fetch_artist_discography_web_api(&http_c, t, &a_id).await
+                        } else {
+                            Vec::new()
+                        }
+                    } else if let Some(ref t) = tok {
+                        fetch_artist_discography_web_api(&http_c, t, &a_id).await
                     } else {
                         Vec::new()
                     };
