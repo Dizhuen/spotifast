@@ -3628,8 +3628,8 @@ mod tests {
     }
     #[test]
     fn stop_then_start_keeps_audio_audible_after_track_change_flush() {
-        let eq = Arc::new(std::sync::Mutex::new(crate::eq::EqSettings::default()));
-        let mut sink = WebOsAudioSink::headless(eq);
+        let eq = eq::SharedEq::new(std::sync::Mutex::new(eq::EqSettings::default()));
+        let mut sink = WebOsAudioSink::with_output(WebOsAudioOutput::headless(), eq);
         let mut conv = Converter::new(None);
 
         sink.start().expect("first start");
@@ -3650,22 +3650,17 @@ mod tests {
             "start() must ramp transport_fade back to 1.0 after flush_for_track_change()"
         );
 
-        // Push loud stereo samples and verify rendered RT envelope + ring output is non-zero.
-        let loud = vec![0.5_f64; 2048];
+        // Push loud stereo samples and verify rendered RT callback output is non-zero.
+        let loud = vec![0.5_f64; 4096];
         sink.write(AudioPacket::Samples(loud), &mut conv)
             .expect("write after second start");
-        let mut out = vec![0i16; 2048];
-        let read = sink.output.ring().pop_s16(&mut out);
-        assert!(read > 0, "expected samples in ring buffer");
-        let mut peak = 0.0_f32;
-        for frame in out[..read].as_chunks::<2>().0 {
-            let g = sink.output.rt_state().transport_fade.next_gain_rt();
-            peak = peak
-                .max((f32::from(frame[0]) * g).abs())
-                .max((f32::from(frame[1]) * g).abs());
-        }
+        let mut out = vec![0_i16; 4096];
+        sink.output
+            .ring()
+            .drain_into_with_rt(&mut out, sink.output.rt_state());
+        let peak = out.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
         assert!(
-            peak > 2000.0,
+            peak > 2000,
             "expected audible output after stop()->start(), got peak={peak}"
         );
     }
