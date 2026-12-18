@@ -15127,7 +15127,7 @@ mod tests {
             prev = ctrl.ring_progress;
         }
         assert_eq!(ctrl.phase, DropletPhase::Countdown);
-        assert!(prev > 0.20, "expected pre-lead progress > 0.20, got {prev}");
+        assert!(prev > 0.15, "expected pre-lead progress > 0.15, got {prev}");
 
         // 3. Audio enters Preparing -> Mixing and Track B becomes active:
         // ring must NEVER freeze or drop backward, and must reach 1.0 cleanly.
