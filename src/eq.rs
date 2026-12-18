@@ -551,6 +551,8 @@ pub struct Processor {
     sample_rate: f64,
     shared: SharedEq,
     applied: EqSettings,
+    /// Last effective settings (manual + dynamic auto-EQ offset) currently loaded into biquads.
+    effective_applied: EqSettings,
     /// Last observed `EQ_GENERATION` (`u64::MAX` forces an initial sync).
     synced_generation: u64,
     packets_since_poll: u32,
@@ -572,6 +574,7 @@ impl Processor {
             sample_rate: f64::from(sample_rate.max(1)),
             shared,
             applied: EqSettings::default(),
+            effective_applied: EqSettings::default(),
             synced_generation: u64::MAX,
             packets_since_poll: 0,
             chains: vec![Vec::new(); NUM_CHANNELS as usize],
@@ -584,16 +587,41 @@ impl Processor {
     }
 
     fn rebuild(&mut self) {
-        let settings = self.applied;
+        self.rebuild_for_settings(self.applied, false);
+    }
+
+    fn rebuild_for_settings(&mut self, settings: EqSettings, preserve_state: bool) {
+        self.effective_applied = settings;
         self.gain = 10f64.powf(f64::from(settings.preamp_db) / 20.0);
         self.gain_f32 = self.gain as f32;
-        self.chains =
+        let new_chains =
             vec![chain_at_rate(&settings.bands_db, self.sample_rate); NUM_CHANNELS as usize];
-        self.chains_f32 = self
-            .chains
-            .iter()
-            .map(|chain| chain.iter().map(BiquadF32::from).collect())
-            .collect();
+        if preserve_state
+            && self.chains_f32.len() == new_chains.len()
+            && self
+                .chains_f32
+                .iter()
+                .zip(new_chains.iter())
+                .all(|(old_c, new_c)| old_c.len() == new_c.len())
+        {
+            // Update biquad coefficients in place while preserving delay lines (x1, x2, y1, y2)
+            // so smooth dynamic Auto-EQ modulation is 100% click-free.
+            for (old_c, new_c) in self.chains_f32.iter_mut().zip(new_chains.iter()) {
+                for (dst, src_f) in old_c.iter_mut().zip(new_c.iter()) {
+                    dst.b0 = src_f.b0 as f32;
+                    dst.b1 = src_f.b1 as f32;
+                    dst.b2 = src_f.b2 as f32;
+                    dst.a1 = src_f.a1 as f32;
+                    dst.a2 = src_f.a2 as f32;
+                }
+            }
+        } else {
+            self.chains_f32 = new_chains
+                .iter()
+                .map(|chain| chain.iter().map(BiquadF32::from).collect())
+                .collect();
+        }
+        self.chains = new_chains;
     }
 
     /// Discards the previous signal without changing the filter settings.
@@ -622,6 +650,59 @@ impl Processor {
     /// with hardware/software Flush-to-Zero protection.
     pub fn process_f32(&mut self, samples: &mut [f32]) {
         self.sync_fast();
+        if self.effective_applied != self.applied {
+            self.rebuild_for_settings(self.applied, true);
+        }
+        self.apply_f32(samples);
+    }
+
+    /// Runs interleaved stereo `f32` samples with an additional dynamic offset
+    /// (used by the real-time Auto-EQ engine). Preserves biquad state across
+    /// smooth updates and skips coefficient rebuilds when changes are below `0.12 dB`.
+    pub fn process_f32_with_offset(
+        &mut self,
+        samples: &mut [f32],
+        extra_preamp_db: f32,
+        extra_bands_db: &[f32; 10],
+        auto_active: bool,
+    ) {
+        self.sync_fast();
+        if !auto_active {
+            if self.effective_applied != self.applied {
+                self.rebuild_for_settings(self.applied, true);
+            }
+            self.apply_f32(samples);
+            return;
+        }
+        let mut wanted = self.applied;
+        wanted.on = true;
+        if self.applied.on {
+            wanted.preamp_db += extra_preamp_db;
+            for (dst, &delta) in wanted.bands_db.iter_mut().zip(extra_bands_db.iter()) {
+                *dst += delta;
+            }
+        } else {
+            wanted.preamp_db = extra_preamp_db;
+            wanted.bands_db = *extra_bands_db;
+        }
+        wanted = wanted.clamped();
+        let max_diff = (wanted.preamp_db - self.effective_applied.preamp_db)
+            .abs()
+            .max(
+                wanted
+                    .bands_db
+                    .iter()
+                    .zip(self.effective_applied.bands_db.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max),
+            );
+        if wanted.on != self.effective_applied.on
+            || wanted.mono != self.effective_applied.mono
+            || (wanted.balance - self.effective_applied.balance).abs() > 1e-4
+            || max_diff >= 0.12
+        {
+            self.rebuild_for_settings(wanted, true);
+        }
         self.apply_f32(samples);
     }
 
@@ -702,10 +783,11 @@ impl Processor {
     /// `process_f32` with the settings as they stand. No lock, no allocation.
     pub fn apply_f32(&mut self, samples: &mut [f32]) {
         let _ftz = ScopedFlushToZero::enter();
-        let shaping = self.applied.on && !(self.chains_f32[0].is_empty() && self.gain_f32 == 1.0);
-        let gains_f64 = self.applied.channel_gains();
+        let shaping =
+            self.effective_applied.on && !(self.chains_f32[0].is_empty() && self.gain_f32 == 1.0);
+        let gains_f64 = self.effective_applied.channel_gains();
         let gains = [gains_f64[0] as f32, gains_f64[1] as f32];
-        let placing = self.applied.mono || gains != [1.0, 1.0];
+        let placing = self.effective_applied.mono || gains != [1.0, 1.0];
         if !shaping && !placing {
             return;
         }

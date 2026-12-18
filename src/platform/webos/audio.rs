@@ -2721,6 +2721,7 @@ pub struct WebOsAudioSink {
     output: WebOsAudioOutput,
     eq_shared: SharedEq,
     eq: EqProcessor,
+    auto_eq: super::auto_eq::AutoEqEngine,
     limiter: LimiterF32,
     sleep_peak_env: f32,
     sleep_peak_rate: u32,
@@ -2744,6 +2745,7 @@ impl WebOsAudioSink {
         Self {
             output,
             eq: EqProcessor::at_rate(Arc::clone(&eq), source_rate),
+            auto_eq: super::auto_eq::AutoEqEngine::new(source_rate),
             eq_shared: eq,
             limiter: LimiterF32::new(source_rate as f32),
             sleep_peak_env: 0.0,
@@ -2837,6 +2839,7 @@ impl WebOsAudioSink {
             return false;
         }
         self.eq = EqProcessor::at_rate(Arc::clone(&self.eq_shared), hz);
+        self.auto_eq.set_sample_rate(hz);
         self.limiter = LimiterF32::new(hz as f32);
         true
     }
@@ -2865,6 +2868,7 @@ impl WebOsAudioSink {
     /// continuity with zero flush and zero pause.
     pub fn mark_track_boundary(&mut self) {
         self.output.mark_track_boundary();
+        self.auto_eq.on_new_track();
     }
 
     /// Performs a lock-free seek flush: discards stale queued audio and resets
@@ -2888,6 +2892,7 @@ impl WebOsAudioSink {
 
     fn reset_dsp_for_new_track(&mut self) {
         self.eq.reset();
+        self.auto_eq.on_new_track();
         self.limiter.reset();
         self.reset_resampler();
     }
@@ -3151,7 +3156,17 @@ impl Sink for WebOsAudioSink {
         // 1. Live volume & sleep-fade changes affect BOTH tracks seamlessly during a 1–12 s fade.
         // 2. Pre-volume tail storage never clips in symmetric i16.
         // 3. Sleep peak ceiling applies cleanly to the combined mixed output.
-        self.eq.process_f32(&mut self.output.scratch_in_f32);
+        self.auto_eq
+            .process_stereo_f32(&self.output.scratch_in_f32);
+        let auto_active = self.auto_eq.is_active();
+        let auto_preamp = self.auto_eq.live_preamp_db();
+        let auto_bands = *self.auto_eq.live_bands_db();
+        self.eq.process_f32_with_offset(
+            &mut self.output.scratch_in_f32,
+            auto_preamp,
+            &auto_bands,
+            auto_active,
+        );
         self.limiter
             .process_f32(&mut self.output.scratch_in_f32, 1.0);
 

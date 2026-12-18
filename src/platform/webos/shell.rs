@@ -1171,6 +1171,10 @@ fn run_webos_inner(
             0
         };
 
+        if tv_ui.exit_requested {
+            pending_lifecycle_events.push(LifecycleEvent::Quit);
+        }
+
         // Process lifecycle transitions deterministically
         if !pending_lifecycle_events.is_empty() {
             let mut rt = ShellRuntime {

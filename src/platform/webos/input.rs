@@ -149,6 +149,7 @@ pub enum TvAction {
     OpenLibrary,
     OpenSettings,
     ToggleMiniPlayer,
+    ExitApp,
 }
 
 impl TvAction {
@@ -188,6 +189,7 @@ impl TvAction {
         TvAction::Right,
         TvAction::Select,
         TvAction::Back,
+            TvAction::ExitApp,
     ];
 
     pub fn label_ru(self) -> &'static str {
@@ -226,6 +228,7 @@ impl TvAction {
             Self::Right => "Навигация: Вправо",
             Self::Select => "Навигация: Выбрать (OK)",
             Self::Back => "Навигация: Назад",
+            Self::ExitApp => "Выход из приложения",
         }
     }
 }

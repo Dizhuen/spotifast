@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod audio;
 pub mod auth_session;
+pub mod auto_eq;
 pub mod crossfade;
 pub mod display;
 pub mod gles_renderer;

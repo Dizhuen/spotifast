@@ -770,6 +770,8 @@ struct PersistedEq {
     balance: f32,
     #[serde(default)]
     mono: bool,
+    #[serde(default)]
+    auto_eq: super::auto_eq::AutoEqConfig,
 }
 
 /// Persists the user's 10-band equalizer settings to `<config_dir>/webos_eq.json`.
@@ -786,6 +788,7 @@ pub fn save_persisted_eq(config_dir: &std::path::Path, settings: &EqSettings) {
         bands_db: settings.bands_db,
         balance: settings.balance,
         mono: settings.mono,
+        auto_eq: super::auto_eq::get_auto_eq_config(),
     };
     match serde_json::to_vec_pretty(&payload) {
         Ok(bytes) => {
@@ -805,6 +808,7 @@ pub fn load_persisted_eq(config_dir: &std::path::Path) -> EqSettings {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<PersistedEq>(&bytes).ok())
         .map(|p| {
+            super::auto_eq::set_auto_eq_config(p.auto_eq.clamped());
             EqSettings {
                 on: p.on,
                 preamp_db: p.preamp_db,

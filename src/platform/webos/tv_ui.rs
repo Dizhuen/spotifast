@@ -638,6 +638,8 @@ pub struct TvUiState {
     pub keymap_scroll: usize,
     pub keymap_capture_action: Option<TvAction>,
     pub keymap: KeymapConfig,
+    /// Set by `TvAction::ExitApp` so `shell.rs` triggers a clean `LifecycleEvent::Quit`.
+    pub exit_requested: bool,
     pub scheduled_timer: ScheduledTrackTimer,
     pub timer_check_accum: f32,
     pub vinyl_open: bool,
@@ -723,6 +725,7 @@ pub struct TvUiState {
     pub lyrics_sync_anchor_time: f64,
     pub lyrics_sync_anchor_uri: Option<String>,
     pub eq_settings: crate::eq::EqSettings,
+    pub auto_eq_config: super::auto_eq::AutoEqConfig,
     pub eq_preset_idx: usize,
     pub eq_focus_idx: usize,
     pub last_lyrics_uri: Option<String>,
@@ -794,6 +797,7 @@ impl Default for TvUiState {
             keymap_col: 0,
             keymap_scroll: 0,
             keymap_capture_action: None,
+            exit_requested: false,
             keymap: {
                 let dirs = crate::platform::webos::paths::discover();
                 KeymapConfig::load_or_default(&crate::platform::webos::paths::keymap_file(&dirs))
@@ -888,6 +892,7 @@ impl Default for TvUiState {
             lyrics_sync_anchor_time: 0.0,
             lyrics_sync_anchor_uri: None,
             eq_settings: crate::eq::EqSettings::default(),
+            auto_eq_config: super::auto_eq::AutoEqConfig::default(),
             eq_preset_idx: 0,
             eq_focus_idx: 0,
             last_lyrics_uri: None,
@@ -1103,6 +1108,7 @@ impl TvUiState {
         let dirs = crate::platform::webos::paths::discover();
         let saved = crate::platform::webos::live_bridge::load_persisted_eq(&dirs.config);
         self.eq_settings = saved;
+        self.auto_eq_config = super::auto_eq::get_auto_eq_config();
         if let Some(idx) = crate::eq::PRESETS.iter().position(|p| {
             p.bands_db
                 .iter()
@@ -3102,6 +3108,10 @@ impl TvUiState {
         if !matches!(action, TvAction::Next | TvAction::Previous) {
             self.note_user_activity();
         }
+        if matches!(action, TvAction::ExitApp) {
+            self.exit_requested = true;
+            return;
+        }
         if self.track_menu.is_some() {
             self.handle_track_menu_action(action);
             return;
@@ -3258,6 +3268,10 @@ impl TvUiState {
                     self.navigate_to_page(TvPage::Settings);
                     self.focus = TvFocusId::GridCard(self.settings_category.min(9) as u8);
                 }
+                return;
+            }
+            TvAction::ExitApp => {
+                self.exit_requested = true;
                 return;
             }
             TvAction::ToggleVinylPlayer => {
@@ -3715,33 +3729,64 @@ impl TvUiState {
                     }
                 }
                 TvAction::Right => {
-                    if self.eq_focus_idx < 11 {
+                    if self.eq_focus_idx < 14 {
                         self.eq_focus_idx += 1;
                     }
                 }
-                TvAction::Up => {
-                    if self.eq_focus_idx == 0 {
+                TvAction::Up => match self.eq_focus_idx {
+                    0 => {
                         let n = crate::eq::PRESETS.len();
                         self.apply_eq_preset((self.eq_preset_idx + n - 1) % n);
-                    } else {
-                        self.adjust_eq_band(1.5);
                     }
-                }
-                TvAction::Down => {
-                    if self.eq_focus_idx == 0 {
-                        self.apply_eq_preset(self.eq_preset_idx + 1);
-                    } else {
-                        self.adjust_eq_band(-1.5);
+                    1 => {
+                        self.auto_eq_config.mode = self.auto_eq_config.mode.prev();
+                        self.persist_and_sync_auto_eq();
                     }
-                }
-                TvAction::Select => {
-                    if self.eq_focus_idx == 0 {
-                        self.apply_eq_preset(self.eq_preset_idx + 1);
-                    } else {
+                    2 => {
+                        self.auto_eq_config.target = self.auto_eq_config.target.prev();
+                        self.persist_and_sync_auto_eq();
+                    }
+                    3 => {
+                        self.auto_eq_config = self.auto_eq_config.step_strength(true);
+                        self.persist_and_sync_auto_eq();
+                    }
+                    _ => self.adjust_eq_band(1.5),
+                },
+                TvAction::Down => match self.eq_focus_idx {
+                    0 => self.apply_eq_preset(self.eq_preset_idx + 1),
+                    1 => {
+                        self.auto_eq_config.mode = self.auto_eq_config.mode.next();
+                        self.persist_and_sync_auto_eq();
+                    }
+                    2 => {
+                        self.auto_eq_config.target = self.auto_eq_config.target.next();
+                        self.persist_and_sync_auto_eq();
+                    }
+                    3 => {
+                        self.auto_eq_config = self.auto_eq_config.step_strength(false);
+                        self.persist_and_sync_auto_eq();
+                    }
+                    _ => self.adjust_eq_band(-1.5),
+                },
+                TvAction::Select => match self.eq_focus_idx {
+                    0 => self.apply_eq_preset(self.eq_preset_idx + 1),
+                    1 => {
+                        self.auto_eq_config.mode = self.auto_eq_config.mode.next();
+                        self.persist_and_sync_auto_eq();
+                    }
+                    2 => {
+                        self.auto_eq_config.target = self.auto_eq_config.target.next();
+                        self.persist_and_sync_auto_eq();
+                    }
+                    3 => {
+                        self.auto_eq_config = self.auto_eq_config.step_strength(true);
+                        self.persist_and_sync_auto_eq();
+                    }
+                    _ => {
                         self.eq_settings.on = !self.eq_settings.on;
                         self.persist_and_sync_eq();
                     }
-                }
+                },
                 _ => {}
             }
             return;
@@ -4708,13 +4753,19 @@ impl TvUiState {
         self.persist_and_sync_eq();
     }
 
+    fn persist_and_sync_auto_eq(&mut self) {
+        self.auto_eq_config = self.auto_eq_config.clamped();
+        super::auto_eq::set_auto_eq_config(self.auto_eq_config);
+        self.persist_and_sync_eq();
+    }
+
     fn adjust_eq_band(&mut self, delta_db: f32) {
         self.eq_settings.on = true;
-        if self.eq_focus_idx == 1 {
+        if self.eq_focus_idx == 4 {
             self.eq_settings.preamp_db = (self.eq_settings.preamp_db + delta_db)
                 .clamp(-crate::eq::RANGE_DB, crate::eq::RANGE_DB);
-        } else if (2..=11).contains(&self.eq_focus_idx) {
-            let b = self.eq_focus_idx - 2;
+        } else if (5..=14).contains(&self.eq_focus_idx) {
+            let b = self.eq_focus_idx - 5;
             self.eq_settings.bands_db[b] = (self.eq_settings.bands_db[b] + delta_db)
                 .clamp(-crate::eq::RANGE_DB, crate::eq::RANGE_DB);
         }
@@ -5335,6 +5386,7 @@ struct FluidFocusState {
     seen_this_frame: bool,
     last_page: Option<TvPage>,
     last_player_open: bool,
+    last_modal_layer: u8,
     pending_dt: f32,
 }
 
@@ -5350,6 +5402,7 @@ impl Default for FluidFocusState {
             seen_this_frame: false,
             last_page: None,
             last_player_open: false,
+            last_modal_layer: 0,
             pending_dt: 0.0,
         }
     }
@@ -5444,17 +5497,31 @@ fn flush_deferred_covers(painter: &egui::Painter) {
     });
 }
 
-fn begin_fluid_focus_frame(page: TvPage, player_open: bool) {
+fn begin_fluid_focus_frame(page: TvPage, player_open: bool, modal_layer: u8) {
     FLUID_FOCUS.with(|cell| {
         let mut st = cell.borrow_mut();
         st.seen_this_frame = false;
-        if st.last_page != Some(page) || st.last_player_open != player_open {
+        if st.last_page != Some(page)
+            || st.last_player_open != player_open
+            || st.last_modal_layer != modal_layer
+        {
             st.last_page = Some(page);
             st.last_player_open = player_open;
+            st.last_modal_layer = modal_layer;
             st.current = None;
             st.target = None;
             st.animating = false;
         }
+    });
+}
+
+/// Clears any focus target registered by background pages before painting a modal overlay
+/// so underlying focus rings NEVER bleed through or overlap modal cards.
+fn clear_fluid_focus_target() {
+    FLUID_FOCUS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.seen_this_frame = false;
+        st.target = None;
     });
 }
 
@@ -5503,7 +5570,7 @@ fn paint_focus_ring(
 
 /// Advances and paints the single fluid focus ring strictly ABOVE all covers, cards,
 /// sidebars, and panels on `egui::Order::Foreground`.
-fn paint_fluid_focus_overlay(ctx: &egui::Context, screen: Rect) {
+fn paint_fluid_focus_overlay(ctx: &egui::Context, screen: Rect, above_modal: bool) {
     let fallback_dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.05);
     let draw_data = FLUID_FOCUS.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -5570,10 +5637,12 @@ fn paint_fluid_focus_overlay(ctx: &egui::Context, screen: Rect) {
     let Some((draw_rect, draw_r, clip_rect)) = draw_data else {
         return;
     };
-    let layer_id = egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("tv_fluid_focus_overlay"),
-    );
+    let order = if above_modal {
+        egui::Order::Tooltip
+    } else {
+        egui::Order::Foreground
+    };
+    let layer_id = egui::LayerId::new(order, egui::Id::unique("tv_fluid_focus_overlay"));
     let painter = ctx.layer_painter(layer_id).with_clip_rect(clip_rect);
     painter.rect_stroke(
         draw_rect.expand(3.2),
@@ -5901,7 +5970,18 @@ pub fn render_tv_ui(
     }
 
     begin_deferred_covers();
-    begin_fluid_focus_frame(state.page, state.player_open);
+    let modal_layer: u8 = if state.keymap_capture_action.is_some() {
+        3
+    } else if let Some(ref menu) = state.track_menu {
+        match menu.submodal {
+            TrackMenuSubmodal::None => 1,
+            TrackMenuSubmodal::PlaylistPicker { .. } => 2,
+            _ => 3,
+        }
+    } else {
+        0
+    };
+    begin_fluid_focus_frame(state.page, state.player_open, modal_layer);
     let covers = tv_cover_textures(ui.ctx(), state.is_live_active());
     let current_track = state.current_track();
     let current_cover = covers[state.current_track_idx % covers.len()].clone();
@@ -6002,8 +6082,12 @@ pub fn render_tv_ui(
         flush_deferred_covers(ui.painter());
     }
 
-    // 4. Top-most Foreground Fluid Focus Ring (strictly above all covers, cards & panels).
-    paint_fluid_focus_overlay(ui.ctx(), screen);
+    // 4. When a modal overlay is open, suppress any background screen focus ring so it
+    //    NEVER leaks over the backdrop or modal card; the modal itself registers fluid focus.
+    let modal_active = modal_layer != 0;
+    if modal_active {
+        clear_fluid_focus_target();
+    }
 
     // 5. Keymap button capture modal overlay (when user is binding a remote button).
     if let Some(target_action) = state.keymap_capture_action {
@@ -6051,6 +6135,9 @@ pub fn render_tv_ui(
     if state.track_menu.is_some() {
         render_track_context_menu_overlay(ui, palette, state, screen);
     }
+
+    // 5c. Top-most Fluid Focus Ring (above browse/player, or above modal on Order::Tooltip).
+    paint_fluid_focus_overlay(ui.ctx(), screen, modal_active);
 
     // 6. Floating status toast pill (timer armed/fired, key bound, etc.).
     if let Some((ref msg, rem)) = state.status_toast {
@@ -6306,13 +6393,8 @@ fn render_track_context_menu_inner(
                         CornerRadius::same(10),
                         Color32::from_rgb(0x22, 0x2B, 0x26),
                     );
-                    fg.rect_stroke(
-                        row,
-                        CornerRadius::same(10),
-                        Stroke::new(2.0, TV_FOCUS_GREEN),
-                        egui::StrokeKind::Inside,
-                    );
                 }
+                paint_focus_ring(fg, row, CornerRadius::same(10), sel, ("track-menu-pl", idx));
                 fg.text(
                     Pos2::new(row.left() + 16.0, row.center().y),
                     Align2::LEFT_CENTER,
@@ -6476,13 +6558,8 @@ fn render_track_context_menu_inner(
                 CornerRadius::same(10),
                 Color32::from_rgb(0x1E, 0x2A, 0x24),
             );
-            fg.rect_stroke(
-                row,
-                CornerRadius::same(10),
-                Stroke::new(2.0, TV_FOCUS_GREEN),
-                egui::StrokeKind::Inside,
-            );
         }
+        paint_focus_ring(fg, row, CornerRadius::same(10), sel, ("track-menu-item", idx));
         let fg_col = if sel { Color32::WHITE } else { palette.text };
         let icon_rect = Rect::from_center_size(
             Pos2::new(row.left() + 22.0, row.center().y),
@@ -11950,6 +12027,15 @@ fn render_settings_eq_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiSt
 
     let inner = rect.shrink(20.0);
     let preset_name = crate::eq::PRESETS[state.eq_preset_idx % crate::eq::PRESETS.len()].name;
+    let auto_cfg = state.auto_eq_config;
+    let auto_on = auto_cfg.mode.is_enabled();
+    let auto_tel = if auto_on {
+        super::auto_eq::get_auto_eq_telemetry()
+    } else {
+        super::auto_eq::AutoEqTelemetry::default()
+    };
+    let auto_cyan = Color32::from_rgb(0x38, 0xD9, 0xA9);
+
     ui.painter().text(
         inner.min,
         Align2::LEFT_TOP,
@@ -11957,54 +12043,90 @@ fn render_settings_eq_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiSt
         theme::bold(20.0),
         palette.text,
     );
+    let status_text = if auto_on {
+        format!(
+            "Авто-EQ: {} ({}%) · ←→ выбор · ↑↓ изменить",
+            auto_tel.phase.label_ru(),
+            auto_tel.progress_pct
+        )
+    } else if state.eq_settings.on {
+        "Вкл · ←→ полоса · ↑↓ дБ".to_owned()
+    } else {
+        "Выкл · OK включить".to_owned()
+    };
     ui.painter().text(
         Pos2::new(inner.right(), inner.top() + 4.0),
         Align2::RIGHT_TOP,
-        if state.eq_settings.on {
-            "Вкл · ←→ полоса · ↑↓ дБ"
-        } else {
-            "Выкл · OK включить"
-        },
+        status_text,
         theme::regular(12.0),
-        if state.eq_settings.on {
+        if auto_on {
+            auto_cyan
+        } else if state.eq_settings.on {
             TV_FOCUS_GREEN
         } else {
             palette.secondary
         },
     );
 
-    // Preset selector pill
-    let preset_rect = Rect::from_min_size(
-        Pos2::new(inner.left(), inner.top() + 36.0),
-        Vec2::new(260.0, 32.0),
-    );
-    let preset_focused = focused_panel && state.eq_focus_idx == 0;
-    ui.painter().rect_filled(
-        preset_rect,
-        CornerRadius::same(16),
-        if preset_focused {
-            palette.surface_active
-        } else {
-            palette.surface
-        },
-    );
-    paint_focus_ring(
-        ui.painter(),
-        preset_rect,
-        CornerRadius::same(16),
-        preset_focused,
-        "eq-preset",
-    );
-    ui.painter().text(
-        preset_rect.center(),
-        Align2::CENTER_CENTER,
+    // Top control pills: Preset + Auto-EQ Mode + Target Curve + Strength
+    let gap = 8.0;
+    let avail_w = (inner.width() - gap * 3.0).max(400.0);
+    let pill_widths = [
+        avail_w * 0.27,
+        avail_w * 0.27,
+        avail_w * 0.29,
+        avail_w * 0.17,
+    ];
+    let pill_labels = [
         format!("Пресет: {preset_name}"),
-        theme::semibold(13.0),
-        TV_FOCUS_GREEN,
-    );
+        format!("Авто-EQ: {}", auto_cfg.mode.label_ru()),
+        format!("Профиль: {}", auto_cfg.target.label_ru()),
+        format!("Сила: {}%", auto_cfg.strength_pct),
+    ];
+    let mut px = inner.left();
+    for i in 0..4 {
+        let p_rect = Rect::from_min_size(
+            Pos2::new(px, inner.top() + 34.0),
+            Vec2::new(pill_widths[i], 32.0),
+        );
+        px += pill_widths[i] + gap;
+        let p_focused = focused_panel && state.eq_focus_idx == i;
+        ui.painter().rect_filled(
+            p_rect,
+            CornerRadius::same(16),
+            if p_focused {
+                palette.surface_active
+            } else {
+                palette.surface
+            },
+        );
+        paint_focus_ring(
+            ui.painter(),
+            p_rect,
+            CornerRadius::same(16),
+            p_focused,
+            ("eq-ctrl", i),
+        );
+        let text_col = if i == 0 {
+            TV_FOCUS_GREEN
+        } else if auto_on {
+            auto_cyan
+        } else if p_focused {
+            palette.text
+        } else {
+            palette.secondary
+        };
+        ui.painter().text(
+            p_rect.center(),
+            Align2::CENTER_CENTER,
+            truncate_chars(&pill_labels[i], 24),
+            theme::semibold(12.5),
+            text_col,
+        );
+    }
 
     // 11 vertical sliders: Preamp + 10 frequency bands
-    let bands_top = inner.top() + 86.0;
+    let bands_top = inner.top() + 82.0;
     let bands_bottom = inner.bottom() - 26.0;
     let track_h = (bands_bottom - bands_top).max(100.0);
     let col_w = inner.width() / 11.0;
@@ -12018,12 +12140,27 @@ fn render_settings_eq_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiSt
         } else {
             state.eq_settings.bands_db[col - 1]
         };
+        let auto_delta = if auto_on {
+            if col == 0 {
+                auto_tel.preamp_db
+            } else {
+                auto_tel.bands_db[col - 1]
+            }
+        } else {
+            0.0
+        };
+        let eff_db = if auto_on {
+            let base = if state.eq_settings.on { db } else { 0.0 };
+            (base + auto_delta).clamp(-crate::eq::RANGE_DB, crate::eq::RANGE_DB)
+        } else {
+            db
+        };
         let cx = inner.left() + col_w * (col as f32 + 0.5);
         let col_rect = Rect::from_min_size(
             Pos2::new(cx - col_w * 0.42, bands_top - 4.0),
             Vec2::new(col_w * 0.84, track_h + 28.0),
         );
-        let is_sel = focused_panel && state.eq_focus_idx == col + 1;
+        let is_sel = focused_panel && state.eq_focus_idx == col + 4;
         if is_sel {
             ui.painter().rect_filled(
                 col_rect,
@@ -12066,16 +12203,32 @@ fn render_settings_eq_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiSt
                 palette.dim
             },
         );
+        if auto_on && auto_delta.abs() > 0.05 {
+            let eff_norm =
+                ((eff_db + crate::eq::RANGE_DB) / (2.0 * crate::eq::RANGE_DB)).clamp(0.0, 1.0);
+            let eff_y = bar_rect.bottom() - bar_rect.height() * eff_norm;
+            let base_y = if state.eq_settings.on { knob_y } else { mid_y };
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(bar_rect.left() - 1.5, eff_y.min(base_y)),
+                    Pos2::new(bar_rect.right() + 1.5, eff_y.max(base_y)),
+                ),
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(0x38, 0xD9, 0xA9, 175),
+            );
+            ui.painter().circle_filled(Pos2::new(cx, eff_y), 4.5, auto_cyan);
+        }
         ui.painter().circle_filled(
             Pos2::new(cx, knob_y),
             if is_sel { 8.0 } else { 6.0 },
             Color32::WHITE,
         );
 
+        let disp_db = if auto_on { eff_db } else { db };
         ui.painter().text(
             Pos2::new(cx, bands_top + 2.0),
             Align2::CENTER_CENTER,
-            format!("{db:+.0}"),
+            format!("{disp_db:+.1}"),
             theme::regular(10.5),
             if is_sel {
                 TV_FOCUS_GREEN
@@ -13414,7 +13567,16 @@ mod tests {
         assert_eq!(s.settings_category, 6);
         s.handle_action(TvAction::Right);
         assert!(s.settings_eq_focused);
-        s.handle_action(TvAction::Right); // Preamp
+        s.handle_action(TvAction::Right); // Auto-EQ Mode
+        s.handle_action(TvAction::Select);
+        assert_eq!(s.auto_eq_config.mode, super::auto_eq::AutoEqMode::LockPerTrack);
+        s.handle_action(TvAction::Right); // Auto-EQ Target
+        s.handle_action(TvAction::Select);
+        assert_eq!(s.auto_eq_config.target, super::auto_eq::AutoEqTarget::Balanced);
+        s.handle_action(TvAction::Right); // Auto-EQ Strength
+        s.handle_action(TvAction::Select);
+        assert_eq!(s.auto_eq_config.strength_pct, 100);
+        s.handle_action(TvAction::Right); // Preamp (idx 4)
         s.handle_action(TvAction::Up); // +1.5 dB
         assert!(s.eq_settings.on);
         assert!((s.eq_settings.preamp_db - 1.5).abs() < 0.01);
