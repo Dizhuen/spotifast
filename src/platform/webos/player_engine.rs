@@ -1384,6 +1384,12 @@ pub enum PlaybackCommand {
         uri: String,
     },
     ClearQueue,
+    /// Reorders an upcoming queue prefix without interrupting the currently playing track
+    /// by removing `remove_uris` from the front of `next_tracks` and re-queuing `readd_uris`.
+    ReorderUpcomingQueue {
+        remove_uris: Vec<String>,
+        readd_uris: Vec<String>,
+    },
     /// Upstream Spotifast `play_queue_item`: drop skipped upcoming rows via
     /// `spirc.remove_next_track(0, uri)` and advance once via `spirc.next()`,
     /// preserving the active context, shuffle state, and remaining queue.
@@ -3971,6 +3977,36 @@ impl WebOsPlaybackEngine {
                         "clear_queue",
                         spirc.clear_queue(),
                     )?;
+                }
+                Ok(CommandOutcome::none())
+            }
+            PlaybackCommand::ReorderUpcomingQueue {
+                remove_uris,
+                readd_uris,
+            } => {
+                if let Some(runtime) = &self.runtime
+                    && let Some(spirc) = &runtime.spirc
+                {
+                    for uri in &remove_uris {
+                        if let Ok(parsed) = SpotifyUri::from_uri(uri) {
+                            let _ = record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "remove_next_track",
+                                spirc.remove_next_track(0, parsed),
+                            );
+                        }
+                    }
+                    for uri in &readd_uris {
+                        if let Ok(parsed) = SpotifyUri::from_uri(uri) {
+                            let _ = record_spirc_result(
+                                &self.state,
+                                &self.notify,
+                                "add_to_queue",
+                                spirc.add_to_queue(parsed),
+                            );
+                        }
+                    }
                 }
                 Ok(CommandOutcome::none())
             }

@@ -141,6 +141,7 @@ static SLEEP_FADE_GAIN_FIXED: AtomicU32 = AtomicU32::new(GAIN_SCALE);
 
 /// Global lock-free track transition fade-in duration in milliseconds.
 static TRACK_TRANSITION_FADE_MS: AtomicU32 = AtomicU32::new(TRACK_TRANSITION_FADE_IN_MS);
+static KARAOKE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Enables or disables the real-time sleep peak volume limiter (`ceiling` in `0.05..=1.0`).
 pub fn set_sleep_peak_cap(enabled: bool, ceiling: f32) {
@@ -186,6 +187,125 @@ pub fn set_track_transition_fade_ms(ms: u32) {
 #[must_use]
 pub fn track_transition_fade_ms() -> u32 {
     TRACK_TRANSITION_FADE_MS.load(Ordering::Acquire)
+}
+
+/// Enables or disables real-time click-free Karaoke vocal attenuation.
+pub fn set_karaoke_enabled(enabled: bool) {
+    KARAOKE_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Returns whether Karaoke vocal attenuation is currently enabled.
+#[must_use]
+pub fn karaoke_enabled() -> bool {
+    KARAOKE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Click-free Mid-Side vocal reducer with 180 Hz Butterworth bass preservation.
+///
+/// Splits the Mid channel `(L + R) * 0.5` into low bass (`< 180 Hz`, kept 100%
+/// so kick drum & bass guitar remain full) and vocal band (`>= 180 Hz`,
+/// attenuated by 90%), while preserving and gently boosting stereo Side `(L - R) * 0.5`.
+/// Smooth 20 ms per-sample `mix` ramping guarantees zero clicks when toggled mid-song.
+struct KaraokeProcessor {
+    sample_rate: u32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    mix: f32,
+    ramp_step: f32,
+}
+
+impl KaraokeProcessor {
+    fn new(sample_rate: u32) -> Self {
+        let mut p = Self {
+            sample_rate: 0,
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+            mix: if karaoke_enabled() { 1.0 } else { 0.0 },
+            ramp_step: 1.0 / 882.0,
+        };
+        p.configure_rate(sample_rate);
+        p
+    }
+
+    fn configure_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8_000);
+        if self.sample_rate == sr {
+            return;
+        }
+        self.sample_rate = sr;
+        // 2-pole Butterworth low-pass at 180 Hz for bass preservation.
+        let fc = 180.0f32;
+        let w0 = 2.0 * std::f32::consts::PI * fc / sr as f32;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / std::f32::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        self.b0 = ((1.0 - cos_w0) * 0.5) / a0;
+        self.b1 = (1.0 - cos_w0) / a0;
+        self.b2 = self.b0;
+        self.a1 = (-2.0 * cos_w0) / a0;
+        self.a2 = (1.0 - alpha) / a0;
+        self.ramp_step = 1.0 / (0.020 * sr as f32).max(1.0);
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    fn reset_filter(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    fn process_f32(&mut self, buf: &mut [f32], sample_rate: u32) {
+        let target = if karaoke_enabled() { 1.0f32 } else { 0.0f32 };
+        if target == 0.0 && self.mix <= 1e-5 {
+            self.mix = 0.0;
+            return;
+        }
+        self.configure_rate(sample_rate);
+        let step = self.ramp_step;
+        let (b0, b1, b2, a1, a2) = (self.b0, self.b1, self.b2, self.a1, self.a2);
+        let mut z1 = self.z1;
+        let mut z2 = self.z2;
+        let mut mix = self.mix;
+        for frame in buf.as_chunks_mut::<WEBOS_CHANNELS>().0 {
+            if (mix - target).abs() <= step {
+                mix = target;
+            } else if mix < target {
+                mix += step;
+            } else {
+                mix -= step;
+            }
+            let l = frame[0];
+            let r = frame[1];
+            let mid = (l + r) * 0.5;
+            let side = (l - r) * 0.5;
+            // Transposed Direct Form II Butterworth LPF on Mid channel.
+            let mid_low = b0 * mid + z1;
+            z1 = b1 * mid - a1 * mid_low + z2;
+            z2 = b2 * mid - a2 * mid_low;
+            let mid_vocal = mid - mid_low;
+            let mid_out = mid_low + mid_vocal * 0.10;
+            let side_out = side * 1.18;
+            let wet_l = mid_out + side_out;
+            let wet_r = mid_out - side_out;
+            frame[0] = l + (wet_l - l) * mix;
+            frame[1] = r + (wet_r - r) * mix;
+        }
+        // Flush denormals.
+        self.z1 = if z1.abs() < 1e-20 { 0.0 } else { z1 };
+        self.z2 = if z2.abs() < 1e-20 { 0.0 } else { z2 };
+        self.mix = mix;
+    }
 }
 
 #[repr(C)]
@@ -2732,6 +2852,7 @@ pub struct WebOsAudioSink {
     eq_shared: SharedEq,
     eq: EqProcessor,
     auto_eq: super::auto_eq::AutoEqEngine,
+    karaoke: KaraokeProcessor,
     limiter: LimiterF32,
     sleep_peak_env: f32,
     sleep_peak_rate: u32,
@@ -2757,6 +2878,7 @@ impl WebOsAudioSink {
             eq: EqProcessor::at_rate(Arc::clone(&eq), source_rate),
             auto_eq: super::auto_eq::AutoEqEngine::new(source_rate),
             eq_shared: eq,
+            karaoke: KaraokeProcessor::new(source_rate),
             limiter: LimiterF32::new(source_rate as f32),
             sleep_peak_env: 0.0,
             sleep_peak_rate: 0,
@@ -2903,6 +3025,7 @@ impl WebOsAudioSink {
     fn reset_dsp_for_new_track(&mut self) {
         self.eq.reset();
         self.auto_eq.on_new_track();
+        self.karaoke.reset_filter();
         self.limiter.reset();
         self.reset_resampler();
     }
@@ -3179,6 +3302,8 @@ impl Sink for WebOsAudioSink {
             &auto_bands,
             auto_active,
         );
+        self.karaoke
+            .process_f32(&mut self.output.scratch_in_f32, self.source_rate);
         self.limiter
             .process_f32(&mut self.output.scratch_in_f32, 1.0);
 

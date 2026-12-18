@@ -285,6 +285,14 @@ pub enum LiveCommand {
     AddToQueue {
         track: LiveTrackItem,
     },
+    RemoveFromQueue {
+        index: usize,
+    },
+    MoveQueueItem {
+        from_index: usize,
+        to_index: usize,
+    },
+    ClearUpcomingQueue,
     AddTrackToPlaylist {
         playlist_id: String,
         playlist_title: String,
@@ -4682,6 +4690,120 @@ fn run_live_worker(
                         let insert_at = (s.queue_index + 1).min(s.queue_tracks.len());
                         Arc::make_mut(&mut s.queue_tracks).insert(insert_at, track);
                     });
+                }
+            }
+            LiveCommand::RemoveFromQueue { index } => {
+                let removed = {
+                    let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur = snap
+                        .queue_index
+                        .min(snap.queue_tracks.len().saturating_sub(1));
+                    if index > cur && index < snap.queue_tracks.len() {
+                        let rel_idx = index - (cur + 1);
+                        let tr = Arc::make_mut(&mut snap.queue_tracks).remove(index);
+                        Some((rel_idx, tr.uri))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((rel_idx, uri)) = removed {
+                    if rel_idx == 0 {
+                        super::audio::cancel_crossfade();
+                        crossfade_capture_state = None;
+                        crossfade_handoff_pending = None;
+                    }
+                    SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                    if let Some(ref cb) = on_change {
+                        cb();
+                    }
+                    if let Some(ref mut engine) = local_engine
+                        && engine.has_spirc()
+                    {
+                        let _ = engine.execute_command(PlaybackCommand::RemoveNextTrack {
+                            index: rel_idx,
+                            uri,
+                        });
+                    }
+                }
+            }
+            LiveCommand::MoveQueueItem {
+                from_index,
+                to_index,
+            } => {
+                let reorder = {
+                    let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur = snap
+                        .queue_index
+                        .min(snap.queue_tracks.len().saturating_sub(1));
+                    let len = snap.queue_tracks.len();
+                    if from_index > cur
+                        && to_index > cur
+                        && from_index < len
+                        && to_index < len
+                        && from_index != to_index
+                    {
+                        let prefix_end = from_index.max(to_index);
+                        let remove_uris: Vec<String> = snap.queue_tracks[cur + 1..=prefix_end]
+                            .iter()
+                            .map(|t| t.uri.clone())
+                            .collect();
+                        let q = Arc::make_mut(&mut snap.queue_tracks);
+                        let item = q.remove(from_index);
+                        q.insert(to_index, item);
+                        let readd_uris: Vec<String> = q[cur + 1..=prefix_end]
+                            .iter()
+                            .map(|t| t.uri.clone())
+                            .collect();
+                        let touches_next = from_index == cur + 1 || to_index == cur + 1;
+                        Some((remove_uris, readd_uris, touches_next))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((remove_uris, readd_uris, touches_next)) = reorder {
+                    if touches_next {
+                        super::audio::cancel_crossfade();
+                        crossfade_capture_state = None;
+                        crossfade_handoff_pending = None;
+                    }
+                    SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                    if let Some(ref cb) = on_change {
+                        cb();
+                    }
+                    if let Some(ref mut engine) = local_engine
+                        && engine.has_spirc()
+                    {
+                        let _ = engine.execute_command(PlaybackCommand::ReorderUpcomingQueue {
+                            remove_uris,
+                            readd_uris,
+                        });
+                    }
+                }
+            }
+            LiveCommand::ClearUpcomingQueue => {
+                let cleared = {
+                    let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    let keep = (snap.queue_index + 1).min(snap.queue_tracks.len());
+                    if keep < snap.queue_tracks.len() {
+                        Arc::make_mut(&mut snap.queue_tracks).truncate(keep);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if cleared {
+                    super::audio::cancel_crossfade();
+                    crossfade_capture_state = None;
+                    crossfade_handoff_pending = None;
+                    SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                    if let Some(ref cb) = on_change {
+                        cb();
+                    }
+                    if let Some(ref mut engine) = local_engine
+                        && engine.has_spirc()
+                    {
+                        let _ = engine.execute_command(PlaybackCommand::ClearQueue);
+                    }
                 }
             }
             LiveCommand::AddTrackToPlaylist {

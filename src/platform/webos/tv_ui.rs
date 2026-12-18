@@ -1311,6 +1311,10 @@ pub struct TvUiState {
     pub lyrics_scroll: usize,
     pub lyrics_following: bool,
     pub lyrics_focus_follow: bool,
+    pub lyrics_focus_karaoke: bool,
+    pub karaoke_enabled: bool,
+    pub queue_edit_col: Option<usize>,
+    pub queue_focus_clear: bool,
     pub lyrics_line_shown: Option<Option<usize>>,
     pub lyrics_manual_line_shown: Option<usize>,
     pub lyrics_unsynced_scroll_y: f32,
@@ -1470,6 +1474,10 @@ impl Default for TvUiState {
             lyrics_scroll: 0,
             lyrics_following: true,
             lyrics_focus_follow: false,
+            lyrics_focus_karaoke: false,
+            karaoke_enabled: false,
+            queue_edit_col: None,
+            queue_focus_clear: false,
             lyrics_line_shown: None,
             lyrics_manual_line_shown: None,
             lyrics_unsynced_scroll_y: 0.0,
@@ -5505,6 +5513,9 @@ impl TvUiState {
 
     fn return_from_player_panel(&mut self) {
         self.lyrics_focus_follow = false;
+        self.lyrics_focus_karaoke = false;
+        self.queue_edit_col = None;
+        self.queue_focus_clear = false;
         self.focus = if self.queue_open {
             TvFocusId::PlayerQueue
         } else if self.lyrics_open {
@@ -5514,6 +5525,96 @@ impl TvUiState {
         } else {
             TvFocusId::PlayerPlayPause
         };
+    }
+
+    pub fn toggle_karaoke(&mut self) {
+        self.karaoke_enabled = !self.karaoke_enabled;
+        crate::platform::webos::audio::set_karaoke_enabled(self.karaoke_enabled);
+    }
+
+    fn live_queue_playing_index(&self) -> usize {
+        if self.live.queue_tracks.is_empty() {
+            return 0;
+        }
+        if let Some(uri) = self
+            .live
+            .now_playing
+            .as_ref()
+            .and_then(|n| n.uri.as_deref())
+            && let Some(pos) = self.live.queue_tracks.iter().position(|t| t.uri == uri)
+        {
+            return pos;
+        }
+        self.live
+            .queue_index
+            .min(self.live.queue_tracks.len().saturating_sub(1))
+    }
+
+    fn queue_has_upcoming(&self) -> bool {
+        self.is_live_active()
+            && self.live.queue_tracks.len() > self.live_queue_playing_index().saturating_add(1)
+    }
+
+    fn move_queue_item(&mut self, from_idx: usize, to_idx: usize) {
+        let playing_idx = self.live_queue_playing_index();
+        let len = self.live.queue_tracks.len();
+        if from_idx <= playing_idx
+            || to_idx <= playing_idx
+            || from_idx >= len
+            || to_idx >= len
+            || from_idx == to_idx
+        {
+            return;
+        }
+        let q = Arc::make_mut(&mut self.live.queue_tracks);
+        let item = q.remove(from_idx);
+        q.insert(to_idx, item);
+        self.queue_cursor = to_idx;
+        if let Some(col) = self.queue_edit_col {
+            if col == 0 && to_idx <= playing_idx + 1 {
+                self.queue_edit_col = if to_idx + 1 < len { Some(1) } else { Some(2) };
+            } else if col == 1 && to_idx + 1 >= len {
+                self.queue_edit_col = if to_idx > playing_idx + 1 {
+                    Some(0)
+                } else {
+                    Some(2)
+                };
+            }
+        }
+        self.pending_live_commands.push(LiveCommand::MoveQueueItem {
+            from_index: from_idx,
+            to_index: to_idx,
+        });
+    }
+
+    fn remove_queue_item(&mut self, idx: usize) {
+        let playing_idx = self.live_queue_playing_index();
+        let len = self.live.queue_tracks.len();
+        if idx <= playing_idx || idx >= len {
+            return;
+        }
+        Arc::make_mut(&mut self.live.queue_tracks).remove(idx);
+        let new_len = self.live.queue_tracks.len();
+        self.queue_cursor = self.queue_cursor.min(new_len.saturating_sub(1));
+        self.queue_edit_col = None;
+        self.pending_live_commands
+            .push(LiveCommand::RemoveFromQueue { index: idx });
+    }
+
+    fn clear_upcoming_queue(&mut self) {
+        if !self.queue_has_upcoming() {
+            self.queue_focus_clear = false;
+            return;
+        }
+        let keep = (self.live_queue_playing_index() + 1).min(self.live.queue_tracks.len());
+        Arc::make_mut(&mut self.live.queue_tracks).truncate(keep);
+        self.queue_cursor = self
+            .queue_cursor
+            .min(self.live.queue_tracks.len().saturating_sub(1));
+        self.queue_edit_col = None;
+        self.queue_focus_clear = false;
+        self.pending_live_commands
+            .push(LiveCommand::ClearUpcomingQueue);
     }
 
     fn apply_eq_preset(&mut self, preset_idx: usize) {
@@ -5553,12 +5654,29 @@ impl TvUiState {
                 return;
             }
             match action {
-                TvAction::Back => self.return_from_player_panel(),
+                TvAction::Back => {
+                    if self.queue_open && self.queue_edit_col.is_some() {
+                        self.queue_edit_col = None;
+                    } else if self.queue_open && self.queue_focus_clear {
+                        self.queue_focus_clear = false;
+                    } else {
+                        self.return_from_player_panel();
+                    }
+                }
                 TvAction::Up => {
                     if self.queue_open {
-                        self.queue_cursor = self.queue_cursor.saturating_sub(1);
+                        self.queue_edit_col = None;
+                        if self.queue_focus_clear {
+                            // Stay on header Clear button.
+                        } else if self.queue_cursor > 0 {
+                            self.queue_cursor -= 1;
+                        } else if self.queue_has_upcoming() {
+                            self.queue_focus_clear = true;
+                        }
                     } else if self.lyrics_open {
-                        if self.lyrics_focus_follow {
+                        if self.lyrics_focus_karaoke {
+                            self.lyrics_focus_karaoke = false;
+                        } else if self.lyrics_focus_follow {
                             self.lyrics_focus_follow = false;
                         } else if !self.live.lyrics.lines.is_empty() {
                             if self.lyrics_following {
@@ -5572,18 +5690,27 @@ impl TvUiState {
                 }
                 TvAction::Down => {
                     if self.queue_open {
-                        let qlen = if self.is_live_active() && !self.live.queue_tracks.is_empty() {
-                            self.live.queue_tracks.len()
+                        self.queue_edit_col = None;
+                        if self.queue_focus_clear {
+                            self.queue_focus_clear = false;
+                            self.queue_cursor = 0;
                         } else {
-                            SAMPLE_TRACKS.len()
-                        };
-                        if self.queue_cursor + 1 < qlen {
-                            self.queue_cursor += 1;
-                        } else {
-                            self.return_from_player_panel();
+                            let qlen =
+                                if self.is_live_active() && !self.live.queue_tracks.is_empty() {
+                                    self.live.queue_tracks.len()
+                                } else {
+                                    SAMPLE_TRACKS.len()
+                                };
+                            if self.queue_cursor + 1 < qlen {
+                                self.queue_cursor += 1;
+                            } else {
+                                self.return_from_player_panel();
+                            }
                         }
                     } else if self.lyrics_open {
-                        if self.lyrics_focus_follow {
+                        if self.lyrics_focus_karaoke {
+                            self.lyrics_focus_karaoke = false;
+                        } else if self.lyrics_focus_follow {
                             self.lyrics_focus_follow = false;
                         } else if !self.live.lyrics.lines.is_empty() {
                             if self.lyrics_following {
@@ -5602,36 +5729,107 @@ impl TvUiState {
                     }
                 }
                 TvAction::Left => {
-                    if self.lyrics_open && self.lyrics_focus_follow {
+                    if self.queue_open {
+                        if let Some(col) = self.queue_edit_col {
+                            let playing_idx = self.live_queue_playing_index();
+                            let len = self.live.queue_tracks.len();
+                            let idx = self.queue_cursor.min(len.saturating_sub(1));
+                            let can_up = idx > playing_idx + 1;
+                            let can_down = idx + 1 < len;
+                            self.queue_edit_col = match col {
+                                2 if can_down => Some(1),
+                                2 | 1 if can_up => Some(0),
+                                _ => None,
+                            };
+                        } else if self.queue_focus_clear {
+                            self.queue_focus_clear = false;
+                        } else {
+                            self.return_from_player_panel();
+                        }
+                    } else if self.lyrics_open && self.lyrics_focus_karaoke {
+                        self.lyrics_focus_karaoke = false;
+                        if !self.live.lyrics.lines.is_empty() && !self.live.lyrics.instrumental {
+                            self.lyrics_focus_follow = true;
+                        }
+                    } else if self.lyrics_open && self.lyrics_focus_follow {
                         self.lyrics_focus_follow = false;
                     } else {
                         self.return_from_player_panel();
                     }
                 }
                 TvAction::Right => {
-                    if self.lyrics_open
-                        && !self.live.lyrics.lines.is_empty()
-                        && !self.live.lyrics.instrumental
-                    {
-                        self.lyrics_focus_follow = true;
+                    if self.queue_open && self.is_live_active() && !self.queue_focus_clear {
+                        let len = self.live.queue_tracks.len();
+                        let playing_idx = self.live_queue_playing_index();
+                        if self.queue_cursor > playing_idx && self.queue_cursor < len {
+                            let can_up = self.queue_cursor > playing_idx + 1;
+                            let can_down = self.queue_cursor + 1 < len;
+                            self.queue_edit_col = match self.queue_edit_col {
+                                None => {
+                                    if can_up {
+                                        Some(0)
+                                    } else if can_down {
+                                        Some(1)
+                                    } else {
+                                        Some(2)
+                                    }
+                                }
+                                Some(0) => {
+                                    if can_down {
+                                        Some(1)
+                                    } else {
+                                        Some(2)
+                                    }
+                                }
+                                Some(1) => Some(2),
+                                Some(2) => Some(2),
+                                Some(_) => None,
+                            };
+                        }
+                    } else if self.lyrics_open {
+                        let has_follow =
+                            !self.live.lyrics.lines.is_empty() && !self.live.lyrics.instrumental;
+                        if self.lyrics_focus_follow {
+                            self.lyrics_focus_follow = false;
+                            self.lyrics_focus_karaoke = true;
+                        } else if !self.lyrics_focus_karaoke {
+                            if has_follow {
+                                self.lyrics_focus_follow = true;
+                            } else {
+                                self.lyrics_focus_karaoke = true;
+                            }
+                        }
                     }
                 }
                 TvAction::Select => {
                     if self.queue_open {
-                        if self.is_live_active() && !self.live.queue_tracks.is_empty() {
+                        if self.queue_focus_clear {
+                            self.clear_upcoming_queue();
+                        } else if self.is_live_active() && !self.live.queue_tracks.is_empty() {
                             let idx = self.queue_cursor.min(self.live.queue_tracks.len() - 1);
-                            self.current_track_idx = idx;
-                            self.progress_secs = 0;
-                            self.is_playing = true;
-                            self.pending_live_commands
-                                .push(LiveCommand::JumpToQueueIndex(idx));
+                            if let Some(col) = self.queue_edit_col {
+                                match col {
+                                    0 => self.move_queue_item(idx, idx.saturating_sub(1)),
+                                    1 => self.move_queue_item(idx, idx + 1),
+                                    2 => self.remove_queue_item(idx),
+                                    _ => {}
+                                }
+                            } else {
+                                self.current_track_idx = idx;
+                                self.progress_secs = 0;
+                                self.is_playing = true;
+                                self.pending_live_commands
+                                    .push(LiveCommand::JumpToQueueIndex(idx));
+                            }
                         } else {
                             self.current_track_idx = self.queue_cursor % GRID_COUNT;
                             self.progress_secs = 0;
                             self.is_playing = true;
                         }
                     } else if self.lyrics_open {
-                        if self.lyrics_focus_follow {
+                        if self.lyrics_focus_karaoke {
+                            self.toggle_karaoke();
+                        } else if self.lyrics_focus_follow {
                             self.lyrics_following = true;
                             self.lyrics_focus_follow = false;
                             self.lyrics_line_shown = None;
@@ -11617,6 +11815,51 @@ fn render_player_queue_panel(
     };
     let mut pill_right = inner.right();
     let pill_y = inner.top() + 2.0;
+    let mut clear_clicked = false;
+    if state.queue_has_upcoming() {
+        let clr_w = 84.0;
+        let clr_rect = Rect::from_min_size(
+            Pos2::new(pill_right - clr_w, pill_y),
+            Vec2::new(clr_w, 26.0),
+        );
+        let clr_focused = focused_panel && state.queue_focus_clear;
+        let clr_resp = ui.interact(
+            clr_rect,
+            egui::Id::unique("queue-clear-pill"),
+            egui::Sense::click(),
+        );
+        ui.painter().rect_filled(
+            clr_rect,
+            CornerRadius::same(13),
+            if clr_focused {
+                Color32::from_rgba_unmultiplied(0xE8, 0x4C, 0x4C, 120)
+            } else {
+                Color32::from_rgba_unmultiplied(0xE8, 0x4C, 0x4C, 42)
+            },
+        );
+        paint_focus_ring(
+            ui.painter(),
+            clr_rect,
+            CornerRadius::same(13),
+            clr_focused,
+            "queue-clear-pill",
+        );
+        ui.painter().text(
+            clr_rect.center(),
+            Align2::CENTER_CENTER,
+            "Очистить",
+            theme::semibold(11.5),
+            if clr_focused {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(255, 165, 165)
+            },
+        );
+        if clr_resp.clicked() {
+            clear_clicked = true;
+        }
+        pill_right = clr_rect.left() - 8.0;
+    }
     let count_text = format!("{total_count} треков");
     let count_w = 88.0;
     let count_rect = Rect::from_min_size(
@@ -11688,6 +11931,7 @@ fn render_player_queue_panel(
         .max(1.0) as usize;
 
     if state.is_live_active() && !state.live.queue_tracks.is_empty() {
+        let mut deferred_queue_action: Option<(usize, usize)> = None;
         let queue_tracks = std::sync::Arc::clone(&state.live.queue_tracks);
         let total = queue_tracks.len();
         let cursor = state.queue_cursor.min(total - 1);
@@ -11763,12 +12007,17 @@ fn render_player_queue_panel(
             let tex_id = state.resolve_cover(tr.image_url.as_deref(), fallback_cover);
             paint_tv_cover(ui, thumb_rect, tex_id, 7.0);
 
+            let playing_idx = state.live_queue_playing_index();
+            let is_upcoming = abs_idx > playing_idx;
+            let show_edit_pills = is_cur && !state.queue_focus_clear && is_upcoming;
             // Title & artist
             let text_x = thumb_rect.right() + 14.0;
+            let title_max = if show_edit_pills { 22 } else { 32 };
+            let artist_max = if show_edit_pills { 24 } else { 34 };
             ui.painter().text(
                 Pos2::new(text_x, draw_rect.center().y - 9.0),
                 Align2::LEFT_CENTER,
-                truncate_chars(clean_track_title(&tr.title), 32),
+                truncate_chars(clean_track_title(&tr.title), title_max),
                 theme::semibold(15.0),
                 if is_playing {
                     TV_FOCUS_GREEN
@@ -11779,19 +12028,99 @@ fn render_player_queue_panel(
             ui.painter().text(
                 Pos2::new(text_x, draw_rect.center().y + 10.0),
                 Align2::LEFT_CENTER,
-                truncate_chars(&tr.artist, 34),
+                truncate_chars(&tr.artist, artist_max),
                 theme::regular(12.0),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 165),
             );
-            ui.painter().text(
-                Pos2::new(draw_rect.right() - 14.0, draw_rect.center().y),
-                Align2::RIGHT_CENTER,
-                tr.duration_label(),
-                theme::regular(12.5),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 150),
-            );
+            if show_edit_pills {
+                let can_up = abs_idx > playing_idx + 1;
+                let can_down = abs_idx + 1 < total;
+                let btn_w = 28.0;
+                let btn_h = 26.0;
+                let btn_gap = 6.0;
+                let cy = draw_rect.center().y;
+                let specs: [(usize, &str, bool, bool); 3] = [
+                    (0, "↑", can_up, false),
+                    (1, "↓", can_down, false),
+                    (2, "✕", true, true),
+                ];
+                let mut rx = draw_rect.right() - 10.0;
+                for &(col, glyph, enabled, danger) in specs.iter().rev() {
+                    let b_rect = Rect::from_center_size(
+                        Pos2::new(rx - btn_w * 0.5, cy),
+                        Vec2::new(btn_w, btn_h),
+                    );
+                    let active = enabled && state.queue_edit_col == Some(col);
+                    let bg = if !enabled {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                    } else if active {
+                        if danger {
+                            Color32::from_rgba_unmultiplied(0xE8, 0x4C, 0x4C, 180)
+                        } else {
+                            Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 180)
+                        }
+                    } else if danger {
+                        Color32::from_rgba_unmultiplied(0xE8, 0x4C, 0x4C, 42)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                    };
+                    ui.painter().rect_filled(b_rect, CornerRadius::same(8), bg);
+                    if active {
+                        paint_focus_ring(
+                            ui.painter(),
+                            b_rect,
+                            CornerRadius::same(8),
+                            true,
+                            ("queue-edit-btn", abs_idx, col),
+                        );
+                    }
+                    let fg = if !enabled {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 55)
+                    } else if active {
+                        Color32::WHITE
+                    } else if danger {
+                        Color32::from_rgb(255, 165, 165)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 220)
+                    };
+                    ui.painter().text(
+                        b_rect.center(),
+                        Align2::CENTER_CENTER,
+                        glyph,
+                        theme::bold(13.5),
+                        fg,
+                    );
+                    if enabled {
+                        let resp = ui.interact(
+                            b_rect,
+                            egui::Id::unique(("queue-edit-click", abs_idx, col)),
+                            egui::Sense::click(),
+                        );
+                        if resp.clicked() {
+                            deferred_queue_action = Some((abs_idx, col));
+                        }
+                    }
+                    rx -= btn_w + btn_gap;
+                }
+            } else {
+                ui.painter().text(
+                    Pos2::new(draw_rect.right() - 14.0, draw_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    tr.duration_label(),
+                    theme::regular(12.5),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                );
+            }
         }
         ui.set_clip_rect(orig_clip);
+        if let Some((idx, col)) = deferred_queue_action {
+            match col {
+                0 => state.move_queue_item(idx, idx.saturating_sub(1)),
+                1 => state.move_queue_item(idx, idx + 1),
+                2 => state.remove_queue_item(idx),
+                _ => {}
+            }
+        }
     } else if state.is_live_active() {
         ui.painter().text(
             Pos2::new(inner.left(), list_top + 18.0),
@@ -11869,12 +12198,24 @@ fn render_player_queue_panel(
         }
     }
 
+    if clear_clicked {
+        state.clear_upcoming_queue();
+    }
+    let footer_hint = if state.queue_edit_col.is_some() {
+        "←→ действие  ·  OK применить  ·  Назад к списку"
+    } else if state.queue_focus_clear {
+        "OK очистить очередь  ·  ↓ вернуться к списку"
+    } else if state.queue_has_upcoming() {
+        "↑↓ выбор  ·  OK играть  ·  → изменить  ·  ↑ вверх очистить"
+    } else {
+        "↑↓ выбор  ·  OK воспроизвести  ·  Назад"
+    };
     ui.painter().text(
         Pos2::new(inner.left(), inner.bottom() - 2.0),
         Align2::LEFT_BOTTOM,
-        "↑↓ выбор  ·  OK воспроизвести  ·  Назад",
+        footer_hint,
         theme::regular(12.0),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 125),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 135),
     );
 }
 
@@ -12082,9 +12423,58 @@ fn render_fullscreen_spotifast_lyrics(
                 if pill_resp.clicked() {
                     state.lyrics_following = true;
                     state.lyrics_focus_follow = false;
+                    state.lyrics_focus_karaoke = false;
                     state.lyrics_line_shown = None;
                     state.lyrics_manual_line_shown = None;
                 }
+            }
+            ui.add_space(12.0);
+            let karaoke_focused =
+                state.focus == TvFocusId::PlayerPanel && state.lyrics_focus_karaoke;
+            let k_label = if state.karaoke_enabled {
+                "Караоке: ВКЛ"
+            } else {
+                "Караоке"
+            };
+            let k_w = if state.karaoke_enabled { 136.0 } else { 104.0 };
+            let (k_rect, k_resp) =
+                ui.allocate_exact_size(Vec2::new(k_w, 30.0), egui::Sense::click());
+            let k_fill = if state.karaoke_enabled {
+                if karaoke_focused {
+                    Color32::from_rgba_unmultiplied(0x1E, 0xD7, 0x60, 225)
+                } else {
+                    Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 175)
+                }
+            } else if karaoke_focused {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 52)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+            };
+            ui.painter()
+                .rect_filled(k_rect, CornerRadius::same(15), k_fill);
+            paint_focus_ring(
+                ui.painter(),
+                k_rect,
+                CornerRadius::same(15),
+                karaoke_focused,
+                "lyrics-karaoke-pill",
+            );
+            let k_fg = if state.karaoke_enabled {
+                Color32::from_rgb(10, 14, 12)
+            } else if karaoke_focused {
+                Color32::WHITE
+            } else {
+                Color32::from_gray(220)
+            };
+            ui.painter().text(
+                k_rect.center(),
+                Align2::CENTER_CENTER,
+                k_label,
+                theme::semibold(13.0),
+                k_fg,
+            );
+            if k_resp.clicked() {
+                state.toggle_karaoke();
             }
             if let Some(ref src) = state.live.lyrics.source {
                 ui.add_space(12.0);
@@ -12309,7 +12699,8 @@ fn render_fullscreen_spotifast_lyrics(
     let dpad_line_focus = chrome_alpha > 0.01
         && state.focus == TvFocusId::PlayerPanel
         && !following
-        && !state.lyrics_focus_follow;
+        && !state.lyrics_focus_follow
+        && !state.lyrics_focus_karaoke;
 
     let desired_scroll_y: Option<f32> = if manual_scroll {
         None
@@ -15513,5 +15904,120 @@ mod tests {
         );
         assert_eq!(clock.seekbar_pos_ms(), 174_000);
         assert_eq!(clock.seekbar_duration_ms(), 174_000);
+    }
+
+    #[test]
+    fn lyrics_karaoke_button_toggles_audio_dsp_via_dpad() {
+        let mut s = TvUiState::default();
+        s.player_open = true;
+        s.lyrics_open = true;
+        s.focus = TvFocusId::PlayerPanel;
+        s.live.lyrics.lines = std::sync::Arc::new(vec![crate::lyrics::LyricLine {
+            at_ms: Some(0),
+            text: "Hello world".into(),
+        }]);
+        assert!(!s.karaoke_enabled);
+
+        // First Right focuses "Отследить", second Right focuses "Караоке".
+        s.handle_action(TvAction::Right);
+        assert!(s.lyrics_focus_follow);
+        assert!(!s.lyrics_focus_karaoke);
+
+        s.handle_action(TvAction::Right);
+        assert!(!s.lyrics_focus_follow);
+        assert!(s.lyrics_focus_karaoke);
+
+        // Select toggles Karaoke ON and syncs atomic DSP flag.
+        s.handle_action(TvAction::Select);
+        assert!(s.karaoke_enabled);
+        assert!(crate::platform::webos::audio::karaoke_enabled());
+
+        // Select again toggles Karaoke OFF cleanly.
+        s.handle_action(TvAction::Select);
+        assert!(!s.karaoke_enabled);
+        assert!(!crate::platform::webos::audio::karaoke_enabled());
+
+        // Left returns focus to "Отследить", second Left returns to lyrics.
+        s.handle_action(TvAction::Left);
+        assert!(s.lyrics_focus_follow);
+        assert!(!s.lyrics_focus_karaoke);
+    }
+
+    #[test]
+    fn queue_panel_edits_move_remove_and_clear_upcoming_tracks() {
+        let mut s = TvUiState::default();
+        s.live.authenticated = true;
+        s.player_open = true;
+        s.queue_open = true;
+        s.focus = TvFocusId::PlayerPanel;
+        let mk = |id: &str| LiveTrackItem {
+            uri: format!("spotify:track:{id}"),
+            title: format!("Track {id}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 180_000,
+            image_url: None,
+            is_local: false,
+            local_path: None,
+        };
+        s.live.queue_tracks = std::sync::Arc::new(vec![mk("0"), mk("1"), mk("2"), mk("3")]);
+        s.live.queue_index = 0;
+        s.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+            uri: Some("spotify:track:0".into()),
+            title: "Track 0".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 180_000,
+            position_ms: 10_000,
+            is_playing: true,
+            local_audio_active: true,
+            status_hint: None,
+            image_url: None,
+        });
+
+        // Move cursor to upcoming Track 2 (index 2), press Right to enter inline edit -> ↑ (col 0).
+        s.queue_cursor = 2;
+        s.handle_action(TvAction::Right);
+        assert_eq!(s.queue_edit_col, Some(0));
+
+        // Select moves Track 2 up to index 1 and cursor follows it!
+        s.handle_action(TvAction::Select);
+        assert_eq!(s.queue_cursor, 1);
+        assert_eq!(s.live.queue_tracks[1].uri, "spotify:track:2");
+        assert_eq!(s.live.queue_tracks[2].uri, "spotify:track:1");
+        assert!(matches!(
+            s.pending_live_commands.last(),
+            Some(LiveCommand::MoveQueueItem {
+                from_index: 2,
+                to_index: 1
+            })
+        ));
+
+        // Now at index 1 (first upcoming), can't move up so edit col auto-shifted to ↓ (1); Right -> ✕ (2).
+        assert_eq!(s.queue_edit_col, Some(1));
+        s.handle_action(TvAction::Right);
+        assert_eq!(s.queue_edit_col, Some(2));
+
+        // Select removes Track 2 from queue.
+        s.handle_action(TvAction::Select);
+        assert_eq!(s.live.queue_tracks.len(), 3);
+        assert_eq!(s.live.queue_tracks[1].uri, "spotify:track:1");
+        assert!(matches!(
+            s.pending_live_commands.last(),
+            Some(LiveCommand::RemoveFromQueue { index: 1 })
+        ));
+
+        // Up to row 0, then Up again focuses header "Очистить", Select clears remaining upcoming tracks.
+        s.queue_cursor = 0;
+        s.handle_action(TvAction::Up);
+        assert!(s.queue_focus_clear);
+        s.handle_action(TvAction::Select);
+        assert!(!s.queue_focus_clear);
+        assert_eq!(s.live.queue_tracks.len(), 1);
+        assert_eq!(s.live.queue_tracks[0].uri, "spotify:track:0");
+        assert!(matches!(
+            s.pending_live_commands.last(),
+            Some(LiveCommand::ClearUpcomingQueue)
+        ));
     }
 }
