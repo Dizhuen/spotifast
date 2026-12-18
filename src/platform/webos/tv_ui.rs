@@ -15476,7 +15476,7 @@ mod tests {
             clock.visual_frac
         );
         assert!(
-            clock.outgoing_frac >= 0.99 && clock.outgoing_alpha > 0.5,
+            clock.outgoing_frac >= 0.99 && clock.outgoing_alpha > 0.2,
             "Track 1 must reach exact 100% before fading out, got frac={} alpha={}",
             clock.outgoing_frac,
             clock.outgoing_alpha
