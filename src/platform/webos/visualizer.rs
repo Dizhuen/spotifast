@@ -2968,10 +2968,10 @@ impl PixelMilkdropVisualizer {
     /// richly decorated multi-tier spruce tree with twinkling garlands & gifts, and 3-layer snow.
     fn draw_new_year_pixel_art(&mut self) {
         let t = self.time;
-        let bass = self.audio.bass;
-        let mid = self.audio.mid;
-        let treble = self.audio.treble;
-        let beat = self.audio.beat;
+        let bass = self.analysis.bass;
+        let mid = self.analysis.mid;
+        let treble = self.analysis.treble;
+        let beat = self.analysis.beat;
         let lut = sin_lut();
 
         // 1. Bayer-dithered winter midnight sky (y = 0..108).
@@ -3452,7 +3452,7 @@ impl PixelMilkdropVisualizer {
             Color32::from_rgb(232, 112, 255),
         ];
         for (bi, &(bx, by, ci)) in BULBS.iter().enumerate() {
-            let band = self.audio.bands[(bi * 3) % 16];
+            let band = self.analysis.bands[(bi * 3) % 16];
             let twinkle = 0.5 + 0.5 * fast_sin_lut(lut, t * 4.2 + bi as f32 * 0.9);
             let intensity = (0.45 + twinkle * 0.45 + band * 0.55 + beat * 0.3).min(1.2);
             let col = BULB_COLORS[ci as usize];

@@ -1593,9 +1593,9 @@ impl TvUiState {
                     if self.is_live_active() {
                         self.pending_live_commands.push(LiveCommand::PlayTracks {
                             uris: vec![uri],
-                            tracks: vec![item.clone()],
+                            tracks: Arc::new(vec![item.clone()]),
                             start_index: 0,
-                            track: Some(item),
+                            track: item,
                             is_liked_context: false,
                             shuffle: false,
                             pick_random_first: false,
@@ -2838,11 +2838,7 @@ impl TvUiState {
                 return;
             }
             TvAction::CycleRepeat => {
-                self.repeat_mode = match self.repeat_mode {
-                    RepeatMode::Off => RepeatMode::All,
-                    RepeatMode::All => RepeatMode::One,
-                    RepeatMode::One => RepeatMode::Off,
-                };
+                self.repeat_mode = self.repeat_mode.next();
                 if self.is_live_active() {
                     self.pending_live_commands
                         .push(LiveCommand::SetRepeat(self.repeat_mode));
