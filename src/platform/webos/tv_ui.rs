@@ -418,6 +418,7 @@ struct TimelineClock {
     duration_ms: u32,
     engine_pos_ms: f64,
     display_pos_ms: f64,
+    #[cfg(test)]
     last_eval_time: Option<f64>,
     visual_frac: f32,
     crossfade_glow: f32,
@@ -431,6 +432,7 @@ impl Default for TimelineClock {
             duration_ms: 1_000,
             engine_pos_ms: 0.0,
             display_pos_ms: 0.0,
+            #[cfg(test)]
             last_eval_time: None,
             visual_frac: 0.0,
             crossfade_glow: 0.0,
@@ -506,11 +508,13 @@ impl TimelineClock {
                 self.duration_ms = dur_ms;
                 let engine_updated = (base_ms - self.engine_pos_ms).abs() >= 0.5;
                 if np.is_playing {
+                    let mut snapped_seek = false;
                     if engine_updated {
                         let err = base_ms - self.display_pos_ms;
                         if err.abs() >= 1_800.0 {
-                            // Genuine external seek or track jump.
+                            // Genuine external seek or track jump: land cleanly on exact target.
                             self.display_pos_ms = base_ms;
+                            snapped_seek = true;
                         } else if err > 600.0 {
                             // Engine jumped noticeably ahead: blend swiftly forward.
                             self.display_pos_ms += err * 0.55;
@@ -522,11 +526,13 @@ impl TimelineClock {
                         // rate-damping below lets the engine catch up invisibly.
                         self.engine_pos_ms = base_ms;
                     }
-                    let skew_ahead = self.display_pos_ms - self.engine_pos_ms;
-                    let rate = if skew_ahead > 250.0 { 0.85 } else { 1.0 };
-                    let cap_ms = (self.engine_pos_ms + 6_000.0).min(f64::from(dur_ms));
-                    let next = self.display_pos_ms + f64::from(dt_clamped) * 1_000.0 * rate;
-                    self.display_pos_ms = next.min(cap_ms).clamp(0.0, f64::from(dur_ms));
+                    if !snapped_seek {
+                        let skew_ahead = self.display_pos_ms - self.engine_pos_ms;
+                        let rate = if skew_ahead > 250.0 { 0.85 } else { 1.0 };
+                        let cap_ms = (self.engine_pos_ms + 6_000.0).min(f64::from(dur_ms));
+                        let next = self.display_pos_ms + f64::from(dt_clamped) * 1_000.0 * rate;
+                        self.display_pos_ms = next.min(cap_ms).clamp(0.0, f64::from(dur_ms));
+                    }
                 } else {
                     self.engine_pos_ms = base_ms;
                     self.display_pos_ms = base_ms;
@@ -1843,7 +1849,8 @@ impl TvUiState {
         }
     }
 
-    /// 60fps smooth millisecond playback position for the player timeline and Up-Next countdown.
+    /// 60fps smooth millisecond playback position for timeline unit tests.
+    #[cfg(test)]
     fn interpolated_player_pos_ms(&mut self, now_time: f64) -> (u32, u32) {
         let dt = match self.timeline.last_eval_time {
             Some(prev) => (now_time - prev).clamp(0.0, 10.0) as f32,
