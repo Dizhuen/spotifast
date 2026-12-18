@@ -223,6 +223,12 @@ fn summarize_live_command(cmd: &LiveCommand) -> Option<String> {
             format!("OpenTrackRadio(\"{track_title}\")")
         }
         LiveCommand::AddToQueue { track } => format!("AddToQueue(\"{}\")", track.title),
+        LiveCommand::RemoveFromQueue { index } => format!("RemoveFromQueue(idx={index})"),
+        LiveCommand::MoveQueueItem {
+            from_index,
+            to_index,
+        } => format!("MoveQueueItem({from_index}->{to_index})"),
+        LiveCommand::ClearUpcomingQueue => "ClearUpcomingQueue".to_string(),
         LiveCommand::AddTrackToPlaylist { playlist_title, .. } => {
             format!("AddTrackToPlaylist(\"{playlist_title}\")")
         }

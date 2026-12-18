@@ -15912,7 +15912,7 @@ mod tests {
         s.player_open = true;
         s.lyrics_open = true;
         s.focus = TvFocusId::PlayerPanel;
-        s.live.lyrics.lines = std::sync::Arc::new(vec![crate::lyrics::LyricLine {
+        s.live.lyrics.lines = std::sync::Arc::new(vec![crate::lyrics::Line {
             at_ms: Some(0),
             text: "Hello world".into(),
         }]);
@@ -15946,7 +15946,7 @@ mod tests {
     #[test]
     fn queue_panel_edits_move_remove_and_clear_upcoming_tracks() {
         let mut s = TvUiState::default();
-        s.live.authenticated = true;
+        s.live.signed_in = true;
         s.player_open = true;
         s.queue_open = true;
         s.focus = TvFocusId::PlayerPanel;
@@ -15957,8 +15957,6 @@ mod tests {
             album: "Album".into(),
             duration_ms: 180_000,
             image_url: None,
-            is_local: false,
-            local_path: None,
         };
         s.live.queue_tracks = std::sync::Arc::new(vec![mk("0"), mk("1"), mk("2"), mk("3")]);
         s.live.queue_index = 0;
