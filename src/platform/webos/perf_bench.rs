@@ -294,8 +294,7 @@ fn bench_c_fullscreen_lyrics_120() -> ScenarioMetrics {
         if let Some(ref mut np) = st.live.now_playing {
             np.position_ms = pos_ms;
         }
-        st.playback_pos_anchor_ms = pos_ms;
-        st.playback_pos_displayed_ms = pos_ms;
+        st.set_bench_playback_pos_ms(pos_ms);
         if frame % 4 == 0 {
             st.handle_action(TvAction::Down);
         }

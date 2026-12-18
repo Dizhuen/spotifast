@@ -467,7 +467,7 @@ impl TimelineClock {
     fn step(
         &mut self,
         dt: f32,
-        np: Option<&LiveNowPlaying>,
+        np: Option<&crate::platform::webos::live_bridge::LiveNowPlaying>,
         fallback_pos_ms: u32,
         fallback_dur_ms: u32,
         scrub_target_ms: Option<u32>,
@@ -1803,6 +1803,22 @@ impl TvUiState {
                     .push(LiveCommand::SeekToMs(target_ms));
             }
         }
+    }
+
+    /// Sets timeline position directly for deterministic benchmark/screenshot capture.
+    pub fn set_bench_playback_pos_ms(&mut self, pos_ms: u32) {
+        let dur_ms = self
+            .live
+            .now_playing
+            .as_ref()
+            .map(|n| n.duration_ms.max(1_000))
+            .unwrap_or(self.timeline.duration_ms.max(1_000));
+        self.timeline.duration_ms = dur_ms;
+        self.timeline.engine_pos_ms = f64::from(pos_ms.min(dur_ms));
+        self.timeline.display_pos_ms = self.timeline.engine_pos_ms;
+        self.timeline.visual_frac =
+            (self.timeline.display_pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+        self.timeline.initialized = true;
     }
 
     fn step_timeline(&mut self, dt: f32, cf_phase: super::audio::CrossfadeUiPhase) {
@@ -15049,7 +15065,7 @@ mod tests {
             100_000,
             dur_ms,
             cf_ms,
-            super::audio::CrossfadeUiPhase::Idle,
+            crate::platform::webos::audio::CrossfadeUiPhase::Idle,
             0.0,
         );
         assert_eq!(ctrl.phase, DropletPhase::Idle);
@@ -15067,7 +15083,7 @@ mod tests {
                 pos,
                 dur_ms,
                 cf_ms,
-                super::audio::CrossfadeUiPhase::Idle,
+                crate::platform::webos::audio::CrossfadeUiPhase::Idle,
                 0.0,
             );
             assert!(
@@ -15085,11 +15101,11 @@ mod tests {
         for step_i in 0..260 {
             let t = step_i as f32 / 240.0;
             let phase = if step_i < 20 {
-                super::audio::CrossfadeUiPhase::Preparing
+                crate::platform::webos::audio::CrossfadeUiPhase::Preparing
             } else if step_i < 240 {
-                super::audio::CrossfadeUiPhase::Mixing
+                crate::platform::webos::audio::CrossfadeUiPhase::Mixing
             } else {
-                super::audio::CrossfadeUiPhase::Idle
+                crate::platform::webos::audio::CrossfadeUiPhase::Idle
             };
             let active = if step_i < 25 {
                 "spotify:track:aaaaaaaaaaaaaaaaaaaaaa"
@@ -15138,7 +15154,7 @@ mod tests {
                 8_000,
                 dur_ms,
                 cf_ms,
-                super::audio::CrossfadeUiPhase::Idle,
+                crate::platform::webos::audio::CrossfadeUiPhase::Idle,
                 0.0,
             );
         }
@@ -15153,7 +15169,7 @@ mod tests {
     #[test]
     fn timeline_visual_frac_glides_smoothly_on_track_switch() {
         let mut clock = TimelineClock::default();
-        let mut np = LiveNowPlaying {
+        let mut np = crate::platform::webos::live_bridge::LiveNowPlaying {
             uri: Some("spotify:track:1111111111111111111111".into()),
             title: "One".into(),
             artist: "A".into(),
@@ -15172,7 +15188,7 @@ mod tests {
             200_000,
             None,
             0.0,
-            super::audio::CrossfadeUiPhase::Idle,
+            crate::platform::webos::audio::CrossfadeUiPhase::Idle,
         );
         assert!((clock.visual_frac - 0.98).abs() < 0.02);
 
@@ -15187,7 +15203,7 @@ mod tests {
             200_000,
             None,
             0.0,
-            super::audio::CrossfadeUiPhase::Mixing,
+            crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
         );
         assert_eq!(clock.pos_ms(), 0);
         assert!(
@@ -15204,7 +15220,7 @@ mod tests {
                 200_000,
                 None,
                 0.0,
-                super::audio::CrossfadeUiPhase::Mixing,
+                crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
             );
         }
         assert!(
