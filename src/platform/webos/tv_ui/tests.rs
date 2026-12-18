@@ -933,21 +933,64 @@ fn droplet_outline_sweeps_monotonically_through_crossfade_without_stalling() {
         "crossfade ring failed to reach 1.0: prev={prev}"
     );
 
-    // 4. Advance through Completing -> FadingOut -> FadingIn -> Idle with Track C displayed.
-    for _ in 0..80 {
+    // 4. Even if audio crossfade lingers in Mixing after the ring completes, Track C must
+    //    glide in WITHOUT re-triggering a second outline ring, hold calmly, then fade smoothly.
+    for i in 0..45 {
+        let cf_p = if i < 25 {
+            crate::platform::webos::audio::CrossfadeUiPhase::Mixing
+        } else {
+            crate::platform::webos::audio::CrossfadeUiPhase::Idle
+        };
         ctrl.step(
             0.025,
             Some("spotify:track:bbbbbbbbbbbbbbbbbbbbbb"),
             Some(track_c.clone()),
             true,
-            8_000,
+            8_000 + i * 25,
+            dur_ms,
+            cf_ms,
+            cf_p,
+            if i < 25 { 1.0 } else { 0.0 },
+        );
+        if matches!(
+            ctrl.phase,
+            DropletPhase::FadingIn | DropletPhase::PostFadeHold
+        ) {
+            assert_eq!(
+                ctrl.ring_progress, 0.0,
+                "post-crossfade reveal must not draw an outline ring"
+            );
+            assert_eq!(ctrl.ring_alpha, 0.0);
+            assert_ne!(ctrl.phase, DropletPhase::CrossfadeMix);
+        }
+    }
+    assert_eq!(ctrl.phase, DropletPhase::PostFadeHold);
+    assert!(
+        ctrl.hold_alpha > 0.9,
+        "droplet should remain smoothly visible during post-crossfade hold"
+    );
+    assert_eq!(
+        ctrl.displayed.as_ref().map(|t| t.uri.as_str()),
+        Some("spotify:track:cccccccccccccccccccccc")
+    );
+
+    // 5. After the calm hold period elapses, hold_alpha decays smoothly to 0.0 -> Idle.
+    for i in 0..160 {
+        ctrl.step(
+            0.025,
+            Some("spotify:track:bbbbbbbbbbbbbbbbbbbbbb"),
+            Some(track_c.clone()),
+            true,
+            10_000 + i * 25,
             dur_ms,
             cf_ms,
             crate::platform::webos::audio::CrossfadeUiPhase::Idle,
             0.0,
         );
+        assert_eq!(ctrl.ring_progress, 0.0);
     }
     assert_eq!(ctrl.phase, DropletPhase::Idle);
+    assert_eq!(ctrl.hold_alpha, 0.0);
     assert_eq!(
         ctrl.displayed.as_ref().map(|t| t.uri.as_str()),
         Some("spotify:track:cccccccccccccccccccccc")

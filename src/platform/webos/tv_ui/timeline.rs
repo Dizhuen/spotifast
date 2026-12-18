@@ -363,14 +363,18 @@ pub(super) enum DropletPhase {
     CrossfadeMix,
     FadingOut,
     FadingIn,
+    /// Calm post-crossfade hold showing the new Up-Next track without any outline,
+    /// then smoothly decaying `hold_alpha` to `0.0` so idle mode never snaps off.
+    PostFadeHold,
 }
 
 /// Clean-slate Up-Next droplet & progressive perimeter outline state machine.
 ///
 /// Updated once per frame in `TvUiState::tick` (never mutated during painting).
 /// Maintains constant, stall-free angular velocity from `0% -> 100%` across
-/// pre-crossfade lead-in and audio crossfade mixing, then glides cleanly out
-/// and floats the next track in.
+/// pre-crossfade lead-in and audio crossfade mixing, glides the finished track
+/// out, floats the next track in WITHOUT any outline ring, and prevents any
+/// duplicate ring trigger while the previous crossfade tail drains.
 #[derive(Clone, Debug)]
 pub(super) struct DropletOutlineController {
     pub(super) displayed: Option<LiveTrackItem>,
@@ -382,6 +386,17 @@ pub(super) struct DropletOutlineController {
     pub(super) ring_alpha: f32,
     pub(super) mix_start_progress: f32,
     pub(super) mix_elapsed: f32,
+    /// Latched `true` when `CrossfadeMix` finishes so a lingering `cf_phase == Mixing`
+    /// tail can NEVER re-trigger a second outline ring on the newly revealed Up-Next track.
+    pub(super) await_cf_idle: bool,
+    /// Seconds remaining to keep the newly revealed Up-Next track readable after `FadingIn`.
+    pub(super) hold_timer: f32,
+    /// Smooth visibility override (`0.0..=1.0`) blended with `chrome_alpha` via `max`,
+    /// guaranteeing the droplet never snaps off in a single frame when idle.
+    pub(super) hold_alpha: f32,
+    /// URI of the track that just finished `CrossfadeMix` so a late `active_uri`
+    /// update during `FadingIn`/`PostFadeHold` is not mistaken for a manual skip.
+    pub(super) last_crossfaded_uri: Option<String>,
 }
 
 impl Default for DropletOutlineController {
@@ -396,6 +411,10 @@ impl Default for DropletOutlineController {
             ring_alpha: 0.0,
             mix_start_progress: 0.0,
             mix_elapsed: 0.0,
+            await_cf_idle: false,
+            hold_timer: 0.0,
+            hold_alpha: 0.0,
+            last_crossfaded_uri: None,
         }
     }
 }
@@ -406,20 +425,13 @@ impl DropletOutlineController {
         self.phase != DropletPhase::Idle
             || self.ring_progress > 0.002
             || self.ring_alpha > 0.01
+            || self.hold_alpha > 0.01
             || self.slide_y_px.abs() > 0.05
     }
 
     #[inline]
     pub(super) fn is_ring_visible(&self) -> bool {
         self.ring_alpha > 0.01 && self.ring_progress > 0.002
-    }
-
-    #[inline]
-    pub(super) fn is_forced_visible(&self) -> bool {
-        matches!(
-            self.phase,
-            DropletPhase::CrossfadeMix | DropletPhase::FadingOut | DropletPhase::FadingIn
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -448,32 +460,54 @@ impl DropletOutlineController {
         let total_sweep_secs = ((pre_lead_ms as f32 + cf_ms as f32) / 1_000.0).max(1.0);
         let base_vel = 1.0 / total_sweep_secs;
 
+        // Release the post-crossfade ring lockout only once audio crossfade is truly Idle.
+        if cf_phase == super::audio::CrossfadeUiPhase::Idle {
+            self.await_cf_idle = false;
+        }
+
         // 1. Detect track switch.
         if active_uri != self.last_active_uri.as_deref() {
             let switched_to_displayed = active_uri.is_some()
                 && self.displayed.as_ref().map(|t| t.uri.as_str()) == active_uri;
             let in_active_cf = cf_ms > 0
+                && !self.await_cf_idle
                 && (cf_phase != super::audio::CrossfadeUiPhase::Idle
                     || self.phase == DropletPhase::CrossfadeMix);
             self.last_active_uri = active_uri.map(str::to_string);
 
-            if switched_to_displayed || in_active_cf {
+            let switched_to_crossfaded = active_uri.is_some()
+                && self.last_crossfaded_uri.as_deref() == active_uri
+                && matches!(
+                    self.phase,
+                    DropletPhase::FadingOut | DropletPhase::FadingIn | DropletPhase::PostFadeHold
+                );
+
+            if switched_to_crossfaded {
+                // Delayed metadata arrival for the track we just crossfaded into:
+                // keep the post-crossfade reveal animation running uninterrupted.
+            } else if switched_to_displayed || in_active_cf {
                 if cf_ms > 0 {
-                    // Never reset progress if we already entered CrossfadeMix during Preparing!
-                    if self.phase != DropletPhase::CrossfadeMix {
+                    // Only enter CrossfadeMix from Idle/Countdown — never restart it
+                    // if we are already finishing (FadingOut/FadingIn/PostFadeHold).
+                    if matches!(self.phase, DropletPhase::Idle | DropletPhase::Countdown)
+                        && !self.await_cf_idle
+                    {
                         self.mix_start_progress = self.ring_progress.clamp(0.0, 0.90);
                         self.mix_elapsed = 0.0;
                         self.phase = DropletPhase::CrossfadeMix;
                         self.fade_alpha = 1.0;
+                        self.hold_alpha = 1.0;
                         self.slide_y_px = 0.0;
                     }
                 } else {
                     self.ring_progress = 1.0;
                     self.ring_alpha = 1.0;
+                    self.hold_alpha = 1.0;
+                    self.last_crossfaded_uri = self.displayed.as_ref().map(|t| t.uri.clone());
                     self.phase = DropletPhase::FadingOut;
                 }
             } else {
-                // Manual skip or jump to an unrelated track: reset cleanly.
+                // Manual skip or jump to an unrelated track: reset cleanly without ring.
                 self.displayed = up_next.clone();
                 self.phase = DropletPhase::Idle;
                 self.fade_alpha = 1.0;
@@ -482,6 +516,9 @@ impl DropletOutlineController {
                 self.ring_alpha = 0.0;
                 self.mix_start_progress = 0.0;
                 self.mix_elapsed = 0.0;
+                self.hold_timer = 0.0;
+                self.hold_alpha = 0.0;
+                self.last_crossfaded_uri = None;
             }
         }
 
@@ -489,6 +526,7 @@ impl DropletOutlineController {
         match self.phase {
             DropletPhase::Idle => {
                 self.fade_alpha = 1.0;
+                self.hold_alpha = (self.hold_alpha - dt * 2.5).max(0.0);
                 self.slide_y_px += (0.0 - self.slide_y_px) * (1.0 - (-dt * 12.0).exp());
                 if self.displayed.as_ref().map(|t| t.uri.as_str())
                     != up_next.as_ref().map(|t| t.uri.as_str())
@@ -509,9 +547,13 @@ impl DropletOutlineController {
                 }
 
                 if is_playing && self.displayed.is_some() {
-                    if cf_ms > 0 && cf_phase != super::audio::CrossfadeUiPhase::Idle {
+                    if cf_ms > 0
+                        && !self.await_cf_idle
+                        && cf_phase != super::audio::CrossfadeUiPhase::Idle
+                    {
                         self.mix_start_progress = self.ring_progress.clamp(0.0, 0.90);
                         self.mix_elapsed = 0.0;
+                        self.hold_alpha = 1.0;
                         self.phase = DropletPhase::CrossfadeMix;
                     } else if pos_ms >= 2_000
                         && dur_ms > countdown_start_ms.saturating_add(1_500)
@@ -525,10 +567,14 @@ impl DropletOutlineController {
             DropletPhase::Countdown => {
                 self.fade_alpha = 1.0;
                 self.slide_y_px = 0.0;
-                if cf_ms > 0 && cf_phase != super::audio::CrossfadeUiPhase::Idle {
+                if cf_ms > 0
+                    && !self.await_cf_idle
+                    && cf_phase != super::audio::CrossfadeUiPhase::Idle
+                {
                     // Seamless handoff into CrossfadeMix at the exact current ring_progress.
                     self.mix_start_progress = self.ring_progress.clamp(0.0, 0.90);
                     self.mix_elapsed = 0.0;
+                    self.hold_alpha = 1.0;
                     self.phase = DropletPhase::CrossfadeMix;
                 } else if !is_playing {
                     // Hold calmly while paused.
@@ -549,10 +595,12 @@ impl DropletOutlineController {
                         .max(steady_next * 0.98)
                         .clamp(0.0, 0.98);
                     self.ring_alpha = (self.ring_alpha + dt * 5.0).min(1.0);
+                    self.hold_alpha = self.hold_alpha.max(self.ring_alpha);
                 }
             }
             DropletPhase::CrossfadeMix => {
                 self.fade_alpha = 1.0;
+                self.hold_alpha = 1.0;
                 self.slide_y_px = 0.0;
                 self.mix_elapsed += dt;
                 let cf_secs = (cf_ms as f32 / 1_000.0).max(0.5);
@@ -577,11 +625,16 @@ impl DropletOutlineController {
                 if self.ring_progress >= 0.996 || audio_done || hard_cap {
                     self.ring_progress = 1.0;
                     self.ring_alpha = 1.0;
+                    // Lock out re-entry until audio crossfade returns to Idle so the
+                    // newly revealed Up-Next track NEVER replays the outline ring.
+                    self.await_cf_idle = cf_phase != super::audio::CrossfadeUiPhase::Idle;
+                    self.last_crossfaded_uri = self.displayed.as_ref().map(|t| t.uri.clone());
                     self.phase = DropletPhase::FadingOut;
                 }
             }
             DropletPhase::FadingOut => {
                 self.ring_progress = 1.0;
+                self.hold_alpha = 1.0;
                 self.fade_alpha = (self.fade_alpha - dt * 2.5).max(0.0);
                 self.slide_y_px = -7.0 * (1.0 - self.fade_alpha);
                 if self.fade_alpha <= 0.01 {
@@ -596,14 +649,47 @@ impl DropletOutlineController {
                 }
             }
             DropletPhase::FadingIn => {
+                // Newly revealed Up-Next track glides in cleanly WITHOUT any outline ring.
                 self.ring_progress = 0.0;
                 self.ring_alpha = 0.0;
+                self.hold_alpha = 1.0;
+                if self.displayed.as_ref().map(|t| t.uri.as_str())
+                    != up_next.as_ref().map(|t| t.uri.as_str())
+                    && up_next.is_some()
+                {
+                    self.displayed = up_next;
+                }
                 self.fade_alpha = (self.fade_alpha + dt * 2.5).min(1.0);
                 self.slide_y_px = 7.0 * (1.0 - self.fade_alpha);
                 if self.fade_alpha >= 0.99 {
                     self.fade_alpha = 1.0;
                     self.slide_y_px = 0.0;
-                    self.phase = DropletPhase::Idle;
+                    self.hold_timer = 2.2;
+                    self.phase = DropletPhase::PostFadeHold;
+                }
+            }
+            DropletPhase::PostFadeHold => {
+                // Keep the newly revealed Up-Next track calmly visible (no outline), then
+                // smoothly decay `hold_alpha` so idle mode fades out softly instead of popping.
+                self.ring_progress = 0.0;
+                self.ring_alpha = 0.0;
+                self.fade_alpha = 1.0;
+                self.slide_y_px = 0.0;
+                if self.displayed.as_ref().map(|t| t.uri.as_str())
+                    != up_next.as_ref().map(|t| t.uri.as_str())
+                {
+                    self.displayed = up_next;
+                }
+                if self.hold_timer > 0.0 {
+                    self.hold_timer = (self.hold_timer - dt).max(0.0);
+                    self.hold_alpha = 1.0;
+                } else {
+                    self.hold_alpha = (self.hold_alpha - dt * 1.6).max(0.0);
+                    if self.hold_alpha <= 0.01 {
+                        self.hold_alpha = 0.0;
+                        self.last_crossfaded_uri = None;
+                        self.phase = DropletPhase::Idle;
+                    }
                 }
             }
         }
@@ -745,19 +831,16 @@ pub(super) fn paint_up_next_droplet(
     let ring_visible = state.droplet.is_ring_visible();
     let ring_prog = state.droplet.ring_progress;
     let ring_alpha = state.droplet.ring_alpha;
-    let forced_visible = state.droplet.is_forced_visible();
+    let hold_alpha = state.droplet.hold_alpha.clamp(0.0, 1.0);
     let completing = state.droplet.phase == DropletPhase::FadingOut;
     let fade_alpha = state.droplet.fade_alpha;
     let slide_y = state.droplet.slide_y_px;
 
-    // Visible when chrome is shown, while countdown/ring is active, or during crossfade/fade-out.
-    let base_alpha = if forced_visible {
-        1.0
-    } else if ring_visible {
-        chrome_alpha.max(ring_alpha)
-    } else {
-        chrome_alpha
-    };
+    // Smoothly blend chrome visibility with crossfade/post-fade hold visibility so the
+    // droplet never snaps off abruptly in idle mode when FadingIn finishes.
+    let base_alpha = chrome_alpha
+        .max(hold_alpha)
+        .max(if ring_visible { ring_alpha } else { 0.0 });
     let alpha = (base_alpha * fade_alpha).clamp(0.0, 1.0);
     if alpha <= 0.02 {
         return;
