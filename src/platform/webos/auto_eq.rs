@@ -479,7 +479,7 @@ impl AutoEqEngine {
             return;
         }
 
-        for frame in stereo.chunks_exact(2) {
+        for frame in stereo.as_chunks::<2>().0 {
             let mono = (frame[0] + frame[1]) * 0.5;
             self.mono_ring[self.ring_pos] = mono;
             self.ring_pos = (self.ring_pos + 1) & (FFT_SIZE - 1);

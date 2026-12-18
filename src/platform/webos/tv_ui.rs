@@ -725,7 +725,7 @@ pub struct TvUiState {
     pub lyrics_sync_anchor_time: f64,
     pub lyrics_sync_anchor_uri: Option<String>,
     pub eq_settings: crate::eq::EqSettings,
-    pub auto_eq_config: super::auto_eq::AutoEqConfig,
+    pub auto_eq_config: crate::platform::webos::auto_eq::AutoEqConfig,
     pub eq_preset_idx: usize,
     pub eq_focus_idx: usize,
     pub last_lyrics_uri: Option<String>,
@@ -892,7 +892,7 @@ impl Default for TvUiState {
             lyrics_sync_anchor_time: 0.0,
             lyrics_sync_anchor_uri: None,
             eq_settings: crate::eq::EqSettings::default(),
-            auto_eq_config: super::auto_eq::AutoEqConfig::default(),
+            auto_eq_config: crate::platform::webos::auto_eq::AutoEqConfig::default(),
             eq_preset_idx: 0,
             eq_focus_idx: 0,
             last_lyrics_uri: None,
@@ -1108,7 +1108,7 @@ impl TvUiState {
         let dirs = crate::platform::webos::paths::discover();
         let saved = crate::platform::webos::live_bridge::load_persisted_eq(&dirs.config);
         self.eq_settings = saved;
-        self.auto_eq_config = super::auto_eq::get_auto_eq_config();
+        self.auto_eq_config = crate::platform::webos::auto_eq::get_auto_eq_config();
         if let Some(idx) = crate::eq::PRESETS.iter().position(|p| {
             p.bands_db
                 .iter()
@@ -4760,7 +4760,7 @@ impl TvUiState {
 
     fn persist_and_sync_auto_eq(&mut self) {
         self.auto_eq_config = self.auto_eq_config.clamped();
-        super::auto_eq::set_auto_eq_config(self.auto_eq_config);
+        crate::platform::webos::auto_eq::set_auto_eq_config(self.auto_eq_config);
         self.persist_and_sync_eq();
     }
 
@@ -12041,9 +12041,9 @@ fn render_settings_eq_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiSt
     let auto_cfg = state.auto_eq_config;
     let auto_on = auto_cfg.mode.is_enabled();
     let auto_tel = if auto_on {
-        super::auto_eq::get_auto_eq_telemetry()
+        crate::platform::webos::auto_eq::get_auto_eq_telemetry()
     } else {
-        super::auto_eq::AutoEqTelemetry::default()
+        crate::platform::webos::auto_eq::AutoEqTelemetry::default()
     };
     let auto_cyan = Color32::from_rgb(0x38, 0xD9, 0xA9);
 
@@ -13583,13 +13583,13 @@ mod tests {
         s.handle_action(TvAction::Select);
         assert_eq!(
             s.auto_eq_config.mode,
-            super::auto_eq::AutoEqMode::LockPerTrack
+            crate::platform::webos::auto_eq::AutoEqMode::LockPerTrack
         );
         s.handle_action(TvAction::Right); // Auto-EQ Target
         s.handle_action(TvAction::Select);
         assert_eq!(
             s.auto_eq_config.target,
-            super::auto_eq::AutoEqTarget::Balanced
+            crate::platform::webos::auto_eq::AutoEqTarget::Balanced
         );
         s.handle_action(TvAction::Right); // Auto-EQ Strength
         s.handle_action(TvAction::Select);
