@@ -310,6 +310,10 @@ pub enum LiveCommand {
         start_index: usize,
         track: LiveTrackItem,
         is_liked_context: bool,
+        /// Optional Spotify context URI (`spotify:playlist:...`, `spotify:album:...`) so
+        /// `librespot` / `Spirc` loads and shuffles the ENTIRE playlist/album natively
+        /// regardless of how many tracks (>50 / >200) are loaded in the UI.
+        context_uri: Option<String>,
         shuffle: bool,
         pick_random_first: bool,
     },
@@ -3472,6 +3476,7 @@ fn run_live_worker(
                 start_index,
                 track,
                 is_liked_context,
+                context_uri,
                 shuffle,
                 pick_random_first,
             } => {
@@ -3552,14 +3557,19 @@ fn run_live_worker(
                 let mut status_hint: Option<String> = None;
                 let start_uri = (!pick_random_first && !chosen_track.uri.is_empty())
                     .then(|| chosen_track.uri.clone());
-                // Prefer native LoadContext for Liked Songs whenever a start track URI is
-                // available (or tracks list is empty), regardless of `!active_tracks_vec.is_empty()`.
-                let collection_ctx =
-                    if is_liked_context && (start_uri.is_some() || active_tracks_vec.is_empty()) {
-                        liked_collection_uri(active_account_id.as_deref())
-                    } else {
-                        None
-                    };
+                // Use native Spirc `LoadContext` for Liked Songs, Spotify playlists, and albums
+                // (even when `pick_random_first == true` or >50/>200 tracks exist) so Spotify's
+                // server/Spirc resolves and shuffles the ENTIRE playlist with zero UI/RAM lag.
+                let is_local_track = local_files::is_local_uri(&chosen_track.uri);
+                let collection_ctx = if is_local_track {
+                    None
+                } else if is_liked_context {
+                    liked_collection_uri(active_account_id.as_deref())
+                } else {
+                    context_uri.filter(|u| {
+                        u.starts_with("spotify:playlist:") || u.starts_with("spotify:album:")
+                    })
+                };
 
                 if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()

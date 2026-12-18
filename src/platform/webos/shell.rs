@@ -1172,7 +1172,7 @@ fn run_webos_inner(
         };
 
         if tv_ui.exit_requested {
-            pending_lifecycle_events.push(LifecycleEvent::Quit);
+            pending_lifecycle_events.push(LifecycleEvent::TerminateRequested);
         }
 
         // Process lifecycle transitions deterministically

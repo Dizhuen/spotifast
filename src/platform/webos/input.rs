@@ -189,7 +189,7 @@ impl TvAction {
         TvAction::Right,
         TvAction::Select,
         TvAction::Back,
-            TvAction::ExitApp,
+        TvAction::ExitApp,
     ];
 
     pub fn label_ru(self) -> &'static str {

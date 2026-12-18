@@ -649,12 +649,13 @@ impl AutoEqEngine {
         // Gentle 3-tap spatial smoothing [0.15, 0.70, 0.15] so adjacent bands stay smooth.
         let strength = f32::from(self.config.strength_pct) / 100.0;
         let max_db = MAX_CORRECTION_DB * strength;
-        for b in 0..10 {
+        for b in 0..10usize {
             let prev = raw_err[b.saturating_sub(1)];
             let curr = raw_err[b];
             let next = raw_err[(b + 1).min(9)];
             let smooth = 0.15 * prev + 0.70 * curr + 0.15 * next;
-            self.target_bands_db[b] = (smooth * CORRECTION_DAMPING * strength).clamp(-max_db, max_db);
+            self.target_bands_db[b] =
+                (smooth * CORRECTION_DAMPING * strength).clamp(-max_db, max_db);
         }
     }
 

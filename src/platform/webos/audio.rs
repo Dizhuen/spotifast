@@ -3156,8 +3156,7 @@ impl Sink for WebOsAudioSink {
         // 1. Live volume & sleep-fade changes affect BOTH tracks seamlessly during a 1–12 s fade.
         // 2. Pre-volume tail storage never clips in symmetric i16.
         // 3. Sleep peak ceiling applies cleanly to the combined mixed output.
-        self.auto_eq
-            .process_stereo_f32(&self.output.scratch_in_f32);
+        self.auto_eq.process_stereo_f32(&self.output.scratch_in_f32);
         let auto_active = self.auto_eq.is_active();
         let auto_preamp = self.auto_eq.live_preamp_db();
         let auto_bands = *self.auto_eq.live_bands_db();

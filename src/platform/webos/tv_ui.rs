@@ -1665,6 +1665,7 @@ impl TvUiState {
                             start_index: 0,
                             track: item,
                             is_liked_context: false,
+                            context_uri: None,
                             shuffle: false,
                             pick_random_first: false,
                         });
@@ -2375,6 +2376,7 @@ impl TvUiState {
                         start_index: 0,
                         track: tr,
                         is_liked_context: false,
+                        context_uri: None,
                         shuffle: false,
                         pick_random_first: false,
                     });
@@ -2404,6 +2406,7 @@ impl TvUiState {
                 start_index: idx,
                 track,
                 is_liked_context: is_liked,
+                context_uri: self.live.active_context_uri.clone(),
                 shuffle: self.shuffle,
                 pick_random_first: false,
             });
@@ -2439,6 +2442,7 @@ impl TvUiState {
                 start_index: 0,
                 track: first,
                 is_liked_context: is_liked,
+                context_uri: self.live.active_context_uri.clone(),
                 shuffle: true,
                 pick_random_first: true,
             });
@@ -4607,6 +4611,7 @@ impl TvUiState {
             start_index,
             track: tr,
             is_liked_context: false,
+            context_uri: None,
             shuffle: false,
             pick_random_first: false,
         });
@@ -6559,7 +6564,13 @@ fn render_track_context_menu_inner(
                 Color32::from_rgb(0x1E, 0x2A, 0x24),
             );
         }
-        paint_focus_ring(fg, row, CornerRadius::same(10), sel, ("track-menu-item", idx));
+        paint_focus_ring(
+            fg,
+            row,
+            CornerRadius::same(10),
+            sel,
+            ("track-menu-item", idx),
+        );
         let fg_col = if sel { Color32::WHITE } else { palette.text };
         let icon_rect = Rect::from_center_size(
             Pos2::new(row.left() + 22.0, row.center().y),
@@ -12216,7 +12227,8 @@ fn render_settings_eq_panel(ui: &mut egui::Ui, palette: &Palette, state: &TvUiSt
                 CornerRadius::same(4),
                 Color32::from_rgba_unmultiplied(0x38, 0xD9, 0xA9, 175),
             );
-            ui.painter().circle_filled(Pos2::new(cx, eff_y), 4.5, auto_cyan);
+            ui.painter()
+                .circle_filled(Pos2::new(cx, eff_y), 4.5, auto_cyan);
         }
         ui.painter().circle_filled(
             Pos2::new(cx, knob_y),
@@ -13569,10 +13581,16 @@ mod tests {
         assert!(s.settings_eq_focused);
         s.handle_action(TvAction::Right); // Auto-EQ Mode
         s.handle_action(TvAction::Select);
-        assert_eq!(s.auto_eq_config.mode, super::auto_eq::AutoEqMode::LockPerTrack);
+        assert_eq!(
+            s.auto_eq_config.mode,
+            super::auto_eq::AutoEqMode::LockPerTrack
+        );
         s.handle_action(TvAction::Right); // Auto-EQ Target
         s.handle_action(TvAction::Select);
-        assert_eq!(s.auto_eq_config.target, super::auto_eq::AutoEqTarget::Balanced);
+        assert_eq!(
+            s.auto_eq_config.target,
+            super::auto_eq::AutoEqTarget::Balanced
+        );
         s.handle_action(TvAction::Right); // Auto-EQ Strength
         s.handle_action(TvAction::Select);
         assert_eq!(s.auto_eq_config.strength_pct, 100);
