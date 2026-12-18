@@ -35,6 +35,11 @@ pub const LIB_ITEM_COUNT: usize = 8;
 /// Number of content cards in the 2x4 grid.
 pub const GRID_COUNT: usize = 8;
 pub const GRID_COLS: usize = 4;
+const SEARCH_TRACK_ROWS: usize = 8;
+const SEARCH_GRID_COLS: usize = 4;
+const SEARCH_GRID_ROWS: usize = 2;
+const SEARCH_CHIP_BASE: u8 = 11;
+const SEARCH_CHIP_COUNT: u8 = 5;
 
 /// Total focusable elements: 27 Browse (14 sidebar + 5 topbar + 8 grid) + 11 Player = 38.
 pub const TOTAL_FOCUS_ELEMENTS: usize = 38;
@@ -731,6 +736,7 @@ pub struct TvUiState {
     pub last_lyrics_uri: Option<String>,
     pub search_query: String,
     pub search_filter: u8,
+    pub search_scroll_offset: usize,
     pub search_kb_open: bool,
     pub search_kb_ru: bool,
     pub search_kb_row: usize,
@@ -898,6 +904,7 @@ impl Default for TvUiState {
             last_lyrics_uri: None,
             search_query: String::new(),
             search_filter: 0,
+            search_scroll_offset: 0,
             search_kb_open: false,
             search_kb_ru: false,
             search_kb_row: 0,
@@ -2791,9 +2798,27 @@ impl TvUiState {
                         return Some((tr.clone(), None, false));
                     }
                 }
-                TvPage::Search if self.search_filter == 0 || self.search_filter == 1 => {
-                    if let Some(tr) = self.live.search.tracks.get(slot_idx) {
+                TvPage::Search if self.search_filter == 0 => {
+                    if slot_idx == 0 {
+                        let q_lower = self.live.search.query.to_lowercase();
+                        let top_is_artist = self.live.search.artists.first().is_some_and(|a| {
+                            a.title.to_lowercase() == q_lower || self.live.search.tracks.is_empty()
+                        });
+                        if !top_is_artist && let Some(tr) = self.live.search.tracks.first() {
+                            return Some((tr.clone(), None, false));
+                        }
+                    } else if (1..=4).contains(&slot_idx)
+                        && let Some(tr) = self.live.search.tracks.get(slot_idx - 1)
+                    {
                         return Some((tr.clone(), None, false));
+                    }
+                }
+                TvPage::Search if self.search_filter == 1 => {
+                    if slot_idx < SEARCH_TRACK_ROWS {
+                        let abs_idx = self.search_scroll_offset.saturating_add(slot_idx);
+                        if let Some(tr) = self.live.search.tracks.get(abs_idx) {
+                            return Some((tr.clone(), None, false));
+                        }
                     }
                 }
                 _ => {}
@@ -3600,6 +3625,7 @@ impl TvUiState {
     fn submit_search_query(&mut self) {
         self.search_kb_open = false;
         self.page = TvPage::Search;
+        self.search_scroll_offset = 0;
         let q = self.search_query.trim().to_string();
         if !q.is_empty() && self.is_live_active() {
             self.pending_live_commands
@@ -3910,12 +3936,37 @@ impl TvUiState {
                         }
                     }
                     TvPage::Search => {
-                        if idx <= 1 {
+                        let active_chip =
+                            TvFocusId::GridCard(SEARCH_CHIP_BASE + self.search_filter.min(4));
+                        if (SEARCH_CHIP_BASE..SEARCH_CHIP_BASE + SEARCH_CHIP_COUNT).contains(&idx) {
                             self.focus = TvFocusId::TopSearch;
-                        } else if idx <= 4 {
-                            self.focus = TvFocusId::GridCard(idx - 1);
+                        } else if self.search_filter == 0 {
+                            if idx <= 1 {
+                                self.focus = active_chip;
+                            } else if idx <= 4 {
+                                self.focus = TvFocusId::GridCard(idx - 1);
+                            } else {
+                                self.focus = TvFocusId::GridCard(0);
+                            }
+                        } else if self.search_filter == 1 {
+                            if idx == 0 {
+                                if self.search_scroll_offset > 0 {
+                                    self.search_scroll_offset -= 1;
+                                } else {
+                                    self.focus = active_chip;
+                                }
+                            } else {
+                                self.focus = TvFocusId::GridCard(idx - 1);
+                            }
                         } else {
-                            self.focus = TvFocusId::GridCard(0);
+                            let cols = SEARCH_GRID_COLS as u8;
+                            if idx >= cols {
+                                self.focus = TvFocusId::GridCard(idx - cols);
+                            } else if self.search_scroll_offset > 0 {
+                                self.search_scroll_offset -= 1;
+                            } else {
+                                self.focus = active_chip;
+                            }
                         }
                     }
                     TvPage::Home => {
@@ -3996,6 +4047,8 @@ impl TvUiState {
                     self.focus =
                         if matches!(self.page, TvPage::Playlist | TvPage::Album | TvPage::Artist) {
                             TvFocusId::ActionPlay
+                        } else if self.page == TvPage::Search {
+                            TvFocusId::GridCard(SEARCH_CHIP_BASE + self.search_filter.min(4))
                         } else {
                             TvFocusId::GridCard(0)
                         };
@@ -4007,7 +4060,7 @@ impl TvUiState {
                     {
                         TvFocusId::ActionPlay
                     } else if self.page == TvPage::Search {
-                        TvFocusId::GridCard(0)
+                        TvFocusId::GridCard(SEARCH_CHIP_BASE + self.search_filter.min(4))
                     } else {
                         TvFocusId::GridCard(2)
                     };
@@ -4016,7 +4069,9 @@ impl TvUiState {
                     self.focus =
                         if matches!(self.page, TvPage::Playlist | TvPage::Album | TvPage::Artist) {
                             TvFocusId::ActionPlay
-                        } else if matches!(self.page, TvPage::Search | TvPage::Settings) {
+                        } else if self.page == TvPage::Search {
+                            TvFocusId::GridCard(SEARCH_CHIP_BASE + self.search_filter.min(4))
+                        } else if self.page == TvPage::Settings {
                             TvFocusId::GridCard(0)
                         } else {
                             TvFocusId::GridCard(3)
@@ -4099,12 +4154,50 @@ impl TvUiState {
                         }
                     }
                     TvPage::Search => {
-                        if idx == 0 {
-                            self.focus = TvFocusId::GridCard(5);
-                        } else if (1..4).contains(&idx) {
-                            self.focus = TvFocusId::GridCard(idx + 1);
-                        } else if idx == 4 {
-                            self.focus = TvFocusId::GridCard(5);
+                        if (SEARCH_CHIP_BASE..SEARCH_CHIP_BASE + SEARCH_CHIP_COUNT).contains(&idx) {
+                            self.focus = TvFocusId::GridCard(0);
+                        } else if self.search_filter == 0 {
+                            if idx == 0 {
+                                self.focus = TvFocusId::GridCard(5);
+                            } else if (1..4).contains(&idx) {
+                                self.focus = TvFocusId::GridCard(idx + 1);
+                            } else if idx == 4 {
+                                self.focus = TvFocusId::GridCard(5);
+                            }
+                        } else if self.search_filter == 1 {
+                            let total = self.live.search.tracks.len();
+                            let vis = total
+                                .saturating_sub(self.search_scroll_offset)
+                                .min(SEARCH_TRACK_ROWS);
+                            if (idx as usize) + 1 < vis {
+                                self.focus = TvFocusId::GridCard(idx + 1);
+                            } else if self.search_scroll_offset + SEARCH_TRACK_ROWS < total {
+                                self.search_scroll_offset += 1;
+                            }
+                        } else {
+                            let total = self.search_filtered_cards().len();
+                            let cols = SEARCH_GRID_COLS;
+                            let row = (idx as usize) / cols;
+                            let col = (idx as usize) % cols;
+                            if row == 0 {
+                                let next_abs = (self.search_scroll_offset + 1) * cols + col;
+                                if next_abs < total {
+                                    self.focus = TvFocusId::GridCard(idx + cols as u8);
+                                } else if (self.search_scroll_offset + 1) * cols < total {
+                                    let last_col =
+                                        total - (self.search_scroll_offset + 1) * cols - 1;
+                                    self.focus = TvFocusId::GridCard(cols as u8 + last_col as u8);
+                                }
+                            } else if (self.search_scroll_offset + SEARCH_GRID_ROWS) * cols < total
+                            {
+                                self.search_scroll_offset += 1;
+                                let cur_abs = (self.search_scroll_offset + 1) * cols + col;
+                                if cur_abs >= total {
+                                    let last_col =
+                                        total - (self.search_scroll_offset + 1) * cols - 1;
+                                    self.focus = TvFocusId::GridCard(cols as u8 + last_col as u8);
+                                }
+                            }
                         }
                     }
                     TvPage::Home => {
@@ -4196,14 +4289,37 @@ impl TvUiState {
                         }
                     }
                     TvPage::Search => {
-                        if idx == 0 {
-                            self.focus = TvFocusId::RailHome;
-                        } else if idx <= 4 {
-                            self.focus = TvFocusId::GridCard(0);
-                        } else if idx == 5 {
-                            self.focus = TvFocusId::RailLibItem(0);
+                        if (SEARCH_CHIP_BASE..SEARCH_CHIP_BASE + SEARCH_CHIP_COUNT).contains(&idx) {
+                            if idx > SEARCH_CHIP_BASE {
+                                self.focus = TvFocusId::GridCard(idx - 1);
+                            } else {
+                                self.focus = TvFocusId::RailHome;
+                            }
+                        } else if self.search_filter == 0 {
+                            if idx == 0 {
+                                self.focus = TvFocusId::RailHome;
+                            } else if idx <= 4 {
+                                self.focus = TvFocusId::GridCard(0);
+                            } else if idx == 5 {
+                                self.focus = TvFocusId::RailLibItem(0);
+                            } else {
+                                self.focus = TvFocusId::GridCard(idx - 1);
+                            }
+                        } else if self.search_filter == 1 {
+                            self.focus = if idx < 4 {
+                                TvFocusId::RailHome
+                            } else {
+                                TvFocusId::RailLibItem(0)
+                            };
                         } else {
-                            self.focus = TvFocusId::GridCard(idx - 1);
+                            let col = idx % SEARCH_GRID_COLS as u8;
+                            if col > 0 {
+                                self.focus = TvFocusId::GridCard(idx - 1);
+                            } else if idx < SEARCH_GRID_COLS as u8 {
+                                self.focus = TvFocusId::RailHome;
+                            } else {
+                                self.focus = TvFocusId::RailLibItem(0);
+                            }
                         }
                     }
                     TvPage::Home => {
@@ -4314,12 +4430,33 @@ impl TvUiState {
                         }
                     }
                     TvPage::Search => {
-                        if idx == 0 {
-                            self.focus = TvFocusId::GridCard(1);
-                        } else if (5..8).contains(&idx) {
-                            self.focus = TvFocusId::GridCard(idx + 1);
-                        } else {
+                        if (SEARCH_CHIP_BASE..SEARCH_CHIP_BASE + SEARCH_CHIP_COUNT).contains(&idx) {
+                            if idx + 1 < SEARCH_CHIP_BASE + SEARCH_CHIP_COUNT {
+                                self.focus = TvFocusId::GridCard(idx + 1);
+                            } else {
+                                self.focus = TvFocusId::TopPlayerDroplet;
+                            }
+                        } else if self.search_filter == 0 {
+                            if idx == 0 {
+                                self.focus = TvFocusId::GridCard(1);
+                            } else if (5..8).contains(&idx) {
+                                self.focus = TvFocusId::GridCard(idx + 1);
+                            } else {
+                                self.focus = TvFocusId::TopPlayerDroplet;
+                            }
+                        } else if self.search_filter == 1 {
                             self.focus = TvFocusId::TopPlayerDroplet;
+                        } else {
+                            let col = idx % SEARCH_GRID_COLS as u8;
+                            let next_abs =
+                                self.search_scroll_offset * SEARCH_GRID_COLS + (idx as usize) + 1;
+                            if col + 1 < SEARCH_GRID_COLS as u8
+                                && next_abs < self.search_filtered_cards().len()
+                            {
+                                self.focus = TvFocusId::GridCard(idx + 1);
+                            } else {
+                                self.focus = TvFocusId::TopPlayerDroplet;
+                            }
                         }
                     }
                     TvPage::Home => {
@@ -4448,6 +4585,11 @@ impl TvUiState {
                                 self.auth_action_pending = Some(TvAuthCommand::CancelSignIn);
                             }
                         }
+                    } else if self.page == TvPage::Search
+                        && (SEARCH_CHIP_BASE..SEARCH_CHIP_BASE + SEARCH_CHIP_COUNT).contains(&idx)
+                    {
+                        self.search_filter = idx - SEARCH_CHIP_BASE;
+                        self.search_scroll_offset = 0;
                     } else if self.is_live_active() {
                         match self.page {
                             TvPage::Home => {
@@ -4557,10 +4699,46 @@ impl TvUiState {
         }
     }
 
+    fn search_filtered_cards(&self) -> &[LiveCardItem] {
+        match self.search_filter {
+            2 => &self.live.search.artists,
+            3 => &self.live.search.albums,
+            4 => &self.live.search.playlists,
+            _ => &[],
+        }
+    }
+
     fn activate_search_result(&mut self, idx: u8) {
+        if (SEARCH_CHIP_BASE..SEARCH_CHIP_BASE + SEARCH_CHIP_COUNT).contains(&idx) {
+            self.search_filter = idx - SEARCH_CHIP_BASE;
+            self.search_scroll_offset = 0;
+            return;
+        }
         let search = Arc::clone(&self.live.search);
         if search.is_empty() {
             self.search_kb_open = true;
+            return;
+        }
+        if self.search_filter == 1 {
+            let t_idx = self.search_scroll_offset.saturating_add(idx as usize);
+            if let Some(tr) = search.tracks.get(t_idx).cloned() {
+                self.play_search_track(t_idx, &search.tracks, tr);
+            }
+            return;
+        }
+        if matches!(self.search_filter, 2..=4) {
+            let c_idx = self
+                .search_scroll_offset
+                .saturating_mul(SEARCH_GRID_COLS)
+                .saturating_add(idx as usize);
+            let list = match self.search_filter {
+                2 => &search.artists,
+                3 => &search.albums,
+                _ => &search.playlists,
+            };
+            if let Some(card) = list.get(c_idx) {
+                self.open_live_card(card);
+            }
             return;
         }
         let q_lower = search.query.to_lowercase();
@@ -8875,6 +9053,236 @@ fn search_kb_grid(ru: bool) -> [[&'static str; 7]; 4] {
     }
 }
 
+fn render_search_tracks_tab(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &TvUiState,
+    covers: &[TextureHandle],
+    search: &LiveSearchResults,
+    rect: Rect,
+    split_top: f32,
+) {
+    let total = search.tracks.len();
+    let header = if total == 0 {
+        "Треки".to_string()
+    } else {
+        let start = state.search_scroll_offset.min(total.saturating_sub(1)) + 1;
+        let end = (state.search_scroll_offset + SEARCH_TRACK_ROWS).min(total);
+        format!("Треки ({start}–{end} из {total})")
+    };
+    ui.painter().text(
+        Pos2::new(rect.left(), split_top),
+        Align2::LEFT_TOP,
+        header,
+        theme::bold(19.0),
+        palette.text,
+    );
+    if total == 0 {
+        ui.painter().text(
+            Pos2::new(rect.left(), split_top + 36.0),
+            Align2::LEFT_TOP,
+            "Треки по этому запросу не найдены.",
+            theme::regular(15.0),
+            palette.secondary,
+        );
+        return;
+    }
+    let row_h = 46.0;
+    let row_gap = 6.0;
+    for (slot, tr) in search
+        .tracks
+        .iter()
+        .skip(state.search_scroll_offset)
+        .take(SEARCH_TRACK_ROWS)
+        .enumerate()
+    {
+        let abs_idx = state.search_scroll_offset + slot;
+        let row_rect = Rect::from_min_size(
+            Pos2::new(
+                rect.left(),
+                split_top + 32.0 + slot as f32 * (row_h + row_gap),
+            ),
+            Vec2::new(rect.width(), row_h),
+        );
+        let focused = !state.player_open
+            && !state.search_kb_open
+            && state.focus == TvFocusId::GridCard(slot as u8);
+        if focused {
+            ui.painter()
+                .rect_filled(row_rect, CornerRadius::same(8), palette.surface);
+        }
+        paint_focus_ring(
+            ui.painter(),
+            row_rect,
+            CornerRadius::same(8),
+            focused,
+            ("search-tab-tr", slot),
+        );
+        ui.painter().text(
+            Pos2::new(row_rect.left() + 18.0, row_rect.center().y),
+            Align2::CENTER_CENTER,
+            format!("{}", abs_idx + 1),
+            theme::medium(13.0),
+            palette.secondary,
+        );
+        let art = Rect::from_min_size(
+            Pos2::new(row_rect.left() + 36.0, row_rect.center().y - 17.0),
+            Vec2::splat(34.0),
+        );
+        let tex_id = state.resolve_cover(tr.image_url.as_deref(), &covers[abs_idx % covers.len()]);
+        paint_tv_cover(ui, art, tex_id, 5.0);
+        ui.painter().text(
+            Pos2::new(art.right() + 12.0, row_rect.center().y - 8.5),
+            Align2::LEFT_CENTER,
+            truncate_chars(&tr.title, 44),
+            theme::semibold(14.0),
+            palette.text,
+        );
+        ui.painter().text(
+            Pos2::new(art.right() + 12.0, row_rect.center().y + 9.5),
+            Align2::LEFT_CENTER,
+            truncate_chars(&tr.artist, 40),
+            theme::medium(13.0),
+            palette.secondary,
+        );
+        if !tr.album.is_empty() {
+            ui.painter().text(
+                Pos2::new(row_rect.right() - 104.0, row_rect.center().y),
+                Align2::RIGHT_CENTER,
+                truncate_chars(&tr.album, 28),
+                theme::regular(13.0),
+                palette.secondary,
+            );
+        }
+        ui.painter().text(
+            Pos2::new(row_rect.right() - 16.0, row_rect.center().y),
+            Align2::RIGHT_CENTER,
+            tr.duration_label(),
+            theme::regular(13.0),
+            palette.secondary,
+        );
+    }
+}
+
+fn render_search_cards_tab(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &TvUiState,
+    covers: &[TextureHandle],
+    search: &LiveSearchResults,
+    rect: Rect,
+    split_top: f32,
+) {
+    let (title, empty_msg, items, is_round): (&str, &str, &[LiveCardItem], bool) =
+        match state.search_filter {
+            2 => (
+                "Исполнители",
+                "Исполнители по этому запросу не найдены.",
+                &search.artists,
+                true,
+            ),
+            3 => (
+                "Альбомы",
+                "Альбомы по этому запросу не найдены.",
+                &search.albums,
+                false,
+            ),
+            _ => (
+                "Плейлисты",
+                "Плейлисты по этому запросу не найдены.",
+                &search.playlists,
+                false,
+            ),
+        };
+    let total = items.len();
+    let max_vis = SEARCH_GRID_COLS * SEARCH_GRID_ROWS;
+    let skip = state.search_scroll_offset * SEARCH_GRID_COLS;
+    let header = if total == 0 {
+        title.to_string()
+    } else {
+        let start = skip.min(total.saturating_sub(1)) + 1;
+        let end = (skip + max_vis).min(total);
+        format!("{title} ({start}–{end} из {total})")
+    };
+    ui.painter().text(
+        Pos2::new(rect.left(), split_top),
+        Align2::LEFT_TOP,
+        header,
+        theme::bold(19.0),
+        palette.text,
+    );
+    if total == 0 {
+        ui.painter().text(
+            Pos2::new(rect.left(), split_top + 36.0),
+            Align2::LEFT_TOP,
+            empty_msg,
+            theme::regular(15.0),
+            palette.secondary,
+        );
+        return;
+    }
+    let gap = 16.0;
+    let card_w = (rect.width() - gap * (SEARCH_GRID_COLS as f32 - 1.0)) / SEARCH_GRID_COLS as f32;
+    let avail_h = (rect.bottom() - split_top - 34.0).max(220.0);
+    let card_h = ((avail_h - gap) / SEARCH_GRID_ROWS as f32).clamp(140.0, 220.0);
+    for (slot, item) in items.iter().skip(skip).take(max_vis).enumerate() {
+        let row = slot / SEARCH_GRID_COLS;
+        let col = slot % SEARCH_GRID_COLS;
+        let r = Rect::from_min_size(
+            Pos2::new(
+                rect.left() + col as f32 * (card_w + gap),
+                split_top + 32.0 + row as f32 * (card_h + gap),
+            ),
+            Vec2::new(card_w, card_h),
+        );
+        let focused = !state.player_open
+            && !state.search_kb_open
+            && state.focus == TvFocusId::GridCard(slot as u8);
+        ui.painter().rect_filled(
+            r,
+            CornerRadius::same(12),
+            if focused {
+                palette.surface_hover
+            } else {
+                palette.surface
+            },
+        );
+        paint_focus_ring(
+            ui.painter(),
+            r,
+            CornerRadius::same(12),
+            focused,
+            ("search-tab-card", slot),
+        );
+        let art_side = (card_h - 68.0).clamp(64.0, 118.0);
+        let art_rect = Rect::from_min_size(
+            Pos2::new(r.left() + 14.0, r.top() + 12.0),
+            Vec2::splat(art_side),
+        );
+        let tex_id = state.resolve_cover(item.image_url.as_deref(), &covers[slot % covers.len()]);
+        paint_tv_cover(
+            ui,
+            art_rect,
+            tex_id,
+            if is_round { art_side * 0.5 } else { 8.0 },
+        );
+        ui.painter().text(
+            Pos2::new(r.left() + 14.0, art_rect.bottom() + 10.0),
+            Align2::LEFT_TOP,
+            truncate_chars(&item.title, 22),
+            theme::semibold(14.0),
+            palette.text,
+        );
+        ui.painter().text(
+            Pos2::new(r.left() + 14.0, art_rect.bottom() + 30.0),
+            Align2::LEFT_TOP,
+            truncate_chars(&item.subtitle, 22),
+            theme::medium(12.5),
+            palette.secondary,
+        );
+    }
+}
+
 fn render_search_keyboard_overlay(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -9068,14 +9476,26 @@ fn render_page_search(
     {
         let r = Rect::from_min_size(Pos2::new(cx, rect.top()), Vec2::new(*w, 28.0));
         let selected = idx == state.search_filter as usize;
+        let chip_focused = !state.player_open
+            && !state.search_kb_open
+            && state.focus == TvFocusId::GridCard(SEARCH_CHIP_BASE + idx as u8);
         ui.painter().rect_filled(
             r,
             CornerRadius::same(14),
             if selected {
                 palette.text
+            } else if chip_focused {
+                palette.surface_hover
             } else {
                 palette.surface
             },
+        );
+        paint_focus_ring(
+            ui.painter(),
+            r,
+            CornerRadius::same(14),
+            chip_focused,
+            ("search-chip", idx),
         );
         ui.painter().text(
             r.center(),
@@ -9133,6 +9553,10 @@ fn render_page_search(
                 theme::semibold(17.0),
                 palette.text,
             );
+        } else if state.search_filter == 1 {
+            render_search_tracks_tab(ui, palette, state, covers, &search, rect, split_top);
+        } else if matches!(state.search_filter, 2..=4) {
+            render_search_cards_tab(ui, palette, state, covers, &search, rect, split_top);
         } else {
             // Left: Лучший результат (GridCard(0)); Right: Треки (GridCard(1..5))
             let top_w = 340.0;
@@ -9369,6 +9793,30 @@ fn render_page_search(
     }
 
     // Showcase fallback for CI visual E2E when not signed in.
+    if state.search_filter != 0 {
+        let split_top = rect.top() + 44.0;
+        let label = match state.search_filter {
+            1 => "Треки",
+            2 => "Исполнители",
+            3 => "Альбомы",
+            _ => "Плейлисты",
+        };
+        ui.painter().text(
+            Pos2::new(rect.left(), split_top),
+            Align2::LEFT_TOP,
+            label,
+            theme::bold(19.0),
+            palette.text,
+        );
+        ui.painter().text(
+            Pos2::new(rect.left(), split_top + 36.0),
+            Align2::LEFT_TOP,
+            "Войдите в аккаунт Spotify, чтобы фильтровать живые результаты поиска.",
+            theme::regular(15.0),
+            palette.secondary,
+        );
+        return;
+    }
     let split_top = rect.top() + 44.0;
     let top_w = 340.0;
     ui.painter().text(
@@ -13822,6 +14270,86 @@ mod tests {
             c,
             LiveCommand::Search { query } if query == "aа"
         )));
+    }
+
+    #[test]
+    fn search_filter_chips_navigate_switch_and_activate() {
+        let mut s = TvUiState::default();
+        s.live.signed_in = true;
+        s.page = TvPage::Search;
+        s.focus = TvFocusId::TopSearch;
+        let tracks: Vec<LiveTrackItem> = (0..10)
+            .map(|i| LiveTrackItem {
+                uri: format!("spotify:track:{i}"),
+                title: format!("Track {i}"),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration_ms: 180_000,
+                image_url: None,
+            })
+            .collect();
+        let artists: Vec<LiveCardItem> = (0..10)
+            .map(|i| LiveCardItem {
+                id: format!("a{i}"),
+                uri: format!("spotify:artist:a{i}"),
+                title: format!("Artist {i}"),
+                subtitle: "Исполнитель".into(),
+                image_url: None,
+                kind: LiveItemKind::Artist,
+            })
+            .collect();
+        s.live.search = Arc::new(LiveSearchResults {
+            query: "test".into(),
+            loading: false,
+            error: None,
+            tracks,
+            artists,
+            albums: Vec::new(),
+            playlists: Vec::new(),
+        });
+
+        // Down from TopSearch enters the active filter chip ("Все" = GridCard(11)).
+        s.handle_action(TvAction::Down);
+        assert_eq!(s.focus, TvFocusId::GridCard(SEARCH_CHIP_BASE));
+
+        // Right -> "Треки" (12), Select switches filter to 1.
+        s.handle_action(TvAction::Right);
+        assert_eq!(s.focus, TvFocusId::GridCard(SEARCH_CHIP_BASE + 1));
+        s.handle_action(TvAction::Select);
+        assert_eq!(s.search_filter, 1);
+        assert_eq!(s.search_scroll_offset, 0);
+
+        // Down enters tracks list and scrolls beyond row 7 into track 8.
+        s.handle_action(TvAction::Down);
+        assert_eq!(s.focus, TvFocusId::GridCard(0));
+        for _ in 0..8 {
+            s.handle_action(TvAction::Down);
+        }
+        assert_eq!(s.focus, TvFocusId::GridCard(7));
+        assert_eq!(s.search_scroll_offset, 1);
+        let menu_track = s.focused_track_for_menu().expect("track context menu");
+        assert_eq!(menu_track.0.uri, "spotify:track:8");
+
+        // Select plays track 8 (scroll_offset=1, slot=7).
+        s.handle_action(TvAction::Select);
+        assert!(
+            s.pending_live_commands
+                .iter()
+                .any(|c| matches!(c, LiveCommand::PlayTracks { start_index: 8, .. }))
+        );
+
+        // Switch to "Исполнители" (13), navigate Down to grid.
+        s.focus = TvFocusId::GridCard(SEARCH_CHIP_BASE + 2);
+        s.handle_action(TvAction::Select);
+        assert_eq!(s.search_filter, 2);
+        assert_eq!(s.search_scroll_offset, 0);
+        s.handle_action(TvAction::Down);
+        assert_eq!(s.focus, TvFocusId::GridCard(0));
+        s.handle_action(TvAction::Right);
+        assert_eq!(s.focus, TvFocusId::GridCard(1));
+        s.handle_action(TvAction::Down);
+        assert_eq!(s.focus, TvFocusId::GridCard(5));
+        assert_eq!(s.search_filtered_cards().len(), 10);
     }
 
     #[test]
