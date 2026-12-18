@@ -218,6 +218,28 @@ fn summarize_live_command(cmd: &LiveCommand) -> Option<String> {
         LiveCommand::OpenPlaylist { title, .. } => format!("OpenPlaylist(\"{title}\")"),
         LiveCommand::OpenAlbum { title, .. } => format!("OpenAlbum(\"{title}\")"),
         LiveCommand::OpenArtist { name, .. } => format!("OpenArtist(\"{name}\")"),
+        LiveCommand::OpenTrackRadio { track_title, .. } => {
+            format!("OpenTrackRadio(\"{track_title}\")")
+        }
+        LiveCommand::AddToQueue { track } => format!("AddToQueue(\"{}\")", track.title),
+        LiveCommand::AddTrackToPlaylist { playlist_title, .. } => {
+            format!("AddTrackToPlaylist(\"{playlist_title}\")")
+        }
+        LiveCommand::RemoveTrackFromPlaylist {
+            track_uri,
+            is_liked,
+            ..
+        } => {
+            format!("RemoveTrackFromPlaylist(liked={is_liked}, uri=\"{track_uri}\")")
+        }
+        LiveCommand::OpenTrackAlbum { fallback_album, .. } => {
+            format!("OpenTrackAlbum(\"{fallback_album}\")")
+        }
+        LiveCommand::OpenTrackArtist {
+            fallback_artist, ..
+        } => {
+            format!("OpenTrackArtist(\"{fallback_artist}\")")
+        }
         LiveCommand::LoadMoreLikedSongs => "LoadMoreLikedSongs".to_string(),
         LiveCommand::PlayTracks {
             uris,
@@ -644,6 +666,9 @@ fn run_webos_inner(
     let mut last_accepted_pointer_pos: Option<egui::Pos2> = None;
     let mut blue_key_down_since: Option<Instant> = None;
     let mut blue_long_press_fired = false;
+    let mut ok_key_down_since: Option<Instant> = None;
+    let mut ok_long_press_fired = false;
+    let mut ok_deferred_for_menu = false;
     let (auth_companion, live_bridge) = if std::env::var("SPOTIFAST_DISABLE_AUTH_SERVER").as_deref()
         == Ok("1")
     {
@@ -744,7 +769,12 @@ fn run_webos_inner(
 
         let now = Instant::now();
         let in_background = lifecycle.state() == LifecycleState::BackgroundPaused;
-        let wait_ms = pacer.compute_wait_timeout_ms(now, in_background);
+        let mut wait_ms = pacer.compute_wait_timeout_ms(now, in_background);
+        if (ok_key_down_since.is_some() && !ok_long_press_fired)
+            || (blue_key_down_since.is_some() && !blue_long_press_fired)
+        {
+            wait_ms = wait_ms.min(40);
+        }
 
         let got_event = if let Some(wait_fn) = window.sdl().wait_event_timeout {
             unsafe { wait_fn(&mut ev, wait_ms) != 0 }
@@ -832,8 +862,12 @@ fn run_webos_inner(
                         let pressed = unsafe { ev.r#type } == SDL_KEYDOWN;
                         let is_blue = key.scancode == SDL_SCANCODE_WEBOS_BLUE
                             || key.scancode == SDL_SCANCODE_WEBOS_BLUE_HW;
+                        let is_ok = key.scancode == SDL_SCANCODE_RETURN
+                            || key.scancode == SDL_SCANCODE_KP_ENTER;
                         let mut long_press = false;
                         let mut blue_dispatch = false;
+                        let mut ok_dispatch = false;
+                        let mut ok_handled_deferred = false;
                         if is_blue {
                             if pressed {
                                 if key.repeat == 0 {
@@ -856,6 +890,43 @@ fn run_webos_inner(
                                 }
                                 blue_key_down_since = None;
                                 blue_long_press_fired = false;
+                            }
+                        } else if is_ok {
+                            if pressed {
+                                if key.repeat == 0 {
+                                    if tv_ui.is_capturing_keymap()
+                                        || tv_ui.can_open_track_context_menu()
+                                    {
+                                        ok_key_down_since = Some(Instant::now());
+                                        ok_long_press_fired = false;
+                                        ok_deferred_for_menu = true;
+                                        ok_handled_deferred = true;
+                                    } else {
+                                        ok_deferred_for_menu = false;
+                                    }
+                                } else if ok_deferred_for_menu {
+                                    ok_handled_deferred = true;
+                                    if !ok_long_press_fired
+                                        && ok_key_down_since.is_some_and(|t| {
+                                            t.elapsed() >= Duration::from_millis(450)
+                                        })
+                                    {
+                                        ok_long_press_fired = true;
+                                        long_press = true;
+                                        ok_dispatch = true;
+                                    }
+                                }
+                            } else if ok_deferred_for_menu {
+                                ok_handled_deferred = true;
+                                let held_long = ok_key_down_since
+                                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(450));
+                                if !ok_long_press_fired {
+                                    long_press = held_long;
+                                    ok_dispatch = true;
+                                }
+                                ok_key_down_since = None;
+                                ok_long_press_fired = false;
+                                ok_deferred_for_menu = false;
                             }
                         }
                         let remote_key = RemoteKey::from_sdl(key.scancode, key.sym, long_press);
@@ -885,6 +956,8 @@ fn run_webos_inner(
                         if tv_ui.is_capturing_keymap() {
                             let should_capture = if is_blue {
                                 blue_dispatch
+                            } else if ok_handled_deferred {
+                                ok_dispatch
                             } else {
                                 pressed && key.repeat == 0
                             };
@@ -899,6 +972,15 @@ fn run_webos_inner(
                         } else if let Some(action) = mapped {
                             if is_blue {
                                 if blue_dispatch {
+                                    log_server::push_log(
+                                        "INFO",
+                                        &format!("[INPUT] {action:?} (page={:?})", tv_ui.page),
+                                    );
+                                    tv_ui.handle_action_with_repeat(action, false);
+                                    got_input_or_wake = true;
+                                }
+                            } else if ok_handled_deferred {
+                                if ok_dispatch {
                                     log_server::push_log(
                                         "INFO",
                                         &format!("[INPUT] {action:?} (page={:?})", tv_ui.page),
@@ -1059,6 +1141,25 @@ fn run_webos_inner(
                         got_input_or_wake = true;
                     }
                 }
+            }
+        }
+
+        // Timer-driven OK long-press firing (handles LG webOS remotes that do not emit key-repeat).
+        if ok_deferred_for_menu
+            && !ok_long_press_fired
+            && ok_key_down_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(450))
+        {
+            ok_long_press_fired = true;
+            if tv_ui.is_capturing_keymap() {
+                tv_ui.capture_keymap_button(RemoteKey::OkLong);
+                got_input_or_wake = true;
+            } else if let Some(action) = tv_ui.resolve_remote_key(RemoteKey::OkLong) {
+                log_server::push_log(
+                    "INFO",
+                    &format!("[INPUT] {action:?} (ok_long_timer, page={:?})", tv_ui.page),
+                );
+                tv_ui.handle_action_with_repeat(action, false);
+                got_input_or_wake = true;
             }
         }
 

@@ -546,6 +546,30 @@ fn bench_search_heavy_kb() -> ScenarioMetrics {
     })
 }
 
+fn bench_h5_track_switch_and_menu() -> ScenarioMetrics {
+    let mut state = make_base_ui_state();
+    state.player_open = true;
+    state.player_sheet_progress = 1.0;
+    state.target_progress = 1.0;
+    state.focus = TvFocusId::PlayerPlayPause;
+    run_ui_scenario("H5_track_switch_menu", state, |frame, st| {
+        if let Some(ref mut np) = st.live.now_playing {
+            np.position_ms = ((frame as u32) * 500) % np.duration_ms.max(1);
+            if frame % 8 == 0 {
+                np.uri = Some(format!("spotify:track:bench{:06}", frame % 20));
+                np.title = format!("Switched Track #{frame}");
+            }
+        }
+        if frame == 10 {
+            st.handle_action(TvAction::ContextMenu);
+        } else if frame > 10 && frame < 18 {
+            st.handle_action(TvAction::Down);
+        } else if frame == 18 {
+            st.handle_action(TvAction::Back);
+        }
+    })
+}
+
 #[test]
 fn baseline_all_scenarios() {
     let results = [
@@ -558,6 +582,7 @@ fn baseline_all_scenarios() {
         bench_c_fullscreen_lyrics_120(),
         bench_d_milkdrop_visualizer_heavy(),
         bench_e_screen_switching(),
+        bench_h5_track_switch_and_menu(),
         bench_f_audio_dsp_1sec(),
         bench_g_gles_u32_downcast_60_draws(),
     ];

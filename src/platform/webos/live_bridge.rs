@@ -276,6 +276,33 @@ pub enum LiveCommand {
         name: String,
         image_url: Option<String>,
     },
+    OpenTrackRadio {
+        track_uri: String,
+        track_title: String,
+        artist: String,
+        image_url: Option<String>,
+    },
+    AddToQueue {
+        track: LiveTrackItem,
+    },
+    AddTrackToPlaylist {
+        playlist_id: String,
+        playlist_title: String,
+        track_uri: String,
+    },
+    RemoveTrackFromPlaylist {
+        playlist_id: Option<String>,
+        track_uri: String,
+        is_liked: bool,
+    },
+    OpenTrackAlbum {
+        track_uri: String,
+        fallback_album: String,
+    },
+    OpenTrackArtist {
+        track_uri: String,
+        fallback_artist: String,
+    },
     LoadMoreLikedSongs,
     PlayTracks {
         uris: Vec<String>,
@@ -1825,6 +1852,9 @@ fn run_live_worker(
     let mut last_published_shuffle: bool = playback_settings.shuffle;
     let mut shuffle_wanted: bool = playback_settings.shuffle;
     let mut shuffle_set_at: Option<Instant> = None;
+    let mut last_published_repeat: RepeatMode = playback_settings.repeat_enum();
+    let mut repeat_wanted: RepeatMode = playback_settings.repeat_enum();
+    let mut repeat_set_at: Option<Instant> = None;
     let mut queue_shuffle_pending: Option<QueueShufflePending> = None;
     let mut playback_is_liked_context: bool = false;
     let mut pending_session_restore: Option<PersistedPlaybackSession> = None;
@@ -2038,9 +2068,11 @@ fn run_live_worker(
                     // via `spirc.watch_queue_list()` (covering both shuffle=true and false).
                     let apply_set_queue = queue_updated;
                     let new_uri_for_like = resolved_new_track.as_ref().map(|t| t.uri.clone());
+                    let eng_repeat = st.repeat_mode();
                     let state_changed = st.playing != last_published_playing
                         || (st.duration_ms > 0 && st.duration_ms != last_published_duration_ms)
                         || st.shuffle != last_published_shuffle
+                        || eng_repeat != last_published_repeat
                         || last_published_pos_ms == u32::MAX
                         || (i64::from(pos) - i64::from(last_published_pos_ms)).abs() >= 450;
                     let allow_state_update = state_changed
@@ -2054,10 +2086,15 @@ fn run_live_worker(
                         if st.duration_ms > 0 {
                             last_published_duration_ms = st.duration_ms;
                         }
-                        // Exact original Spotifast `shuffle_set_at` echo guard: ignore engine
-                        // echoes right after a local toggle, then accept remote Connect changes.
+                        // Authoritative echo guard for shuffle & repeat:
+                        // - Ignore stale engine defaults while paused/booting or within the hold window.
+                        // - Only adopt an external Spotify Connect change once actively playing after hold.
                         let effective_shuffle = if st.shuffle != shuffle_wanted {
-                            if shuffle_set_at.is_some_and(|at| at.elapsed() < QUEUE_PLAYBACK_HOLD) {
+                            if !engine.has_live_player()
+                                || !st.playing
+                                || shuffle_set_at
+                                    .is_some_and(|at| at.elapsed() < QUEUE_PLAYBACK_HOLD)
+                            {
                                 shuffle_wanted
                             } else {
                                 shuffle_wanted = st.shuffle;
@@ -2067,9 +2104,33 @@ fn run_live_worker(
                             shuffle_set_at = None;
                             st.shuffle
                         };
+                        let effective_repeat = if eng_repeat != repeat_wanted {
+                            if !engine.has_live_player()
+                                || !st.playing
+                                || repeat_set_at
+                                    .is_some_and(|at| at.elapsed() < QUEUE_PLAYBACK_HOLD)
+                            {
+                                repeat_wanted
+                            } else {
+                                repeat_wanted = eng_repeat;
+                                eng_repeat
+                            }
+                        } else {
+                            repeat_set_at = None;
+                            eng_repeat
+                        };
                         last_published_shuffle = effective_shuffle;
+                        last_published_repeat = effective_repeat;
+                        let mut prefs_dirty = false;
                         if playback_settings.shuffle != effective_shuffle {
                             playback_settings.shuffle = effective_shuffle;
+                            prefs_dirty = true;
+                        }
+                        if playback_settings.repeat_enum() != effective_repeat {
+                            playback_settings.set_repeat_enum(effective_repeat);
+                            prefs_dirty = true;
+                        }
+                        if prefs_dirty {
                             let dir_bg = eq_config_dir.clone();
                             let prefs_bg = playback_settings;
                             rt.spawn_blocking(move || {
@@ -2258,6 +2319,9 @@ fn run_live_worker(
                             if s.shuffle != effective_shuffle {
                                 s.shuffle = effective_shuffle;
                             }
+                            if s.repeat_mode != effective_repeat {
+                                s.repeat_mode = effective_repeat;
+                            }
                             if let Some(tr) = resolved_new_track {
                                 // Only search by URI when we did not just install the
                                 // authoritative `cur_idx = queue_prev_uris.len()` snapshot,
@@ -2346,11 +2410,7 @@ fn run_live_worker(
                     // Uses PlaybackCommand::CrossfadeNext / CrossfadeRepeatRestart so SinkBridge
                     // preserves the live 1000 ms ring cushion and captured outgoing tail.
                     let cf_ms = super::audio::crossfade_ms();
-                    let effective_repeat = if st.repeat_mode() != RepeatMode::Off {
-                        st.repeat_mode()
-                    } else {
-                        playback_settings.repeat_enum()
-                    };
+                    let effective_repeat = repeat_wanted;
 
                     // Clear leaked capture state immediately if Track A transitioned naturally
                     // to Track B before our 20 ms poll observed tail_ready.
@@ -3495,6 +3555,7 @@ fn run_live_worker(
                 if let Some(ref mut engine) = local_engine
                     && engine.has_live_player()
                 {
+                    let _ = engine.execute_command(PlaybackCommand::SetRepeat(repeat_wanted));
                     let cmd = if let Some(ref ctx_uri) = collection_ctx
                         && engine.has_spirc()
                     {
@@ -4289,11 +4350,13 @@ fn run_live_worker(
                     }
                 };
                 playback_settings.shuffle = enabled;
-                if let Some(ref mut engine) = local_engine
-                    && engine.has_live_player()
-                {
+                last_published_shuffle = enabled;
+                if let Some(ref mut engine) = local_engine {
                     let _ = engine.execute_command(PlaybackCommand::SetShuffle(enabled));
-                } else if let Ok(token) = (auth.fresh_web_token)() {
+                }
+                if !local_engine.as_ref().is_some_and(|e| e.has_live_player())
+                    && let Ok(token) = (auth.fresh_web_token)()
+                {
                     let _ = rt.block_on(
                         transport.put_empty(&token, &format!("/me/player/shuffle?state={enabled}")),
                     );
@@ -4316,9 +4379,25 @@ fn run_live_worker(
                 });
             }
             LiveCommand::SetRepeat(mode) => {
+                repeat_wanted = mode;
+                repeat_set_at = Some(Instant::now());
+                last_published_repeat = mode;
                 playback_settings.set_repeat_enum(mode);
                 if let Some(ref mut engine) = local_engine {
                     let _ = engine.execute_command(PlaybackCommand::SetRepeat(mode));
+                }
+                if !local_engine.as_ref().is_some_and(|e| e.has_live_player())
+                    && let Ok(token) = (auth.fresh_web_token)()
+                {
+                    let state_str = match mode {
+                        RepeatMode::Off => "off",
+                        RepeatMode::Context => "context",
+                        RepeatMode::Track => "track",
+                    };
+                    let _ = rt.block_on(
+                        transport
+                            .put_empty(&token, &format!("/me/player/repeat?state={state_str}")),
+                    );
                 }
                 update_snapshot(&snapshot, &on_change, |s| {
                     s.repeat_mode = mode;
@@ -4446,6 +4525,461 @@ fn run_live_worker(
                         });
                     }
                 }
+            }
+            LiveCommand::OpenTrackRadio {
+                track_uri,
+                track_title,
+                artist,
+                image_url,
+            } => {
+                let load_gen = context_load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let Some(station_uri) = station_uri_for_track(&track_uri) else {
+                    update_snapshot(&snapshot, &on_change, |s| {
+                        s.active_list_title = format!("Радио: {track_title}");
+                        s.active_list_subtitle =
+                            "Радио недоступно для локального трека".to_string();
+                        s.loading = false;
+                    });
+                    continue;
+                };
+                update_snapshot(&snapshot, &on_change, |s| {
+                    s.active_context_kind = Some(LiveItemKind::Playlist);
+                    s.active_context_id = None;
+                    s.active_context_uri = Some(station_uri.clone());
+                    s.active_context_image_url = image_url.clone();
+                    s.active_context_saved = false;
+                    s.active_list_title = format!("Радио: {track_title}");
+                    s.active_list_subtitle = format!("По треку · {artist} • Загрузка...");
+                    s.active_tracks = Arc::new(Vec::new());
+                    s.loading = true;
+                });
+                if local_engine.is_none()
+                    && let Some(creds) = (auth.playback_credentials)()
+                {
+                    let initial_eq = snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .eq_settings
+                        .clone();
+                    local_engine = rt.block_on(try_start_local_engine(
+                        creds,
+                        &cache_dir,
+                        initial_eq,
+                        playback_settings.audio_cache_quota_mb,
+                        Arc::clone(&audio_cache_manager),
+                        on_change.clone(),
+                        &auth.on_playback_connected,
+                    ));
+                    if let Some(ref mut eng) = local_engine {
+                        let _ = eng.execute_command(PlaybackCommand::SetRepeat(repeat_wanted));
+                        let _ = eng.execute_command(PlaybackCommand::SetShuffle(shuffle_wanted));
+                    }
+                }
+                let session_owned = local_engine.as_ref().and_then(|e| e.session()).cloned();
+                let snap_c = Arc::clone(&snapshot);
+                let cb_c = on_change.clone();
+                let gen_c = Arc::clone(&context_load_gen);
+                let title_c = track_title;
+                let artist_c = artist;
+                let img_c = image_url;
+                rt.spawn(async move {
+                    let Some(sess) = session_owned else {
+                        if gen_c.load(Ordering::Acquire) == load_gen {
+                            update_snapshot(&snap_c, &cb_c, |s| {
+                                s.active_list_subtitle =
+                                    "Войдите в Playback для запуска радио по треку".to_string();
+                                s.loading = false;
+                            });
+                        }
+                        return;
+                    };
+                    match fetch_track_radio_via_session(&sess, &station_uri).await {
+                        Ok(tracks) => {
+                            let n = tracks.len();
+                            let cover =
+                                img_c.or_else(|| tracks.first().and_then(|t| t.image_url.clone()));
+                            let tracks_arc = Arc::new(tracks);
+                            if gen_c.load(Ordering::Acquire) == load_gen {
+                                update_snapshot(&snap_c, &cb_c, |s| {
+                                    s.active_list_title = format!("Радио: {title_c}");
+                                    s.active_list_subtitle =
+                                        format!("По треку · {artist_c} • {n} треков");
+                                    s.active_context_image_url = cover;
+                                    s.active_tracks = tracks_arc;
+                                    s.loading = false;
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            if gen_c.load(Ordering::Acquire) == load_gen {
+                                update_snapshot(&snap_c, &cb_c, |s| {
+                                    s.active_list_subtitle = format!("Ошибка радио: {e}");
+                                    s.loading = false;
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+            LiveCommand::AddToQueue { track } => {
+                let mut queued = false;
+                if let Some(ref mut engine) = local_engine
+                    && engine.has_live_player()
+                    && engine
+                        .execute_command(PlaybackCommand::AddToQueue(track.uri.clone()))
+                        .is_ok()
+                {
+                    queued = true;
+                }
+                if !queued && let Ok(token) = (auth.fresh_web_token)() {
+                    let path = format!("/me/player/queue?uri={}", urlencoding::encode(&track.uri));
+                    if rt.block_on(transport.post_empty(&token, &path)).is_ok() {
+                        queued = true;
+                    }
+                }
+                if queued {
+                    update_snapshot(&snapshot, &on_change, |s| {
+                        let insert_at = (s.queue_index + 1).min(s.queue_tracks.len());
+                        Arc::make_mut(&mut s.queue_tracks).insert(insert_at, track);
+                    });
+                }
+            }
+            LiveCommand::AddTrackToPlaylist {
+                playlist_id,
+                playlist_title,
+                track_uri,
+            } => {
+                if let Ok(token) = (auth.fresh_web_token)() {
+                    let url = format!("{SPOTIFY_API_BASE}/playlists/{playlist_id}/tracks");
+                    let body = serde_json::json!({ "uris": [track_uri] });
+                    let http_c = http.clone();
+                    let pl_id_c = playlist_id.clone();
+                    let cache_c = Arc::clone(&tracklist_cache);
+                    rt.spawn(async move {
+                        let resp = http_c
+                            .post(&url)
+                            .bearer_auth(&token)
+                            .json(&body)
+                            .send()
+                            .await;
+                        match resp {
+                            Ok(r) if r.status().is_success() => {
+                                cache_c
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .invalidate(&format!("playlist:{pl_id_c}"));
+                                log_server::push_log(
+                                    "INFO",
+                                    &format!(
+                                        "[PLAYLIST] Added track to {playlist_title} ({pl_id_c})"
+                                    ),
+                                );
+                            }
+                            Ok(r) => {
+                                log_server::push_log(
+                                    "WARN",
+                                    &format!(
+                                        "[PLAYLIST] Add track failed HTTP {} for {pl_id_c}",
+                                        r.status()
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                log_server::push_log(
+                                    "WARN",
+                                    &format!("[PLAYLIST] Add track network error: {e}"),
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+            LiveCommand::RemoveTrackFromPlaylist {
+                playlist_id,
+                track_uri,
+                is_liked,
+            } => {
+                if is_liked {
+                    if let Ok(token) = (auth.fresh_web_token)() {
+                        let path = format!("/me/library?uris={}", urlencoding::encode(&track_uri));
+                        if rt.block_on(transport.delete_empty(&token, &path)).is_ok() {
+                            update_snapshot(&snapshot, &on_change, |s| {
+                                Arc::make_mut(&mut s.liked_uris).remove(&track_uri);
+                                Arc::make_mut(&mut s.saved_tracks).retain(|t| t.uri != track_uri);
+                                s.saved_tracks_total = s.saved_tracks_total.saturating_sub(1);
+                                if s.active_context_kind == Some(LiveItemKind::LikedSongs) {
+                                    s.active_tracks = Arc::clone(&s.saved_tracks);
+                                    s.active_list_subtitle = format!(
+                                        "Ваша медиатека • {} треков",
+                                        s.saved_tracks_total.max(s.saved_tracks.len())
+                                    );
+                                }
+                            });
+                        }
+                    }
+                } else if let Some(pl_id) = playlist_id
+                    && let Ok(token) = (auth.fresh_web_token)()
+                {
+                    let url = format!("{SPOTIFY_API_BASE}/playlists/{pl_id}/tracks");
+                    let body = serde_json::json!({ "tracks": [{ "uri": track_uri }] });
+                    let http_c = http.clone();
+                    let snap_c = Arc::clone(&snapshot);
+                    let cb_c = on_change.clone();
+                    let cache_c = Arc::clone(&tracklist_cache);
+                    rt.spawn(async move {
+                        let resp = http_c
+                            .delete(&url)
+                            .bearer_auth(&token)
+                            .json(&body)
+                            .send()
+                            .await;
+                        if let Ok(r) = resp
+                            && r.status().is_success()
+                        {
+                            cache_c
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .invalidate(&format!("playlist:{pl_id}"));
+                            update_snapshot(&snap_c, &cb_c, |s| {
+                                if s.active_context_id.as_deref() == Some(pl_id.as_str()) {
+                                    Arc::make_mut(&mut s.active_tracks)
+                                        .retain(|t| t.uri != track_uri);
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            LiveCommand::OpenTrackAlbum {
+                track_uri,
+                fallback_album,
+            } => {
+                let load_gen = context_load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                update_snapshot(&snapshot, &on_change, |s| {
+                    s.active_context_kind = Some(LiveItemKind::Album);
+                    s.active_list_title = if fallback_album.is_empty() {
+                        "Альбом".to_string()
+                    } else {
+                        fallback_album.clone()
+                    };
+                    s.active_list_subtitle = "Загрузка альбома...".to_string();
+                    s.active_tracks = Arc::new(Vec::new());
+                    s.loading = true;
+                });
+                let session_owned = local_engine.as_ref().and_then(|e| e.session()).cloned();
+                let auth_fn = Arc::clone(&auth.fresh_web_token);
+                let http_c = http.clone();
+                let snap_c = Arc::clone(&snapshot);
+                let cb_c = on_change.clone();
+                let cache_c = Arc::clone(&tracklist_cache);
+                let gen_c = Arc::clone(&context_load_gen);
+                rt.spawn(async move {
+                    let mut album_info: Option<(String, String, String, Option<String>)> = None;
+                    if let Some(ref sess) = session_owned
+                        && let Ok(parsed) = SpotifyUri::from_uri(&track_uri)
+                        && let Ok(tr) =
+                            <librespot_metadata::Track as librespot_metadata::Metadata>::get(
+                                sess, &parsed,
+                            )
+                            .await
+                    {
+                        let alb_uri = tr.album.id.to_uri();
+                        if let Some(alb_id) = alb_uri.strip_prefix("spotify:album:") {
+                            let img = tr
+                                .album
+                                .covers
+                                .0
+                                .first()
+                                .map(|c| format!("https://i.scdn.co/image/{}", c.id));
+                            album_info =
+                                Some((alb_id.to_string(), alb_uri, tr.album.name.clone(), img));
+                        }
+                    }
+                    if album_info.is_none()
+                        && let Some(tid) = track_uri.strip_prefix("spotify:track:")
+                        && let Ok(token) = (auth_fn)()
+                    {
+                        let mut bg_t = QuotaTransport::new(http_c.clone());
+                        if let Ok(v) = bg_t.get_json(&token, &format!("/tracks/{tid}")).await
+                            && let Some(alb) = v.get("album")
+                            && let Some(id) = alb.get("id").and_then(Value::as_str)
+                        {
+                            let uri = alb
+                                .get("uri")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("spotify:album:{id}"));
+                            let name = alb
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&fallback_album)
+                                .to_string();
+                            let img = alb
+                                .pointer("/images/0/url")
+                                .and_then(Value::as_str)
+                                .and_then(normalize_spotify_image_url);
+                            album_info = Some((id.to_string(), uri, name, img));
+                        }
+                    }
+                    let Some((alb_id, alb_uri, alb_name, alb_img)) = album_info else {
+                        if gen_c.load(Ordering::Acquire) == load_gen {
+                            update_snapshot(&snap_c, &cb_c, |s| {
+                                s.active_list_subtitle = "Не удалось открыть альбом".to_string();
+                                s.loading = false;
+                            });
+                        }
+                        return;
+                    };
+                    let res = match (auth_fn)() {
+                        Ok(token) => {
+                            let mut bg_t = QuotaTransport::new(http_c);
+                            fetch_album_tracks(
+                                &mut bg_t,
+                                &token,
+                                &alb_id,
+                                &alb_name,
+                                alb_img.as_deref(),
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if gen_c.load(Ordering::Acquire) == load_gen {
+                        match res {
+                            Ok(list) => {
+                                let n = list.len();
+                                let list = Arc::new(list);
+                                cache_c
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(format!("album:{alb_id}"), Arc::clone(&list));
+                                update_snapshot(&snap_c, &cb_c, |s| {
+                                    s.active_context_kind = Some(LiveItemKind::Album);
+                                    s.active_context_id = Some(alb_id);
+                                    s.active_context_uri = Some(alb_uri);
+                                    s.active_context_image_url = alb_img;
+                                    s.active_list_title = alb_name;
+                                    s.active_list_subtitle = format!("Альбом • {n} треков");
+                                    s.active_tracks = list;
+                                    s.loading = false;
+                                });
+                            }
+                            Err(e) => {
+                                update_snapshot(&snap_c, &cb_c, |s| {
+                                    s.active_list_subtitle = format!("Ошибка альбома: {e}");
+                                    s.loading = false;
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+            LiveCommand::OpenTrackArtist {
+                track_uri,
+                fallback_artist,
+            } => {
+                let load_gen = context_load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                update_snapshot(&snapshot, &on_change, |s| {
+                    s.active_context_kind = Some(LiveItemKind::Artist);
+                    s.active_list_title = if fallback_artist.is_empty() {
+                        "Исполнитель".to_string()
+                    } else {
+                        fallback_artist.clone()
+                    };
+                    s.active_list_subtitle = "Загрузка исполнителя...".to_string();
+                    s.active_tracks = Arc::new(Vec::new());
+                    s.loading = true;
+                });
+                let session_owned = local_engine.as_ref().and_then(|e| e.session()).cloned();
+                let auth_fn = Arc::clone(&auth.fresh_web_token);
+                let http_c = http.clone();
+                let snap_c = Arc::clone(&snapshot);
+                let cb_c = on_change.clone();
+                let gen_c = Arc::clone(&context_load_gen);
+                rt.spawn(async move {
+                    let mut artist_info: Option<(String, String, String)> = None;
+                    if let Some(ref sess) = session_owned
+                        && let Ok(parsed) = SpotifyUri::from_uri(&track_uri)
+                        && let Ok(tr) =
+                            <librespot_metadata::Track as librespot_metadata::Metadata>::get(
+                                sess, &parsed,
+                            )
+                            .await
+                        && let Some(first_a) = tr.artists.0.first()
+                    {
+                        let a_uri = first_a.id.to_uri();
+                        if let Some(a_id) = a_uri.strip_prefix("spotify:artist:") {
+                            artist_info = Some((a_id.to_string(), a_uri, first_a.name.clone()));
+                        }
+                    }
+                    if artist_info.is_none()
+                        && let Some(tid) = track_uri.strip_prefix("spotify:track:")
+                        && let Ok(token) = (auth_fn)()
+                    {
+                        let mut bg_t = QuotaTransport::new(http_c.clone());
+                        if let Ok(v) = bg_t.get_json(&token, &format!("/tracks/{tid}")).await
+                            && let Some(a) = v.pointer("/artists/0")
+                            && let Some(id) = a.get("id").and_then(Value::as_str)
+                        {
+                            let uri = a
+                                .get("uri")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("spotify:artist:{id}"));
+                            let name = a
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&fallback_artist)
+                                .to_string();
+                            artist_info = Some((id.to_string(), uri, name));
+                        }
+                    }
+                    let Some((a_id, a_uri, a_name)) = artist_info else {
+                        if gen_c.load(Ordering::Acquire) == load_gen {
+                            update_snapshot(&snap_c, &cb_c, |s| {
+                                s.active_list_subtitle =
+                                    "Не удалось открыть исполнителя".to_string();
+                                s.loading = false;
+                            });
+                        }
+                        return;
+                    };
+                    let mut bg_t = QuotaTransport::new(http_c);
+                    let tok = (auth_fn)().ok();
+                    let top_tracks = fetch_artist_top_tracks_with_fallback(
+                        session_owned.as_ref(),
+                        &mut bg_t,
+                        tok.as_deref(),
+                        &a_id,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    let disc = if let Some(ref sess) = session_owned {
+                        fetch_artist_discography_via_session(sess, &a_id)
+                            .await
+                            .unwrap_or_default()
+                    } else if let Some(ref t) = tok {
+                        fetch_artist_discography_web_api(&mut bg_t, t, &a_id)
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if gen_c.load(Ordering::Acquire) == load_gen {
+                        let n = top_tracks.len();
+                        update_snapshot(&snap_c, &cb_c, |s| {
+                            s.active_context_kind = Some(LiveItemKind::Artist);
+                            s.active_context_id = Some(a_id.clone());
+                            s.active_context_uri = Some(a_uri);
+                            s.active_context_saved = s.artists.iter().any(|a| a.id == a_id);
+                            s.active_list_title = a_name;
+                            s.active_list_subtitle = format!("Исполнитель • {n} топ-треков");
+                            s.active_tracks = Arc::new(top_tracks);
+                            s.active_artist_albums = Arc::new(disc);
+                            s.loading = false;
+                        });
+                    }
+                });
             }
             LiveCommand::FetchLyrics {
                 uri,
@@ -5047,10 +5581,7 @@ async fn refresh_core_catalog(
             for page in 0..20usize {
                 match t_playlists.get_json(token, &next_path).await {
                     Ok(v) => {
-                        let raw_len = v
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .map_or(0, Vec::len);
+                        let raw_len = v.get("items").and_then(Value::as_array).map_or(0, Vec::len);
                         all_pages.extend(parse_playlists(&v));
                         let next_url = v.get("next").and_then(Value::as_str);
                         if raw_len == 0 || next_url.is_none() {
@@ -6532,10 +7063,9 @@ async fn sync_home_shelves_from_session(
                     let desc = data
                         .get("description")
                         .and_then(Value::as_str)
-                        .map(str::trim)
+                        .map(strip_html_description)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or(fallback_sub)
-                        .to_string();
+                        .unwrap_or_else(|| fallback_sub.to_string());
                     let img = data
                         .pointer("/images/items/0/sources/0/url")
                         .and_then(Value::as_str)
@@ -6796,6 +7326,143 @@ fn parse_new_releases_web(val: &Value) -> Vec<LiveCardItem> {
     out
 }
 
+/// Strips HTML tags (such as `<a href=spotify:playlist:...>Text</a>`) and decodes
+/// common HTML entities in Spotify playlist descriptions, matching desktop `util::strip_html`.
+pub(crate) fn strip_html_description(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut inside_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => inside_tag = true,
+            '>' => inside_tag = false,
+            _ if !inside_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#x2F;", "/")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Converts `spotify:track:<id>` into `spotify:station:track:<id>` (desktop `util::station_for`).
+pub(crate) fn station_uri_for_track(track_uri: &str) -> Option<String> {
+    let id = track_uri.strip_prefix("spotify:track:")?;
+    if id.is_empty() {
+        return None;
+    }
+    Some(format!("spotify:station:track:{id}"))
+}
+
+/// Exact copy of desktop `session_reads::seed_first`: places the seed track URI
+/// first exactly once, followed by the rest of Spotify's station tracks in order.
+pub(crate) fn seed_first_uris(station: &str, uris: Vec<SpotifyUri>) -> Vec<SpotifyUri> {
+    let seed = station
+        .strip_prefix("spotify:station:track:")
+        .filter(|id| !id.is_empty())
+        .and_then(|id| SpotifyUri::from_uri(&format!("spotify:track:{id}")).ok());
+    let Some(seed) = seed else {
+        return uris;
+    };
+    let seed_uri = seed.to_uri();
+    let mut ordered = Vec::with_capacity(uris.len() + 1);
+    ordered.push(seed);
+    ordered.extend(uris.into_iter().filter(|u| u.to_uri() != seed_uri));
+    ordered
+}
+
+/// Exact copy of desktop `session_reads::station` using `spclient().get_context(station)`
+/// + unique track URI/GID extraction + `seed_first` + concurrent session metadata resolution.
+async fn fetch_track_radio_via_session(
+    session: &Session,
+    station: &str,
+) -> Result<Vec<LiveTrackItem>, String> {
+    use librespot_core::SpotifyId;
+    use librespot_metadata::{Metadata as _, Track};
+    use std::collections::BTreeSet;
+
+    let context = session
+        .spclient()
+        .get_context(station)
+        .await
+        .map_err(|e| format!("get_context({station}) failed: {e}"))?;
+
+    let mut seen = BTreeSet::new();
+    let raw_uris: Vec<SpotifyUri> = context
+        .pages
+        .iter()
+        .flat_map(|page| &page.tracks)
+        .filter_map(
+            |track| match track.uri.as_deref().filter(|uri| !uri.is_empty()) {
+                Some(uri) => SpotifyUri::from_uri(uri).ok(),
+                None => SpotifyId::from_raw(track.gid.as_deref()?)
+                    .ok()
+                    .map(|id| SpotifyUri::Track { id }),
+            },
+        )
+        .filter(|uri| matches!(uri, SpotifyUri::Track { .. }))
+        .filter(|uri| seen.insert(uri.to_uri()))
+        .collect();
+
+    if raw_uris.is_empty() {
+        return Err("Spotify не вернул треки для этого радио".to_string());
+    }
+
+    let uris = seed_first_uris(station, raw_uris);
+    const MAX_CONCURRENT_TRACK_META: usize = 16;
+    let mut indexed: Vec<(usize, LiveTrackItem)> = Vec::new();
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, track_uri) in uris.into_iter().enumerate() {
+        while join_set.len() >= MAX_CONCURRENT_TRACK_META {
+            if let Some(Ok(Some(item))) = join_set.join_next().await {
+                indexed.push(item);
+            }
+        }
+        let sess = session.clone();
+        join_set.spawn(async move {
+            let tr = Track::get(&sess, &track_uri).await.ok()?;
+            let artist = tr
+                .artists
+                .0
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let image_url = tr
+                .album
+                .covers
+                .0
+                .first()
+                .map(|c| format!("https://i.scdn.co/image/{}", c.id));
+            Some((
+                idx,
+                LiveTrackItem {
+                    uri: tr.id.to_uri(),
+                    title: tr.name,
+                    artist,
+                    album: tr.album.name,
+                    duration_ms: tr.duration.max(0) as u32,
+                    image_url,
+                },
+            ))
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(item)) = res {
+            indexed.push(item);
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    Ok(indexed.into_iter().map(|(_, item)| item).collect())
+}
+
 async fn fetch_playlist_tracks_via_session(
     session: &Session,
     playlist_id: &str,
@@ -6810,7 +7477,12 @@ async fn fetch_playlist_tracks_via_session(
     const MAX_CONCURRENT_TRACK_META: usize = 16;
     let mut indexed: Vec<(usize, LiveTrackItem)> = Vec::new();
     let mut join_set = tokio::task::JoinSet::new();
-    for (idx, track_uri) in pl.tracks().take(MAX_PLAYLIST_TRACKS_PAGINATED).cloned().enumerate() {
+    for (idx, track_uri) in pl
+        .tracks()
+        .take(MAX_PLAYLIST_TRACKS_PAGINATED)
+        .cloned()
+        .enumerate()
+    {
         let uri_str = track_uri.to_uri();
         if local_files::is_local_uri(&uri_str) {
             if let Some(local) = CachedLocalTrack::from_uri(&uri_str) {

@@ -372,15 +372,25 @@ jobs:
             /usr/bin/time -v taskset -c 0 cpulimit -f -l 66 -- qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
           fi
 
+          echo "" | tee -a dist/qemu-tv-bench.txt
+          echo "=== PASS 3: EXTREME LOW-END ARMv7 QEMU (-80% RAM=205M, -70% CPU=30% 1-core, -70% GPU=10MiB VRAM) ===" | tee -a dist/qemu-tv-bench.txt
+          if sudo systemd-run --scope -p MemoryMax=205M -p MemorySwapMax=0 -p CPUQuota=30% true 2>/dev/null; then
+            SPOTIFAST_VRAM_BUDGET_MB=10 /usr/bin/time -v sudo systemd-run --scope -p MemoryMax=205M -p MemorySwapMax=0 -p CPUQuota=30% taskset -c 0 qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
+          else
+            SPOTIFAST_VRAM_BUDGET_MB=10 /usr/bin/time -v taskset -c 0 cpulimit -f -l 30 -- qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi "${BENCH_BIN}" platform::webos::perf_bench::baseline_all_scenarios --nocapture 2>&1 | tee -a dist/qemu-tv-bench.txt
+          fi
+
           python3 - << 'PYEOF'
           import re
           from pathlib import Path
           txt = Path("dist/qemu-tv-bench.txt").read_text()
           rss_matches = re.findall(r"Maximum resident set size \(kbytes\):\s*(\d+)", txt)
+          limits = [682.0, 682.0, 205.0]
           for i, kb in enumerate(rss_matches, 1):
               mb = int(kb) / 1024.0
-              print(f"Pass {i} Peak RSS: {mb:.1f} MiB (1.5x-stricter TV limit: 682.0 MiB)")
-              assert mb < 682.0, f"Peak RSS {mb:.1f} MiB exceeded 682 MiB 1.5x-stricter TV RAM limit!"
+              lim = limits[i - 1] if i <= len(limits) else 205.0
+              print(f"Pass {i} Peak RSS: {mb:.1f} MiB (limit: {lim:.1f} MiB)")
+              assert mb < lim, f"Pass {i} Peak RSS {mb:.1f} MiB exceeded {lim:.1f} MiB limit!"
           PYEOF
 
       - name: Package .ipk via ares-package and verify contents

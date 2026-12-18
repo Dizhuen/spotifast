@@ -73,6 +73,7 @@ pub enum RemoteKey {
     Left,
     Right,
     Ok,
+    OkLong,
     Back,
     Play,
     Pause,
@@ -112,7 +113,9 @@ impl RemoteKey {
             SDL_SCANCODE_DOWN => Some(Self::Down),
             SDL_SCANCODE_LEFT => Some(Self::Left),
             SDL_SCANCODE_RIGHT => Some(Self::Right),
-            SDL_SCANCODE_RETURN | SDL_SCANCODE_KP_ENTER => Some(Self::Ok),
+            SDL_SCANCODE_RETURN | SDL_SCANCODE_KP_ENTER => {
+                Some(if long_press { Self::OkLong } else { Self::Ok })
+            }
             SDL_SCANCODE_AUDIOPLAY
             | SDL_SCANCODE_WEBOS_PLAY
             | SDL_SCANCODE_WEBOS_PLAY_ALT_LOW
@@ -176,6 +179,7 @@ impl RemoteKey {
             Self::Left => Cow::Borrowed("Влево"),
             Self::Right => Cow::Borrowed("Вправо"),
             Self::Ok => Cow::Borrowed("OK"),
+            Self::OkLong => Cow::Borrowed("OK (удерж.)"),
             Self::Back => Cow::Borrowed("Назад"),
             Self::Play => Cow::Borrowed("Play ▶"),
             Self::Pause => Cow::Borrowed("Pause ⏸"),
@@ -367,7 +371,7 @@ impl KeymapConfig {
                     TvAction::SeekForwardMs(_) => vec![RemoteKey::FastForward],
                     TvAction::SeekBackwardMs(_) => vec![RemoteKey::Rewind],
                     TvAction::MuteToggle => vec![RemoteKey::Mute],
-                    TvAction::ContextMenu => vec![RemoteKey::Red],
+                    TvAction::ContextMenu => vec![RemoteKey::OkLong, RemoteKey::Red],
                     TvAction::ToggleQueue => vec![RemoteKey::Green],
                     TvAction::CycleLyricsMilkdrop => vec![RemoteKey::Yellow],
                     TvAction::Search => vec![RemoteKey::Blue],
@@ -461,6 +465,11 @@ impl KeymapConfig {
                     keys: Vec::new(),
                 });
             }
+        }
+        // Migrate existing keymaps: if `OkLong` is not bound to any action yet,
+        // attach it to `ContextMenu` so long-press OK works immediately.
+        if cfg.resolve(RemoteKey::OkLong).is_none() {
+            cfg.bind_key(TvAction::ContextMenu, RemoteKey::OkLong);
         }
         cfg
     }

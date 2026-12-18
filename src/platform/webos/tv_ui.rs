@@ -541,7 +541,84 @@ fn local_wall_clock() -> (i32, u32, u32, u8, u8, u8) {
     (2026, 12, 31, h, m, s)
 }
 
+#[derive(Clone, Debug, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackMenuAction {
+    Share,
+    AddToPlaylist,
+    RemoveFromPlaylist,
+    AddToQueue,
+    OpenQueue,
+    GoToAlbum,
+    GoToArtist,
+    SleepTimer,
+    TrackRadio,
+    TrackInfo,
+    SpotifyCode,
+}
+
+impl TrackMenuAction {
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::Share => "Поделиться",
+            Self::AddToPlaylist => "Добавить в плейлист",
+            Self::RemoveFromPlaylist => "Удалить из этого плейлиста",
+            Self::AddToQueue => "Добавить в очередь",
+            Self::OpenQueue => "Очередь",
+            Self::GoToAlbum => "Перейти к альбому",
+            Self::GoToArtist => "Перейти к исполнителю",
+            Self::SleepTimer => "Таймер сна",
+            Self::TrackRadio => "Перейти к радио по треку",
+            Self::TrackInfo => "Посмотреть сведения о треке",
+            Self::SpotifyCode => "Показать код Spotify",
+        }
+    }
+
+    pub fn icon(self) -> theme::Icon {
+        match self {
+            Self::Share => theme::Icon::ExternalLink,
+            Self::AddToPlaylist => theme::Icon::CirclePlus,
+            Self::RemoveFromPlaylist => theme::Icon::CircleX,
+            Self::AddToQueue => theme::Icon::ListPlus,
+            Self::OpenQueue => theme::Icon::ListMusic,
+            Self::GoToAlbum => theme::Icon::Disc,
+            Self::GoToArtist => theme::Icon::Music,
+            Self::SleepTimer => theme::Icon::Moon,
+            Self::TrackRadio => theme::Icon::Compass,
+            Self::TrackInfo => theme::Icon::Info,
+            Self::SpotifyCode => theme::Icon::AudioLines,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
+pub enum TrackMenuSubmodal {
+    None,
+    ShareQr {
+        url: String,
+        qr: Option<QrMatrix>,
+    },
+    SpotifyCode {
+        uri: String,
+        url: String,
+        qr: Option<QrMatrix>,
+    },
+    PlaylistPicker {
+        cursor: usize,
+        scroll: usize,
+    },
+    TrackInfo,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackMenuState {
+    pub track: LiveTrackItem,
+    pub source_playlist_id: Option<String>,
+    pub is_liked_context: bool,
+    pub items: Vec<TrackMenuAction>,
+    pub selected: usize,
+    pub submodal: TrackMenuSubmodal,
+}
+
 pub struct TvUiState {
     pub page: TvPage,
     pub focus: TvFocusId,
@@ -568,6 +645,7 @@ pub struct TvUiState {
     pub vinyl_rpm_factor: f32,
     pub vinyl_tonearm_t: f32,
     pub status_toast: Option<(String, f32)>,
+    pub track_menu: Option<TrackMenuState>,
     pub player_open: bool,
     pub player_sheet_progress: f32,
     pub target_progress: f32,
@@ -732,6 +810,7 @@ impl Default for TvUiState {
             vinyl_rpm_factor: 0.0,
             vinyl_tonearm_t: 0.0,
             status_toast: None,
+            track_menu: None,
             player_open: false,
             player_sheet_progress: 0.0,
             target_progress: 0.0,
@@ -1462,12 +1541,10 @@ impl TvUiState {
             || fluid_ui_moving
             || self.droplet_countdown_active
             || super::audio::is_crossfade_active()
-            || super::audio::is_crossfade_capturing_or_ready()
             || (self.vinyl_open
                 && (self.is_playing
                     || self.vinyl_rpm_factor > 0.005
-                    || (self.vinyl_tonearm_t > 0.005 && self.vinyl_tonearm_t < 0.995)))
-            || self.status_toast.is_some();
+                    || (self.vinyl_tonearm_t > 0.005 && self.vinyl_tonearm_t < 0.995)));
         sheet_moving
             || idle_moving
             || track_scroll_moving
@@ -2610,6 +2687,377 @@ impl TvUiState {
         self.handle_action_with_repeat(action, false);
     }
 
+    /// Returns `true` when long-pressing OK on the current focus target should open
+    /// the Track Context Menu (track rows, queue rows, fullscreen player, mini-player droplet).
+    #[must_use]
+    pub fn can_open_track_context_menu(&self) -> bool {
+        if self.track_menu.is_some()
+            || self.keymap_capture_action.is_some()
+            || self.search_kb_open
+            || self.visualizer_open
+        {
+            return false;
+        }
+        self.focused_track_for_menu().is_some()
+    }
+
+    fn focused_track_for_menu(&self) -> Option<(LiveTrackItem, Option<String>, bool)> {
+        if self.player_open {
+            if self.queue_open
+                && self.focus == TvFocusId::PlayerPanel
+                && let Some(tr) = self.live.queue_tracks.get(self.queue_cursor)
+            {
+                return Some((tr.clone(), None, false));
+            }
+            if let Some(ref np) = self.live.now_playing {
+                return Some((
+                    LiveTrackItem {
+                        uri: np.uri.clone().unwrap_or_default(),
+                        title: np.title.clone(),
+                        artist: np.artist.clone(),
+                        album: np.album.clone(),
+                        duration_ms: np.duration_ms,
+                        image_url: np.image_url.clone(),
+                    },
+                    None,
+                    false,
+                ));
+            }
+            let t = self.current_track();
+            return Some((
+                LiveTrackItem {
+                    uri: format!("spotify:track:demo{}", self.current_track_idx),
+                    title: t.title.to_string(),
+                    artist: t.artist.to_string(),
+                    album: t.album.to_string(),
+                    duration_ms: t.duration_secs * 1000,
+                    image_url: None,
+                },
+                None,
+                false,
+            ));
+        }
+
+        if self.focus == TvFocusId::TopPlayerDroplet
+            && let Some(ref np) = self.live.now_playing
+        {
+            return Some((
+                LiveTrackItem {
+                    uri: np.uri.clone().unwrap_or_default(),
+                    title: np.title.clone(),
+                    artist: np.artist.clone(),
+                    album: np.album.clone(),
+                    duration_ms: np.duration_ms,
+                    image_url: np.image_url.clone(),
+                },
+                None,
+                false,
+            ));
+        }
+
+        if let TvFocusId::GridCard(slot) = self.focus {
+            let slot_idx = usize::from(slot);
+            match self.page {
+                TvPage::Playlist => {
+                    let abs_idx = self.track_scroll_offset.saturating_add(slot_idx);
+                    if let Some(tr) = self.live.active_tracks.get(abs_idx) {
+                        let is_liked = self.active_is_liked_songs();
+                        let pl_id = if !is_liked {
+                            self.live.active_context_id.clone()
+                        } else {
+                            None
+                        };
+                        return Some((tr.clone(), pl_id, is_liked));
+                    }
+                }
+                TvPage::Album => {
+                    let abs_idx = self.track_scroll_offset.saturating_add(slot_idx);
+                    if let Some(tr) = self.live.active_tracks.get(abs_idx) {
+                        return Some((tr.clone(), None, false));
+                    }
+                }
+                TvPage::Artist => {
+                    if let Some(tr) = self.live.active_tracks.get(slot_idx) {
+                        return Some((tr.clone(), None, false));
+                    }
+                }
+                TvPage::Search => {
+                    if self.search_filter == 0 || self.search_filter == 1 {
+                        if let Some(tr) = self.live.search.tracks.get(slot_idx) {
+                            return Some((tr.clone(), None, false));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn open_track_context_menu(&mut self) -> bool {
+        let Some((track, source_playlist_id, is_liked_context)) = self.focused_track_for_menu()
+        else {
+            return false;
+        };
+        let mut items = vec![TrackMenuAction::Share, TrackMenuAction::AddToPlaylist];
+        if source_playlist_id.is_some() || is_liked_context {
+            items.push(TrackMenuAction::RemoveFromPlaylist);
+        }
+        items.extend_from_slice(&[
+            TrackMenuAction::AddToQueue,
+            TrackMenuAction::OpenQueue,
+            TrackMenuAction::GoToAlbum,
+            TrackMenuAction::GoToArtist,
+            TrackMenuAction::SleepTimer,
+            TrackMenuAction::TrackRadio,
+            TrackMenuAction::TrackInfo,
+            TrackMenuAction::SpotifyCode,
+        ]);
+        self.track_menu = Some(TrackMenuState {
+            track,
+            source_playlist_id,
+            is_liked_context,
+            items,
+            selected: 0,
+            submodal: TrackMenuSubmodal::None,
+        });
+        true
+    }
+
+    fn handle_track_menu_action(&mut self, action: TvAction) {
+        let Some(mut menu) = self.track_menu.take() else {
+            return;
+        };
+        match menu.submodal {
+            TrackMenuSubmodal::PlaylistPicker {
+                ref mut cursor,
+                ref mut scroll,
+            } => {
+                let total = self.live.playlists.len();
+                match action {
+                    TvAction::Back | TvAction::ContextMenu => {
+                        menu.submodal = TrackMenuSubmodal::None;
+                        self.track_menu = Some(menu);
+                    }
+                    TvAction::Up => {
+                        if *cursor > 0 {
+                            *cursor -= 1;
+                            if *cursor < *scroll {
+                                *scroll = *cursor;
+                            }
+                        }
+                        self.track_menu = Some(menu);
+                    }
+                    TvAction::Down => {
+                        if total > 0 && *cursor + 1 < total {
+                            *cursor += 1;
+                            if *cursor >= *scroll + 7 {
+                                *scroll = *cursor - 6;
+                            }
+                        }
+                        self.track_menu = Some(menu);
+                    }
+                    TvAction::Select => {
+                        if let Some(pl) = self.live.playlists.get(*cursor).cloned() {
+                            if self.is_live_active() && !menu.track.uri.is_empty() {
+                                self.pending_live_commands
+                                    .push(LiveCommand::AddTrackToPlaylist {
+                                        playlist_id: pl.id.clone(),
+                                        playlist_title: pl.title.clone(),
+                                        track_uri: menu.track.uri.clone(),
+                                    });
+                            }
+                            self.show_toast(format!("Добавлено в «{}»", pl.title));
+                        }
+                        // Close menu after adding
+                    }
+                    _ => {
+                        self.track_menu = Some(menu);
+                    }
+                }
+                return;
+            }
+            TrackMenuSubmodal::ShareQr { .. }
+            | TrackMenuSubmodal::SpotifyCode { .. }
+            | TrackMenuSubmodal::TrackInfo => {
+                match action {
+                    TvAction::Back | TvAction::Select | TvAction::ContextMenu => {
+                        menu.submodal = TrackMenuSubmodal::None;
+                        self.track_menu = Some(menu);
+                    }
+                    _ => {
+                        self.track_menu = Some(menu);
+                    }
+                }
+                return;
+            }
+            TrackMenuSubmodal::None => {}
+        }
+
+        match action {
+            TvAction::Back | TvAction::ContextMenu => {
+                // Close menu cleanly
+            }
+            TvAction::Up => {
+                if menu.selected > 0 {
+                    menu.selected -= 1;
+                } else {
+                    menu.selected = menu.items.len().saturating_sub(1);
+                }
+                self.track_menu = Some(menu);
+            }
+            TvAction::Down => {
+                if !menu.items.is_empty() {
+                    menu.selected = (menu.selected + 1) % menu.items.len();
+                }
+                self.track_menu = Some(menu);
+            }
+            TvAction::Select => {
+                let Some(&chosen) = menu.items.get(menu.selected) else {
+                    return;
+                };
+                let track = menu.track.clone();
+                let track_id = track.uri.strip_prefix("spotify:track:").unwrap_or("");
+                let share_url = if !track_id.is_empty() {
+                    format!("https://open.spotify.com/track/{track_id}")
+                } else {
+                    format!("https://open.spotify.com/search/{}", track.title)
+                };
+                match chosen {
+                    TrackMenuAction::Share => {
+                        let qr = QrMatrix::from_url(&share_url).ok();
+                        menu.submodal = TrackMenuSubmodal::ShareQr { url: share_url, qr };
+                        self.track_menu = Some(menu);
+                    }
+                    TrackMenuAction::AddToPlaylist => {
+                        if self.live.playlists.is_empty() {
+                            self.show_toast("Нет доступных плейлистов");
+                            self.track_menu = Some(menu);
+                        } else {
+                            menu.submodal = TrackMenuSubmodal::PlaylistPicker {
+                                cursor: 0,
+                                scroll: 0,
+                            };
+                            self.track_menu = Some(menu);
+                        }
+                    }
+                    TrackMenuAction::RemoveFromPlaylist => {
+                        if self.is_live_active() && !track.uri.is_empty() {
+                            self.pending_live_commands
+                                .push(LiveCommand::RemoveTrackFromPlaylist {
+                                    playlist_id: menu.source_playlist_id.clone(),
+                                    track_uri: track.uri.clone(),
+                                    is_liked: menu.is_liked_context,
+                                });
+                        }
+                        self.show_toast(if menu.is_liked_context {
+                            "Удалено из «Любимых треков»"
+                        } else {
+                            "Удалено из плейлиста"
+                        });
+                    }
+                    TrackMenuAction::AddToQueue => {
+                        if self.is_live_active() && !track.uri.is_empty() {
+                            self.pending_live_commands.push(LiveCommand::AddToQueue {
+                                track: track.clone(),
+                            });
+                        }
+                        self.show_toast(format!("Добавлено в очередь: {}", track.title));
+                    }
+                    TrackMenuAction::OpenQueue => {
+                        if !self.player_open {
+                            self.open_player();
+                        }
+                        self.queue_open = true;
+                        self.lyrics_open = false;
+                        self.sleep_open = false;
+                        self.visualizer_open = false;
+                        self.vinyl_open = false;
+                        self.focus = TvFocusId::PlayerPanel;
+                    }
+                    TrackMenuAction::GoToAlbum => {
+                        if self.player_open {
+                            self.close_player();
+                        }
+                        self.track_scroll_offset = 0;
+                        self.track_scroll_visual = 0.0;
+                        self.navigate_to_page(TvPage::Album);
+                        self.focus = TvFocusId::GridCard(0);
+                        if self.is_live_active() && !track.uri.is_empty() {
+                            self.pending_live_commands
+                                .push(LiveCommand::OpenTrackAlbum {
+                                    track_uri: track.uri,
+                                    fallback_album: track.album,
+                                });
+                        }
+                    }
+                    TrackMenuAction::GoToArtist => {
+                        if self.player_open {
+                            self.close_player();
+                        }
+                        self.artist_scroll_y = 0.0;
+                        self.artist_scroll_target_y = 0.0;
+                        self.navigate_to_page(TvPage::Artist);
+                        self.focus = TvFocusId::GridCard(0);
+                        if self.is_live_active() && !track.uri.is_empty() {
+                            self.pending_live_commands
+                                .push(LiveCommand::OpenTrackArtist {
+                                    track_uri: track.uri,
+                                    fallback_artist: track.artist,
+                                });
+                        }
+                    }
+                    TrackMenuAction::SleepTimer => {
+                        if !self.player_open {
+                            self.open_player();
+                        }
+                        self.sleep_open = true;
+                        self.queue_open = false;
+                        self.lyrics_open = false;
+                        self.visualizer_open = false;
+                        self.vinyl_open = false;
+                        self.focus = TvFocusId::PlayerPanel;
+                    }
+                    TrackMenuAction::TrackRadio => {
+                        if self.player_open {
+                            self.close_player();
+                        }
+                        self.track_scroll_offset = 0;
+                        self.track_scroll_visual = 0.0;
+                        self.navigate_to_page(TvPage::Playlist);
+                        self.focus = TvFocusId::GridCard(0);
+                        if self.is_live_active() && !track.uri.is_empty() {
+                            self.pending_live_commands
+                                .push(LiveCommand::OpenTrackRadio {
+                                    track_uri: track.uri,
+                                    track_title: track.title.clone(),
+                                    artist: track.artist,
+                                    image_url: track.image_url,
+                                });
+                        }
+                        self.show_toast(format!("Радио по треку: {}", track.title));
+                    }
+                    TrackMenuAction::TrackInfo => {
+                        menu.submodal = TrackMenuSubmodal::TrackInfo;
+                        self.track_menu = Some(menu);
+                    }
+                    TrackMenuAction::SpotifyCode => {
+                        let qr = QrMatrix::from_url(&share_url).ok();
+                        menu.submodal = TrackMenuSubmodal::SpotifyCode {
+                            uri: track.uri,
+                            url: share_url,
+                            qr,
+                        };
+                        self.track_menu = Some(menu);
+                    }
+                }
+            }
+            _ => {
+                self.track_menu = Some(menu);
+            }
+        }
+    }
+
     pub fn handle_action_with_repeat(&mut self, action: TvAction, is_repeat: bool) {
         self.input_active_tail_secs = 0.25;
         const PREVIOUS_RESTART_MS: u32 = 3_000;
@@ -2655,6 +3103,10 @@ impl TvUiState {
         // Hardware Next / Previous remote buttons must NOT wake hidden idle player chrome.
         if !matches!(action, TvAction::Next | TvAction::Previous) {
             self.note_user_activity();
+        }
+        if self.track_menu.is_some() {
+            self.handle_track_menu_action(action);
+            return;
         }
         if matches!(action, TvAction::Select) {
             self.press_pulse = 1.0;
@@ -2781,6 +3233,9 @@ impl TvUiState {
                 return;
             }
             TvAction::ContextMenu => {
+                if self.open_track_context_menu() {
+                    return;
+                }
                 if self.player_open {
                     if self.visualizer_open {
                         self.set_visualizer_open(false);
@@ -2811,6 +3266,7 @@ impl TvUiState {
             }
             TvAction::ToggleShuffle => {
                 self.shuffle = !self.shuffle;
+                self.pending_shuffle_sync = Some(self.shuffle);
                 if self.is_live_active() {
                     self.pending_live_commands
                         .push(LiveCommand::SetShuffle(self.shuffle));
@@ -2824,10 +3280,16 @@ impl TvUiState {
             }
             TvAction::CycleRepeat => {
                 self.repeat_mode = self.repeat_mode.next();
+                self.pending_repeat_sync = Some(self.repeat_mode);
                 if self.is_live_active() {
                     self.pending_live_commands
                         .push(LiveCommand::SetRepeat(self.repeat_mode));
                 }
+                self.show_toast(match self.repeat_mode {
+                    RepeatMode::Off => "Повтор выключен",
+                    RepeatMode::Context => "Повтор плейлиста",
+                    RepeatMode::Track => "Повтор трека",
+                });
                 return;
             }
             TvAction::ToggleLike => {
@@ -5581,8 +6043,16 @@ pub fn render_tv_ui(
         );
     }
 
+    // 5b. Track Context Menu overlay (long-press OK on active track / player).
+    if state.track_menu.is_some() {
+        render_track_context_menu_overlay(ui, palette, state, screen);
+    }
+
     // 6. Floating status toast pill (timer armed/fired, key bound, etc.).
     if let Some((ref msg, rem)) = state.status_toast {
+        let toast_wait = if rem < 0.5 { 66 } else { 250 };
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(toast_wait));
         let alpha = (rem / 0.45).clamp(0.0, 1.0);
         let a = (alpha * 235.0).round() as u8;
         let fg = ui.ctx().layer_painter(egui::LayerId::new(
@@ -5613,6 +6083,455 @@ pub fn render_tv_ui(
             Color32::from_white_alpha(a),
         );
     }
+}
+
+fn render_track_context_menu_overlay(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    state: &TvUiState,
+    screen: Rect,
+) {
+    let Some(ref menu) = state.track_menu else {
+        return;
+    };
+    egui::Area::new(egui::Id::new("tv_track_context_menu_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(false)
+        .show(ui.ctx(), |area_ui| {
+            area_ui.set_min_size(screen.size());
+            let fg = area_ui.painter().clone();
+            render_track_context_menu_inner(area_ui, &fg, palette, state, menu, screen);
+        });
+}
+
+fn render_track_context_menu_inner(
+    ui: &egui::Ui,
+    fg: &egui::Painter,
+    palette: &theme::Palette,
+    state: &TvUiState,
+    menu: &TrackMenuState,
+    screen: Rect,
+) {
+    fg.rect_filled(screen, 0.0, Color32::from_black_alpha(205));
+
+    let paint_qr_grid = |painter: &egui::Painter, qr: &QrMatrix, rect: Rect| {
+        painter.rect_filled(rect, CornerRadius::same(10), Color32::WHITE);
+        let pad = 10.0;
+        let inner = rect.shrink(pad);
+        let n = qr.width.max(1) as f32;
+        let cell = (inner.width().min(inner.height()) / n).floor().max(1.0);
+        let ox = inner.left() + (inner.width() - cell * n) * 0.5;
+        let oy = inner.top() + (inner.height() - cell * n) * 0.5;
+        for y in 0..qr.width {
+            for x in 0..qr.width {
+                if qr.is_dark(x, y) {
+                    let r = Rect::from_min_size(
+                        Pos2::new(ox + x as f32 * cell, oy + y as f32 * cell),
+                        Vec2::splat(cell),
+                    );
+                    painter.rect_filled(r, 0.0, Color32::BLACK);
+                }
+            }
+        }
+    };
+
+    match menu.submodal {
+        TrackMenuSubmodal::ShareQr { ref url, ref qr } => {
+            let card = Rect::from_center_size(screen.center(), Vec2::new(560.0, 420.0));
+            fg.rect_filled(
+                card,
+                CornerRadius::same(18),
+                Color32::from_rgb(0x16, 0x19, 0x20),
+            );
+            fg.rect_stroke(
+                card,
+                CornerRadius::same(18),
+                Stroke::new(1.5, TV_FOCUS_GREEN),
+                egui::StrokeKind::Inside,
+            );
+            fg.text(
+                Pos2::new(card.center().x, card.top() + 34.0),
+                Align2::CENTER_CENTER,
+                "Поделиться треком",
+                theme::bold(22.0),
+                palette.text,
+            );
+            fg.text(
+                Pos2::new(card.center().x, card.top() + 62.0),
+                Align2::CENTER_CENTER,
+                truncate_chars(&format!("{} — {}", menu.track.title, menu.track.artist), 44),
+                theme::regular(14.5),
+                palette.secondary,
+            );
+            if let Some(qr_m) = qr {
+                let qr_rect = Rect::from_center_size(
+                    Pos2::new(card.center().x, card.center().y + 10.0),
+                    Vec2::splat(210.0),
+                );
+                paint_qr_grid(fg, qr_m, qr_rect);
+            }
+            fg.text(
+                Pos2::new(card.center().x, card.bottom() - 56.0),
+                Align2::CENTER_CENTER,
+                truncate_chars(url, 56),
+                theme::medium(13.0),
+                TV_FOCUS_GREEN,
+            );
+            fg.text(
+                Pos2::new(card.center().x, card.bottom() - 26.0),
+                Align2::CENTER_CENTER,
+                "Наведите камеру телефона • Назад / OK — закрыть",
+                theme::regular(13.0),
+                palette.secondary,
+            );
+            return;
+        }
+        TrackMenuSubmodal::SpotifyCode {
+            ref uri,
+            ref url,
+            ref qr,
+        } => {
+            let card = Rect::from_center_size(screen.center(), Vec2::new(620.0, 440.0));
+            fg.rect_filled(
+                card,
+                CornerRadius::same(18),
+                Color32::from_rgb(0x12, 0x15, 0x1B),
+            );
+            fg.rect_stroke(
+                card,
+                CornerRadius::same(18),
+                Stroke::new(1.5, TV_FOCUS_GREEN),
+                egui::StrokeKind::Inside,
+            );
+            fg.text(
+                Pos2::new(card.center().x, card.top() + 34.0),
+                Align2::CENTER_CENTER,
+                "Код Spotify",
+                theme::bold(22.0),
+                palette.text,
+            );
+            fg.text(
+                Pos2::new(card.center().x, card.top() + 60.0),
+                Align2::CENTER_CENTER,
+                truncate_chars(&format!("{} — {}", menu.track.title, menu.track.artist), 48),
+                theme::regular(14.0),
+                palette.secondary,
+            );
+            // Stylized Spotify Code waveform badge + scannable QR side-by-side
+            let bar_box = Rect::from_min_size(
+                Pos2::new(card.left() + 34.0, card.top() + 96.0),
+                Vec2::new(320.0, 120.0),
+            );
+            fg.rect_filled(bar_box, CornerRadius::same(12), TV_FOCUS_GREEN);
+            fg.circle_filled(
+                Pos2::new(bar_box.left() + 36.0, bar_box.center().y),
+                20.0,
+                Color32::BLACK,
+            );
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in uri.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for i in 0..23u32 {
+                let v = ((h >> ((i * 5) % 56)) ^ u64::from(i * 17)) & 0x07;
+                let bar_h = 16.0 + (v as f32) * 8.0;
+                let bx = bar_box.left() + 72.0 + i as f32 * 10.0;
+                let br = Rect::from_center_size(
+                    Pos2::new(bx, bar_box.center().y),
+                    Vec2::new(5.0, bar_h),
+                );
+                fg.rect_filled(br, CornerRadius::same(3), Color32::BLACK);
+            }
+            if let Some(qr_m) = qr {
+                let qr_rect = Rect::from_min_size(
+                    Pos2::new(card.right() - 210.0, card.top() + 92.0),
+                    Vec2::splat(176.0),
+                );
+                paint_qr_grid(fg, qr_m, qr_rect);
+            }
+            fg.text(
+                Pos2::new(card.left() + 34.0, card.top() + 244.0),
+                Align2::LEFT_CENTER,
+                format!("URI: {}", truncate_chars(uri, 42)),
+                theme::medium(13.5),
+                palette.text,
+            );
+            fg.text(
+                Pos2::new(card.left() + 34.0, card.top() + 272.0),
+                Align2::LEFT_CENTER,
+                truncate_chars(url, 56),
+                theme::regular(12.5),
+                palette.secondary,
+            );
+            fg.text(
+                Pos2::new(card.center().x, card.bottom() - 28.0),
+                Align2::CENTER_CENTER,
+                "Отсканируйте QR-код на телефоне • Назад / OK — закрыть",
+                theme::regular(13.0),
+                palette.secondary,
+            );
+            return;
+        }
+        TrackMenuSubmodal::PlaylistPicker { cursor, scroll } => {
+            let card = Rect::from_center_size(screen.center(), Vec2::new(580.0, 470.0));
+            fg.rect_filled(
+                card,
+                CornerRadius::same(18),
+                Color32::from_rgb(0x16, 0x19, 0x20),
+            );
+            fg.rect_stroke(
+                card,
+                CornerRadius::same(18),
+                Stroke::new(1.5, TV_FOCUS_GREEN),
+                egui::StrokeKind::Inside,
+            );
+            fg.text(
+                Pos2::new(card.left() + 28.0, card.top() + 32.0),
+                Align2::LEFT_CENTER,
+                "Добавить в плейлист",
+                theme::bold(21.0),
+                palette.text,
+            );
+            fg.text(
+                Pos2::new(card.left() + 28.0, card.top() + 58.0),
+                Align2::LEFT_CENTER,
+                truncate_chars(&menu.track.title, 44),
+                theme::regular(14.0),
+                palette.secondary,
+            );
+            let row_h = 46.0;
+            let list_top = card.top() + 82.0;
+            for vis in 0..7usize {
+                let idx = scroll + vis;
+                let Some(pl) = state.live.playlists.get(idx) else {
+                    break;
+                };
+                let row = Rect::from_min_size(
+                    Pos2::new(card.left() + 20.0, list_top + vis as f32 * row_h),
+                    Vec2::new(card.width() - 40.0, row_h - 4.0),
+                );
+                let sel = idx == cursor;
+                if sel {
+                    fg.rect_filled(
+                        row,
+                        CornerRadius::same(10),
+                        Color32::from_rgb(0x22, 0x2B, 0x26),
+                    );
+                    fg.rect_stroke(
+                        row,
+                        CornerRadius::same(10),
+                        Stroke::new(2.0, TV_FOCUS_GREEN),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                fg.text(
+                    Pos2::new(row.left() + 16.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    truncate_chars(&pl.title, 38),
+                    if sel {
+                        theme::semibold(16.0)
+                    } else {
+                        theme::regular(15.5)
+                    },
+                    if sel { Color32::WHITE } else { palette.text },
+                );
+            }
+            fg.text(
+                Pos2::new(card.center().x, card.bottom() - 24.0),
+                Align2::CENTER_CENTER,
+                "▲ ▼ Выбор  •  OK — добавить  •  Назад — отмена",
+                theme::regular(13.0),
+                palette.secondary,
+            );
+            return;
+        }
+        TrackMenuSubmodal::TrackInfo => {
+            let card = Rect::from_center_size(screen.center(), Vec2::new(600.0, 360.0));
+            fg.rect_filled(
+                card,
+                CornerRadius::same(18),
+                Color32::from_rgb(0x16, 0x19, 0x20),
+            );
+            fg.rect_stroke(
+                card,
+                CornerRadius::same(18),
+                Stroke::new(1.5, TV_FOCUS_GREEN),
+                egui::StrokeKind::Inside,
+            );
+            fg.text(
+                Pos2::new(card.left() + 28.0, card.top() + 34.0),
+                Align2::LEFT_CENTER,
+                "Сведения о треке",
+                theme::bold(22.0),
+                palette.text,
+            );
+            let dur_s = menu.track.duration_ms / 1000;
+            let liked_str = if state.live.liked_uris.contains(&menu.track.uri) {
+                "В «Любимых треках»"
+            } else {
+                "Нет в избранном"
+            };
+            let rows = [
+                ("Название", menu.track.title.as_str()),
+                ("Исполнитель", menu.track.artist.as_str()),
+                (
+                    "Альбом",
+                    if menu.track.album.is_empty() {
+                        "—"
+                    } else {
+                        menu.track.album.as_str()
+                    },
+                ),
+                ("Статус", liked_str),
+                ("URI", menu.track.uri.as_str()),
+            ];
+            let mut y = card.top() + 82.0;
+            for (k, v) in rows {
+                fg.text(
+                    Pos2::new(card.left() + 28.0, y),
+                    Align2::LEFT_CENTER,
+                    format!("{k}:"),
+                    theme::semibold(14.5),
+                    palette.secondary,
+                );
+                fg.text(
+                    Pos2::new(card.left() + 168.0, y),
+                    Align2::LEFT_CENTER,
+                    truncate_chars(v, 42),
+                    theme::regular(15.0),
+                    palette.text,
+                );
+                y += 38.0;
+            }
+            fg.text(
+                Pos2::new(card.left() + 28.0, y),
+                Align2::LEFT_CENTER,
+                "Длительность:",
+                theme::semibold(14.5),
+                palette.secondary,
+            );
+            fg.text(
+                Pos2::new(card.left() + 168.0, y),
+                Align2::LEFT_CENTER,
+                format!("{}:{:02}", dur_s / 60, dur_s % 60),
+                theme::regular(15.0),
+                palette.text,
+            );
+            fg.text(
+                Pos2::new(card.center().x, card.bottom() - 26.0),
+                Align2::CENTER_CENTER,
+                "Назад / OK — закрыть",
+                theme::regular(13.0),
+                palette.secondary,
+            );
+            return;
+        }
+        TrackMenuSubmodal::None => {}
+    }
+
+    // Main Spotify-style Track Context Menu sheet
+    let item_count = menu.items.len();
+    let row_h = 42.0;
+    let card_h = (116.0 + item_count as f32 * row_h + 34.0).min(screen.height() - 40.0);
+    let card = Rect::from_center_size(screen.center(), Vec2::new(560.0, card_h));
+    fg.rect_filled(
+        card,
+        CornerRadius::same(18),
+        Color32::from_rgb(0x14, 0x17, 0x1E),
+    );
+    fg.rect_stroke(
+        card,
+        CornerRadius::same(18),
+        Stroke::new(1.5, Color32::from_rgb(0x2E, 0x35, 0x42)),
+        egui::StrokeKind::Inside,
+    );
+
+    // Header: Track title + artist / album
+    fg.text(
+        Pos2::new(card.left() + 26.0, card.top() + 30.0),
+        Align2::LEFT_CENTER,
+        truncate_chars(&menu.track.title, 38),
+        theme::bold(20.0),
+        palette.text,
+    );
+    let sub = if menu.track.album.is_empty() {
+        menu.track.artist.clone()
+    } else {
+        format!("{} • {}", menu.track.artist, menu.track.album)
+    };
+    fg.text(
+        Pos2::new(card.left() + 26.0, card.top() + 56.0),
+        Align2::LEFT_CENTER,
+        truncate_chars(&sub, 48),
+        theme::regular(14.0),
+        palette.secondary,
+    );
+    fg.line_segment(
+        [
+            Pos2::new(card.left() + 20.0, card.top() + 78.0),
+            Pos2::new(card.right() - 20.0, card.top() + 78.0),
+        ],
+        Stroke::new(1.0, Color32::from_rgb(0x28, 0x2E, 0x3A)),
+    );
+
+    let list_top = card.top() + 88.0;
+    for (idx, item) in menu.items.iter().enumerate() {
+        let row = Rect::from_min_size(
+            Pos2::new(card.left() + 18.0, list_top + idx as f32 * row_h),
+            Vec2::new(card.width() - 36.0, row_h - 4.0),
+        );
+        let sel = idx == menu.selected;
+        if sel {
+            fg.rect_filled(
+                row,
+                CornerRadius::same(10),
+                Color32::from_rgb(0x1E, 0x2A, 0x24),
+            );
+            fg.rect_stroke(
+                row,
+                CornerRadius::same(10),
+                Stroke::new(2.0, TV_FOCUS_GREEN),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let fg_col = if sel { Color32::WHITE } else { palette.text };
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(row.left() + 22.0, row.center().y),
+            Vec2::splat(17.0),
+        );
+        theme::paint_icon(
+            ui,
+            item.icon(),
+            icon_rect,
+            16.0,
+            if sel {
+                TV_FOCUS_GREEN
+            } else {
+                palette.secondary
+            },
+        );
+        fg.text(
+            Pos2::new(row.left() + 46.0, row.center().y),
+            Align2::LEFT_CENTER,
+            item.label_ru(),
+            if sel {
+                theme::semibold(15.5)
+            } else {
+                theme::regular(15.0)
+            },
+            fg_col,
+        );
+    }
+
+    fg.text(
+        Pos2::new(card.center().x, card.bottom() - 18.0),
+        Align2::CENTER_CENTER,
+        "▲ ▼ Навигация  •  OK — выбрать  •  Назад — закрыть",
+        theme::regular(12.5),
+        palette.secondary,
+    );
 }
 
 /// Defense-in-depth guard ensuring raw Spotify URIs are never painted as titles.
@@ -11658,17 +12577,19 @@ fn render_player_sheet(
         .and_then(|u| state.live_cover_colors.get(u).copied())
         .unwrap_or_else(|| fallback_cover_gradient_from_accent(track.accent_rgb));
     let dt_bg = ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.1);
-    let lerp_t = (1.0 - (-dt_bg * 4.2).exp()).clamp(0.0, 1.0);
+    let lerp_t = (1.0 - (-dt_bg * 12.0).exp()).clamp(0.0, 1.0);
     let mut bg_moving = false;
     let mut cover_colors = [[0u8; 3]; 2];
     for c in 0..2 {
         for ch in 0..3 {
             let tgt = f32::from(target_colors[c][ch]);
             let cur = state.backdrop_colors_current[c][ch];
-            if (tgt - cur).abs() > 0.6 {
+            let next = if (tgt - cur).abs() <= 2.5 {
+                tgt
+            } else {
                 bg_moving = true;
-            }
-            let next = cur + (tgt - cur) * lerp_t;
+                cur + (tgt - cur) * lerp_t
+            };
             state.backdrop_colors_current[c][ch] = next;
             cover_colors[c][ch] = next.round().clamp(0.0, 255.0) as u8;
         }
@@ -11857,14 +12778,15 @@ fn render_player_sheet(
                 && !state.sleep_screen_blanked
                 && !state.visualizer_open
             {
-                if state.is_animating()
-                    || state.seek_scrub_debounce_secs > 0.0
-                    || state.idle_secs < 15.0
-                {
+                if state.is_animating() || state.seek_scrub_debounce_secs > 0.0 {
                     ui.ctx().request_repaint();
-                } else {
+                } else if state.idle_secs < 15.0 {
+                    // 4 Hz timeline refresh when active (saves ~93% CPU/GPU vs 60-80 FPS burn on Mali-400).
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(250));
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(500));
                 }
             }
 
@@ -12268,6 +13190,65 @@ mod tests {
         assert_eq!(proof.dead_ends, 0);
         assert!(proof.max_hops_player_from_play <= 3);
         assert_eq!(proof.hops_back_from_player, 1);
+    }
+
+    #[test]
+    fn toggle_shuffle_and_cycle_repeat_survive_stale_live_snapshot() {
+        let mut st = TvUiState::default();
+        st.live.signed_in = true;
+        st.live.shuffle = false;
+        st.live.repeat_mode = RepeatMode::Off;
+        st.sync_playback_prefs_from_live();
+
+        st.handle_action(TvAction::ToggleShuffle);
+        assert!(st.shuffle);
+        st.handle_action(TvAction::CycleRepeat);
+        assert_eq!(st.repeat_mode, RepeatMode::Context);
+
+        // Stale live snapshot arriving before bridge processes command must NOT revert UI!
+        st.sync_playback_prefs_from_live();
+        assert!(st.shuffle);
+        assert_eq!(st.repeat_mode, RepeatMode::Context);
+
+        // Toast alone must not force 60fps continuous animation loop.
+        assert!(!st.is_animating());
+    }
+
+    #[test]
+    fn context_menu_opens_on_player_and_dispatches_track_radio() {
+        let mut st = TvUiState::default();
+        st.live.signed_in = true;
+        st.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+            uri: Some("spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string()),
+            title: "Never Gonna Give You Up".to_string(),
+            artist: "Rick Astley".to_string(),
+            album: "Whenever You Need Somebody".to_string(),
+            duration_ms: 213_000,
+            position_ms: 15_000,
+            is_playing: true,
+            local_audio_active: true,
+            status_hint: None,
+            image_url: None,
+        });
+        st.open_player();
+        assert!(st.can_open_track_context_menu());
+        st.handle_action(TvAction::ContextMenu);
+        let menu = st.track_menu.as_ref().expect("track menu opened");
+        let radio_idx = menu
+            .items
+            .iter()
+            .position(|&a| a == TrackMenuAction::TrackRadio)
+            .expect("TrackRadio present in menu");
+        for _ in 0..radio_idx {
+            st.handle_action(TvAction::Down);
+        }
+        st.handle_action(TvAction::Select);
+        assert!(st.track_menu.is_none());
+        assert!(
+            st.pending_live_commands
+                .iter()
+                .any(|c| matches!(c, LiveCommand::OpenTrackRadio { .. }))
+        );
     }
 
     #[test]
