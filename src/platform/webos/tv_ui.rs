@@ -414,9 +414,29 @@ impl std::ops::DerefMut for CoverTextureMap {
 /// to the right edge (`100%`) and fades out while the incoming track's bar
 /// grows cleanly forward from `0%` — never rewinding backward across the bar.
 #[derive(Clone, Debug)]
+/// Holds the outgoing track's SeekBar during the first half (`0.0 -> 0.5`) of an
+/// active crossfade so Track 1 reaches exact `100%` (`D_1 - cf/2`) at the 50/50
+/// acoustic midpoint before Track 2 takes over cleanly at `0%` (`0:00`).
+#[derive(Clone, Debug)]
+struct CrossfadeMidpointHold {
+    start_disp_ms: f64,
+    eff_dur_ms: u32,
+    half_cf_ms: u32,
+    elapsed_secs: f32,
+}
+
+#[derive(Clone, Debug)]
 struct TimelineClock {
     uri: Option<String>,
+    /// Raw track duration from Spotify/engine (used for lyrics sync & droplet triggers).
     duration_ms: u32,
+    /// Incoming half-crossfade (`cf_ms - cf_ms/2`) trimmed from the start when entered via crossfade.
+    in_trim_ms: u32,
+    /// Outgoing half-crossfade (`cf_ms / 2`) trimmed from the end when crossfading into a next track.
+    out_trim_ms: u32,
+    /// Displayed SeekBar duration (`duration_ms - in_trim_ms - out_trim_ms`).
+    effective_duration_ms: u32,
+    midpoint_hold: Option<CrossfadeMidpointHold>,
     engine_pos_ms: f64,
     display_pos_ms: f64,
     #[cfg(test)]
@@ -433,6 +453,10 @@ impl Default for TimelineClock {
         Self {
             uri: None,
             duration_ms: 1_000,
+            in_trim_ms: 0,
+            out_trim_ms: 0,
+            effective_duration_ms: 1_000,
+            midpoint_hold: None,
             engine_pos_ms: 0.0,
             display_pos_ms: 0.0,
             #[cfg(test)]
@@ -447,14 +471,44 @@ impl Default for TimelineClock {
 }
 
 impl TimelineClock {
+    /// Raw logical playback position in ms (used for lyrics sync and droplet triggers).
     #[inline]
     fn pos_ms(&self) -> u32 {
         (self.display_pos_ms.round().max(0.0) as u32).min(self.duration_ms.max(1))
     }
 
+    /// Displayed SeekBar elapsed position in ms (trimmed by incoming/outgoing half-crossfade).
+    #[inline]
+    fn seekbar_pos_ms(&self) -> u32 {
+        if let Some(ref hold) = self.midpoint_hold {
+            ((self.visual_frac * hold.eff_dur_ms as f32).round().max(0.0) as u32)
+                .min(hold.eff_dur_ms)
+        } else {
+            ((self.display_pos_ms - f64::from(self.in_trim_ms))
+                .round()
+                .max(0.0) as u32)
+                .min(self.effective_duration_ms.max(1))
+        }
+    }
+
+    /// Displayed SeekBar total duration in ms (trimmed by incoming/outgoing half-crossfade).
+    #[inline]
+    fn seekbar_duration_ms(&self) -> u32 {
+        if let Some(ref hold) = self.midpoint_hold {
+            hold.eff_dur_ms.max(1_000)
+        } else {
+            self.effective_duration_ms.max(1_000)
+        }
+    }
+
     #[inline]
     fn is_visual_settling(&self) -> bool {
-        let target = (self.display_pos_ms as f32 / self.duration_ms.max(1) as f32).clamp(0.0, 1.0);
+        if self.midpoint_hold.is_some() {
+            return true;
+        }
+        let target = ((self.display_pos_ms - f64::from(self.in_trim_ms)).max(0.0) as f32
+            / self.effective_duration_ms.max(1) as f32)
+            .clamp(0.0, 1.0);
         (target - self.visual_frac).abs() > 0.001
             || self.outgoing_alpha > 0.01
             || (self.crossfade_glow > 0.01 && self.crossfade_glow < 0.99)
@@ -465,7 +519,16 @@ impl TimelineClock {
             self.uri = uri;
             self.initialized = true;
         }
+        self.midpoint_hold = None;
         self.duration_ms = dur_ms.max(1_000);
+        if target_ms < self.in_trim_ms {
+            self.in_trim_ms = 0;
+        }
+        self.effective_duration_ms = self
+            .duration_ms
+            .saturating_sub(self.in_trim_ms)
+            .saturating_sub(self.out_trim_ms)
+            .max(1_000);
         self.display_pos_ms = f64::from(target_ms.min(self.duration_ms));
     }
 
@@ -481,6 +544,9 @@ impl TimelineClock {
         scrub_target_ms: Option<u32>,
         scrub_debounce_secs: f32,
         cf_phase: super::audio::CrossfadeUiPhase,
+        cf_audio_prog: f32,
+        cf_ms: u32,
+        out_trim_ms: u32,
     ) -> bool {
         let mut clear_scrub = false;
         let dt_clamped = dt.clamp(0.0, 10.0);
@@ -492,21 +558,68 @@ impl TimelineClock {
 
             if uri_changed {
                 clear_scrub = scrub_target_ms.is_some();
-                if self.initialized && self.visual_frac > 0.05 {
-                    // Preserve the outgoing track's fill so it completes smoothly to 100%
-                    // and fades out instead of rewinding backward across the SeekBar.
-                    self.outgoing_frac = self.visual_frac.clamp(0.0, 1.0);
-                    self.outgoing_alpha = 1.0;
-                }
+                let entered_via_cf = self.initialized
+                    && cf_ms > 0
+                    && cf_phase != super::audio::CrossfadeUiPhase::Idle
+                    && dur_ms > cf_ms + 2_000;
+                let out_half_ms = cf_ms / 2;
+                let in_half_ms = if entered_via_cf {
+                    cf_ms.saturating_sub(out_half_ms)
+                } else {
+                    0
+                };
+                let prev_eff_dur = self.effective_duration_ms.max(1_000);
+                let prev_disp_ms = (self.display_pos_ms - f64::from(self.in_trim_ms))
+                    .clamp(0.0, f64::from(prev_eff_dur));
+
                 self.uri = np.uri.clone();
                 self.duration_ms = dur_ms;
+                self.in_trim_ms = in_half_ms;
+                self.out_trim_ms = out_trim_ms;
+                self.effective_duration_ms = dur_ms
+                    .saturating_sub(self.in_trim_ms)
+                    .saturating_sub(self.out_trim_ms)
+                    .max(1_000);
                 self.engine_pos_ms = base_ms;
                 self.display_pos_ms = base_ms;
-                self.visual_frac = (base_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+
+                if entered_via_cf
+                    && cf_audio_prog < 0.5
+                    && base_ms < f64::from(in_half_ms)
+                    && out_half_ms > 0
+                {
+                    // First half of crossfade belongs to Track 1: glide its SeekBar smoothly
+                    // to exact 100% (`prev_eff_dur`) at the 50/50 midpoint before handing off
+                    // to Track 2 at exact 0% (`0:00`).
+                    self.midpoint_hold = Some(CrossfadeMidpointHold {
+                        start_disp_ms: prev_disp_ms,
+                        eff_dur_ms: prev_eff_dur,
+                        half_cf_ms: out_half_ms,
+                        elapsed_secs: 0.0,
+                    });
+                } else {
+                    self.midpoint_hold = None;
+                    if self.initialized && self.visual_frac > 0.05 {
+                        self.outgoing_frac = self.visual_frac.clamp(0.0, 1.0);
+                        self.outgoing_alpha = 1.0;
+                    }
+                    self.visual_frac = ((base_ms - f64::from(self.in_trim_ms)).max(0.0) as f32
+                        / self.effective_duration_ms as f32)
+                        .clamp(0.0, 1.0);
+                }
                 self.initialized = true;
             } else if let Some(scrub_ms) = scrub_target_ms {
+                self.midpoint_hold = None;
                 let target_ms = f64::from(scrub_ms.min(dur_ms));
                 self.duration_ms = dur_ms;
+                if scrub_ms < self.in_trim_ms {
+                    self.in_trim_ms = 0;
+                }
+                self.out_trim_ms = out_trim_ms;
+                self.effective_duration_ms = dur_ms
+                    .saturating_sub(self.in_trim_ms)
+                    .saturating_sub(self.out_trim_ms)
+                    .max(1_000);
                 self.engine_pos_ms = base_ms;
                 if scrub_debounce_secs <= 0.0 && (base_ms - target_ms).abs() <= 1_500.0 {
                     self.display_pos_ms = base_ms;
@@ -516,6 +629,11 @@ impl TimelineClock {
                 }
             } else {
                 self.duration_ms = dur_ms;
+                self.out_trim_ms = out_trim_ms;
+                self.effective_duration_ms = dur_ms
+                    .saturating_sub(self.in_trim_ms)
+                    .saturating_sub(self.out_trim_ms)
+                    .max(1_000);
                 let engine_updated = (base_ms - self.engine_pos_ms).abs() >= 0.5;
                 if np.is_playing {
                     let mut snapped_seek = false;
@@ -524,6 +642,12 @@ impl TimelineClock {
                         if err.abs() >= 1_800.0 {
                             // Genuine external seek or track jump: land cleanly on exact target.
                             self.display_pos_ms = base_ms;
+                            if base_ms < f64::from(self.in_trim_ms) {
+                                self.in_trim_ms = 0;
+                                self.effective_duration_ms =
+                                    dur_ms.saturating_sub(self.out_trim_ms).max(1_000);
+                            }
+                            self.midpoint_hold = None;
                             snapped_seek = true;
                         } else if err > 600.0 {
                             self.display_pos_ms += err * 0.55;
@@ -545,19 +669,58 @@ impl TimelineClock {
                 }
             }
 
-            let target_frac =
-                (self.display_pos_ms as f32 / self.duration_ms.max(1) as f32).clamp(0.0, 1.0);
+            let mut snapped_from_hold = false;
+            let target_frac = if let Some(ref mut hold) = self.midpoint_hold {
+                hold.elapsed_secs += dt_clamped;
+                let audio_half_t = (cf_audio_prog / 0.5).clamp(0.0, 1.0);
+                let time_half_t = (hold.elapsed_secs
+                    / (hold.half_cf_ms as f32 / 1_000.0).max(0.25))
+                .clamp(0.0, 1.0);
+                let half_t = if cf_phase == super::audio::CrossfadeUiPhase::Mixing {
+                    audio_half_t.max(time_half_t)
+                } else {
+                    time_half_t
+                };
+                let past_midpoint = half_t >= 0.995
+                    || self.display_pos_ms >= f64::from(self.in_trim_ms)
+                    || cf_phase == super::audio::CrossfadeUiPhase::Idle
+                    || scrub_target_ms.is_some();
+                if past_midpoint {
+                    self.midpoint_hold = None;
+                    self.outgoing_frac = 1.0;
+                    self.outgoing_alpha = 1.0;
+                    snapped_from_hold = true;
+                    ((self.display_pos_ms - f64::from(self.in_trim_ms)).max(0.0) as f32
+                        / self.effective_duration_ms.max(1) as f32)
+                        .clamp(0.0, 1.0)
+                } else {
+                    let held_disp_ms = hold.start_disp_ms
+                        + (f64::from(hold.eff_dur_ms) - hold.start_disp_ms) * f64::from(half_t);
+                    (held_disp_ms as f32 / hold.eff_dur_ms.max(1) as f32).clamp(0.0, 1.0)
+                }
+            } else {
+                ((self.display_pos_ms - f64::from(self.in_trim_ms)).max(0.0) as f32
+                    / self.effective_duration_ms.max(1) as f32)
+                    .clamp(0.0, 1.0)
+            };
+
+            if snapped_from_hold {
+                self.visual_frac = target_frac;
+            }
+
             if dt_clamped > 0.0 {
                 let dt_vis = dt_clamped.min(0.1);
-                let speed = if scrub_target_ms.is_some() {
-                    26.0
-                } else {
-                    22.0
-                };
-                let k = 1.0 - (-dt_vis * speed).exp();
-                self.visual_frac += (target_frac - self.visual_frac) * k;
-                if (target_frac - self.visual_frac).abs() < 0.0005 {
-                    self.visual_frac = target_frac;
+                if !snapped_from_hold {
+                    let speed = if scrub_target_ms.is_some() {
+                        26.0
+                    } else {
+                        22.0
+                    };
+                    let k = 1.0 - (-dt_vis * speed).exp();
+                    self.visual_frac += (target_frac - self.visual_frac) * k;
+                    if (target_frac - self.visual_frac).abs() < 0.0005 {
+                        self.visual_frac = target_frac;
+                    }
                 }
 
                 // Smoothly finish the outgoing track's bar to 100% and fade it away.
@@ -580,10 +743,16 @@ impl TimelineClock {
             }
         } else {
             self.duration_ms = fallback_dur_ms.max(1_000);
+            self.in_trim_ms = 0;
+            self.out_trim_ms = out_trim_ms;
+            self.effective_duration_ms =
+                self.duration_ms.saturating_sub(self.out_trim_ms).max(1_000);
+            self.midpoint_hold = None;
             self.engine_pos_ms = f64::from(fallback_pos_ms.min(self.duration_ms));
             self.display_pos_ms = self.engine_pos_ms;
-            self.visual_frac =
-                (self.display_pos_ms as f32 / self.duration_ms as f32).clamp(0.0, 1.0);
+            self.visual_frac = (self.display_pos_ms as f32
+                / self.effective_duration_ms.max(1) as f32)
+                .clamp(0.0, 1.0);
             self.outgoing_alpha = 0.0;
             self.crossfade_glow = 0.0;
         }
@@ -1827,6 +1996,10 @@ impl TvUiState {
             .map(|n| n.duration_ms.max(1_000))
             .unwrap_or(self.timeline.duration_ms.max(1_000));
         self.timeline.duration_ms = dur_ms;
+        self.timeline.in_trim_ms = 0;
+        self.timeline.out_trim_ms = 0;
+        self.timeline.effective_duration_ms = dur_ms;
+        self.timeline.midpoint_hold = None;
         self.timeline.engine_pos_ms = f64::from(pos_ms.min(dur_ms));
         self.timeline.display_pos_ms = self.timeline.engine_pos_ms;
         self.timeline.visual_frac =
@@ -1834,12 +2007,50 @@ impl TvUiState {
         self.timeline.initialized = true;
     }
 
-    fn step_timeline(&mut self, dt: f32, cf_phase: super::audio::CrossfadeUiPhase) {
+    /// Outgoing half-crossfade duration (`cf_ms / 2`) trimmed from the current track's
+    /// SeekBar end when crossfade will actually apply to the next track.
+    fn active_crossfade_out_trim_ms(&self, raw_dur_ms: u32, cf_ms: u32) -> u32 {
+        if cf_ms == 0 {
+            return 0;
+        }
+        let uri_opt = self
+            .live
+            .now_playing
+            .as_ref()
+            .and_then(|np| np.uri.as_deref());
+        if uri_opt
+            .is_some_and(|u| u.starts_with("spotify:episode:") || u.starts_with("spotify:ad:"))
+        {
+            return 0;
+        }
+        if raw_dur_ms <= cf_ms + super::audio::effective_cushion_ms(cf_ms) + 1_000 {
+            return 0;
+        }
+        let has_next = self.repeat_mode != RepeatMode::Off
+            || self.up_next_live_ref().is_some()
+            || (!self.is_live_active() && self.up_next_track().is_some());
+        if has_next { cf_ms / 2 } else { 0 }
+    }
+
+    fn step_timeline(
+        &mut self,
+        dt: f32,
+        cf_phase: super::audio::CrossfadeUiPhase,
+        cf_audio_prog: f32,
+        cf_ms: u32,
+    ) {
         let fallback_dur_ms = self.current_track().duration_secs.max(1) * 1_000;
         let fallback_pos_ms = self
             .progress_secs
             .saturating_mul(1_000)
             .min(fallback_dur_ms);
+        let raw_dur_ms = self
+            .live
+            .now_playing
+            .as_ref()
+            .map(|n| n.duration_ms.max(1_000))
+            .unwrap_or(fallback_dur_ms);
+        let out_trim_ms = self.active_crossfade_out_trim_ms(raw_dur_ms, cf_ms);
         let clear_scrub = self.timeline.step(
             dt,
             self.live.now_playing.as_ref(),
@@ -1848,6 +2059,9 @@ impl TvUiState {
             self.seek_scrub_target_ms,
             self.seek_scrub_debounce_secs,
             cf_phase,
+            cf_audio_prog,
+            cf_ms,
+            out_trim_ms,
         );
         if clear_scrub {
             self.seek_scrub_target_ms = None;
@@ -1864,8 +2078,8 @@ impl TvUiState {
             None => 0.0,
         };
         self.timeline.last_eval_time = Some(now_time);
-        let (cf_phase, _, _) = super::audio::crossfade_ui_snapshot();
-        self.step_timeline(dt, cf_phase);
+        let (cf_phase, cf_audio_prog, _) = super::audio::crossfade_ui_snapshot();
+        self.step_timeline(dt, cf_phase, cf_audio_prog, 0);
         (self.timeline.pos_ms(), self.timeline.duration_ms)
     }
 
@@ -2241,7 +2455,7 @@ impl TvUiState {
         } else {
             atomic_cf_ms
         };
-        self.step_timeline(dt, cf_phase);
+        self.step_timeline(dt, cf_phase, cf_audio_prog, effective_cf_ms);
         let active_uri_owned = self.live.now_playing.as_ref().and_then(|np| np.uri.clone());
         let up_next_candidate = if self.is_live_active() {
             self.up_next_live_ref().cloned()
@@ -13785,8 +13999,8 @@ fn render_player_sheet(
             let content_h = active_content_h + (idle_content_h - active_content_h) * idle_t;
             let right_top = cover_center.y - content_h * 0.5;
 
-            let interp_pos_ms = state.timeline.pos_ms();
-            let interp_dur_ms = state.timeline.duration_ms.max(1);
+            let seek_pos_ms = state.timeline.seekbar_pos_ms();
+            let seek_dur_ms = state.timeline.seekbar_duration_ms().max(1);
             let timeline_frac = state.timeline.visual_frac.clamp(0.0, 1.0);
             let timeline_out_frac = state.timeline.outgoing_frac.clamp(0.0, 1.0);
             let timeline_out_alpha = state.timeline.outgoing_alpha.clamp(0.0, 1.0);
@@ -13819,7 +14033,7 @@ fn render_player_sheet(
                 (
                     truncate_chars(&np.title, 26).into_owned(),
                     truncate_chars(&sub, 40).into_owned(),
-                    (np.duration_ms / 1000).max(1),
+                    (seek_dur_ms / 1000).max(1),
                     np.status_hint.clone(),
                 )
             } else if state.is_live_active() {
@@ -13833,7 +14047,7 @@ fn render_player_sheet(
                 (
                     track.title.to_string(),
                     format!("{} · {}", track.artist, track.album),
-                    track.duration_secs,
+                    (seek_dur_ms / 1000).max(1),
                     None,
                 )
             };
@@ -13919,26 +14133,6 @@ fn render_player_sheet(
                 bar_radius,
                 Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 + 28.0 * seek_t) as u8),
             );
-            // Subtle crossfade zone tint at the tail of the SeekBar when crossfade is enabled.
-            if state.live.crossfade_ms > 0 && interp_dur_ms > state.live.crossfade_ms + 2_000 {
-                let cf_frac =
-                    (state.live.crossfade_ms as f32 / interp_dur_ms as f32).clamp(0.0, 0.35);
-                let cf_w = (bar_rect.width() * cf_frac).max(bar_h);
-                let cf_rect = Rect::from_min_size(
-                    Pos2::new(bar_rect.right() - cf_w, bar_rect.top()),
-                    Vec2::new(cf_w, bar_rect.height()),
-                );
-                ui.painter().rect_filled(
-                    cf_rect,
-                    bar_radius,
-                    Color32::from_rgba_unmultiplied(
-                        0x1D,
-                        0xB9,
-                        0x54,
-                        (38.0 + 44.0 * timeline_cf_glow) as u8,
-                    ),
-                );
-            }
             // Outgoing track tail smoothly completes to 100% and fades out on track switch.
             if timeline_out_alpha > 0.01 && timeline_out_frac > 0.01 {
                 let out_w = (bar_rect.width() * timeline_out_frac).max(bar_h);
@@ -13987,7 +14181,7 @@ fn render_player_sheet(
             ui.painter().text(
                 Pos2::new(bar_rect.left(), bar_rect.bottom() + 10.0),
                 Align2::LEFT_TOP,
-                format_mm_ss(interp_pos_ms / 1000),
+                format_mm_ss(seek_pos_ms / 1000),
                 theme::medium(13.5),
                 palette.secondary,
             );
@@ -15202,13 +15396,16 @@ mod tests {
     #[test]
     fn timeline_visual_frac_glides_smoothly_on_track_switch() {
         let mut clock = TimelineClock::default();
+        // 6s crossfade -> 3s outgoing half trimmed from Track 1, 3s incoming half trimmed from Track 2.
+        let cf_ms: u32 = 6_000;
+        let out_half: u32 = cf_ms / 2; // 3_000 ms
         let mut np = crate::platform::webos::live_bridge::LiveNowPlaying {
             uri: Some("spotify:track:1111111111111111111111".into()),
             title: "One".into(),
             artist: "A".into(),
             album: "Alb".into(),
             duration_ms: 200_000,
-            position_ms: 196_000,
+            position_ms: 194_000,
             is_playing: true,
             local_audio_active: true,
             status_hint: None,
@@ -15222,49 +15419,100 @@ mod tests {
             None,
             0.0,
             crate::platform::webos::audio::CrossfadeUiPhase::Idle,
+            0.0,
+            cf_ms,
+            out_half,
         );
-        assert!((clock.visual_frac - 0.98).abs() < 0.02);
+        // Track 1 (no incoming crossfade, 3s outgoing half): effective duration is 197s.
+        assert_eq!(clock.seekbar_duration_ms(), 197_000);
+        assert!((clock.visual_frac - (194_000.0 / 197_000.0)).abs() < 0.02);
 
-        // Switch to Track 2 at 0 ms: Track 2 starts cleanly at 0% (no backward rewind),
-        // while outgoing_frac finishes smoothly toward 100% and fades out.
+        // CrossfadeNext switches np.uri to Track 2 (180s raw, 3s incoming + 3s outgoing -> 174s effective)
+        // at cf_audio_prog = 0.0. During the first half (0.0 -> 0.5), Track 1's SeekBar finishes smoothly
+        // to exact 100% (197s / 197s).
         np.uri = Some("spotify:track:2222222222222222222222".into());
+        np.duration_ms = 180_000;
         np.position_ms = 0;
         clock.step(
             0.016,
             Some(&np),
             0,
-            200_000,
+            180_000,
             None,
             0.0,
             crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
+            0.05,
+            cf_ms,
+            out_half,
         );
-        assert_eq!(clock.pos_ms(), 0);
         assert!(
-            clock.visual_frac < 0.01,
-            "incoming track must start cleanly at 0%, got {}",
+            clock.midpoint_hold.is_some(),
+            "first half of crossfade must hold outgoing Track 1 to finish to 100%"
+        );
+        assert_eq!(clock.seekbar_duration_ms(), 197_000);
+
+        // Advance smoothly to 50/50 crossfade midpoint (cf_audio_prog = 0.5, Track 2 raw pos = 3000 ms).
+        for step_i in 1..=25 {
+            let prog = 0.05 + (step_i as f32 / 25.0) * 0.45;
+            np.position_ms = (prog * cf_ms as f32) as u32;
+            clock.step(
+                0.12,
+                Some(&np),
+                0,
+                180_000,
+                None,
+                0.0,
+                crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
+                prog,
+                cf_ms,
+                out_half,
+            );
+        }
+        // At midpoint: Track 1 finished at exact 100% (outgoing_frac == 1.0) and Track 2 starts cleanly at 0% (0:00 / 2:54).
+        assert!(clock.midpoint_hold.is_none());
+        assert_eq!(clock.seekbar_duration_ms(), 174_000);
+        assert!(
+            clock.visual_frac < 0.02,
+            "Track 2 must start cleanly at 0% at crossfade midpoint, got {}",
             clock.visual_frac
         );
         assert!(
-            clock.outgoing_frac >= 0.98 && clock.outgoing_alpha > 0.9,
-            "outgoing track must finish smoothly to 100% and fade out, got frac={} alpha={}",
+            clock.outgoing_frac >= 0.99 && clock.outgoing_alpha > 0.5,
+            "Track 1 must reach exact 100% before fading out, got frac={} alpha={}",
             clock.outgoing_frac,
             clock.outgoing_alpha
         );
+
+        // Let outgoing fade settle and verify Track 2 plays cleanly toward 100% at raw 177s (180s - 3s).
         for _ in 0..45 {
             clock.step(
                 0.016,
                 Some(&np),
                 0,
-                200_000,
+                180_000,
                 None,
                 0.0,
                 crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
+                0.8,
+                cf_ms,
+                out_half,
             );
         }
-        assert!(
-            clock.outgoing_alpha < 0.01,
-            "outgoing ghost bar must fade out cleanly, got {}",
-            clock.outgoing_alpha
+        assert!(clock.outgoing_alpha < 0.05);
+        np.position_ms = 177_000;
+        clock.step(
+            0.016,
+            Some(&np),
+            0,
+            180_000,
+            None,
+            0.0,
+            crate::platform::webos::audio::CrossfadeUiPhase::Idle,
+            0.0,
+            cf_ms,
+            out_half,
         );
+        assert_eq!(clock.seekbar_pos_ms(), 174_000);
+        assert_eq!(clock.seekbar_duration_ms(), 174_000);
     }
 }
