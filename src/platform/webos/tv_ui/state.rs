@@ -37,6 +37,7 @@ pub struct TvUiState {
     pub press_pulse: f32,
     pub backdrop_colors_current: [[f32; 3]; 2],
     pub(super) timeline: TimelineClock,
+    pub(super) speaker_clock: SpeakerClockSmoother,
     pub seek_scrub_target_ms: Option<u32>,
     pub seek_scrub_debounce_secs: f32,
     pub seek_commit_hold_secs: f32,
@@ -200,6 +201,7 @@ impl Default for TvUiState {
             press_pulse: 0.0,
             backdrop_colors_current: [[24.0, 56.0, 42.0], [16.0, 22.0, 30.0]],
             timeline: TimelineClock::default(),
+            speaker_clock: SpeakerClockSmoother::default(),
             seek_scrub_target_ms: None,
             seek_scrub_debounce_secs: 0.0,
             seek_commit_hold_secs: 0.0,
@@ -750,7 +752,7 @@ impl TvUiState {
     }
 
     pub(super) fn commit_pending_seek(&mut self) {
-        const SEEK_COMMIT_HOLD_SECS: f32 = 0.55;
+        const SEEK_COMMIT_HOLD_SECS: f32 = 1.80;
         if let Some(target_ms) = self.seek_scrub_target_ms {
             let dur_ms = self
                 .live
@@ -815,13 +817,7 @@ impl TvUiState {
         if has_next { cf_ms / 2 } else { 0 }
     }
 
-    pub(super) fn step_timeline(
-        &mut self,
-        dt: f32,
-        cf_phase: super::audio::CrossfadeUiPhase,
-        cf_audio_prog: f32,
-        cf_ms: u32,
-    ) {
+    pub(super) fn step_timeline(&mut self, dt: f32, cf: super::audio::CrossfadeTelemetry) {
         let fallback_dur_ms = self.current_track().duration_secs.max(1) * 1_000;
         let fallback_pos_ms = self
             .progress_secs
@@ -833,7 +829,12 @@ impl TvUiState {
             .as_ref()
             .map(|n| n.duration_ms.max(1_000))
             .unwrap_or(fallback_dur_ms);
-        let out_trim_ms = self.active_crossfade_out_trim_ms(raw_dur_ms, cf_ms);
+        let cf_for_trim = if cf.duration_ms > 0 {
+            cf.duration_ms
+        } else {
+            cf.configured_ms
+        };
+        let out_trim_ms = self.active_crossfade_out_trim_ms(raw_dur_ms, cf_for_trim);
         let clear_scrub = self.timeline.step(
             dt,
             self.live.now_playing.as_ref(),
@@ -841,9 +842,7 @@ impl TvUiState {
             fallback_dur_ms,
             self.seek_scrub_target_ms,
             self.seek_scrub_debounce_secs,
-            cf_phase,
-            cf_audio_prog,
-            cf_ms,
+            cf,
             out_trim_ms,
         );
         if clear_scrub {
@@ -861,8 +860,10 @@ impl TvUiState {
             None => 0.0,
         };
         self.timeline.last_eval_time = Some(now_time);
-        let (cf_phase, cf_audio_prog, _) = super::audio::crossfade_ui_snapshot();
-        self.step_timeline(dt, cf_phase, cf_audio_prog, 0);
+        let mut cf = super::audio::crossfade_telemetry();
+        cf.configured_ms = 0;
+        cf.duration_ms = 0;
+        self.step_timeline(dt, cf);
         (self.timeline.pos_ms(), self.timeline.duration_ms)
     }
 
@@ -964,9 +965,15 @@ impl TvUiState {
             || (self.lyrics_panel_visual - if self.lyrics_open { 1.0 } else { 0.0 }).abs() > 0.004
             || (self.search_kb_visual - if self.search_kb_open { 1.0 } else { 0.0 }).abs() > 0.004
             || fluid_focus_is_animating();
-        let (cf_phase, _, _) = super::audio::crossfade_ui_snapshot();
-        let droplet_animating = self.droplet.is_animating()
+        let cf_phase = super::audio::crossfade_telemetry().phase;
+        let timeline_60fps_active = self.player_open
+            && self.is_playing
+            && !self.sleep_screen_blanked
+            && !self.visualizer_open;
+        let droplet_animating = timeline_60fps_active
+            || self.droplet.is_animating()
             || self.timeline.is_visual_settling()
+            || self.seek_scrub_debounce_secs > 0.0
             || track_trans_moving
             || page_scroll_moving
             || fluid_ui_moving
@@ -1231,26 +1238,27 @@ impl TvUiState {
             self.track_trans_progress = (self.track_trans_progress + dt / 0.42).min(1.0);
         }
 
-        // Single-source-of-truth 60 FPS timeline + Up-Next droplet & outline update.
-        let (cf_phase, cf_audio_prog, atomic_cf_ms) = super::audio::crossfade_ui_snapshot();
-        let effective_cf_ms = if self.is_live_active() {
-            self.live.crossfade_ms
-        } else {
-            atomic_cf_ms
-        };
-        self.step_timeline(dt, cf_phase, cf_audio_prog, effective_cf_ms);
-        let active_uri_owned = self.live.now_playing.as_ref().and_then(|np| np.uri.clone());
-        let up_next_candidate = if self.is_live_active() {
-            self.up_next_live_ref().cloned()
-        } else {
-            self.up_next_track()
-        };
+        // Single-source-of-truth 60 FPS speaker-locked timeline + Up-Next droplet & outline update.
         let playing_now = self
             .live
             .now_playing
             .as_ref()
             .map(|np| np.is_playing)
             .unwrap_or(self.is_playing);
+        let mut cf = self.speaker_clock.sample(dt, playing_now);
+        if self.is_live_active() {
+            cf.configured_ms = self.live.crossfade_ms;
+            if !cf.speaker_locked {
+                cf.duration_ms = self.live.crossfade_ms;
+            }
+        }
+        self.step_timeline(dt, cf);
+        let active_uri_owned = self.live.now_playing.as_ref().and_then(|np| np.uri.clone());
+        let up_next_candidate = if self.is_live_active() {
+            self.up_next_live_ref().cloned()
+        } else {
+            self.up_next_track()
+        };
         self.droplet.step(
             dt,
             active_uri_owned.as_deref(),
@@ -1258,9 +1266,7 @@ impl TvUiState {
             playing_now,
             self.timeline.pos_ms(),
             self.timeline.duration_ms,
-            effective_cf_ms,
-            cf_phase,
-            cf_audio_prog,
+            cf,
         );
 
         // Smooth idle UI fade-out after 15 seconds of inactivity in the player / lyrics view.

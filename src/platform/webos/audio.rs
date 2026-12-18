@@ -114,9 +114,10 @@ const GAIN_SCALE: u32 = 1 << 24;
 pub const TRACK_TRANSITION_FADE_IN_MS: u32 = 450;
 
 pub use super::crossfade::{
-    CROSSFADE_CUSHION_MS, CrossfadeCurve, CrossfadeUiPhase, DEFAULT_CROSSFADE_MS, MAX_CROSSFADE_MS,
-    arm_crossfade_handoff, begin_crossfade_capture, cancel_crossfade, crossfade_curve,
-    crossfade_ms, crossfade_progress, crossfade_smart_silence, crossfade_status_label,
+    CROSSFADE_CUSHION_MS, CrossfadeCurve, CrossfadeTelemetry, CrossfadeUiPhase,
+    DEFAULT_CROSSFADE_MS, MAX_CROSSFADE_MS, arm_crossfade_handoff, begin_crossfade_capture,
+    cancel_crossfade, crossfade_curve, crossfade_ms, crossfade_progress, crossfade_smart_silence,
+    crossfade_status_label, crossfade_telemetry, crossfade_telemetry_at_frame,
     crossfade_ui_snapshot, effective_cushion_ms, has_captured_crossfade_tail, is_crossfade_active,
     is_crossfade_capturing_or_ready, is_crossfade_tail_ready, set_crossfade_curve,
     set_crossfade_ms, set_crossfade_smart_silence,
@@ -124,12 +125,32 @@ pub use super::crossfade::{
 
 /// Lock-free snapshot of the current audio ring fill level in milliseconds (for diagnostics/FPS log).
 static LAST_RING_BUFFERED_MS: AtomicU32 = AtomicU32::new(0);
+/// Lock-free monotonic speaker stream frame counter updated inside the live SDL audio callback.
+static ACTIVE_SPEAKER_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Negotiated output sample rate of the active live audio stream.
+static ACTIVE_SPEAKER_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
 
 /// Returns the most recently observed audio ring buffer fill level in milliseconds.
 #[must_use]
 #[inline]
 pub fn current_ring_buffered_ms() -> u32 {
     LAST_RING_BUFFERED_MS.load(Ordering::Relaxed)
+}
+
+/// Returns the monotonic stream frame index currently exiting the live SDL audio callback.
+#[must_use]
+#[inline]
+pub fn current_speaker_frame() -> u64 {
+    ACTIVE_SPEAKER_FRAME.load(Ordering::Acquire)
+}
+
+/// Returns the negotiated output sample rate of the live audio stream (default 48 kHz).
+#[must_use]
+#[inline]
+pub fn current_speaker_sample_rate() -> u32 {
+    ACTIVE_SPEAKER_SAMPLE_RATE
+        .load(Ordering::Relaxed)
+        .max(8_000)
 }
 use super::crossfade::{CaptureStep, CrossfadeEngine};
 
@@ -1113,6 +1134,9 @@ struct SpscRingInner {
     read_pos: CachePadded<AtomicUsize>,
     consumed_flush_generation: AtomicU64,
     played_frames: AtomicU64,
+    /// Monotonic consumer stream frame position (`played_frames` + flushed frames),
+    /// matching producer `written_frames` one-to-one even across seeks/flushes.
+    stream_read_frames: AtomicU64,
     underrun_callbacks: AtomicU64,
     /// Producer-owned cache line (`push_s16` / `request_flush`).
     write_pos: CachePadded<AtomicUsize>,
@@ -1163,6 +1187,7 @@ impl AudioRingBuffer {
                 consumed_flush_generation: AtomicU64::new(0),
                 written_frames: AtomicU64::new(0),
                 played_frames: AtomicU64::new(0),
+                stream_read_frames: AtomicU64::new(0),
                 underrun_callbacks: AtomicU64::new(0),
                 dropped_samples: AtomicU64::new(0),
             }),
@@ -1307,7 +1332,13 @@ impl AudioRingBuffer {
         let mut r = self.inner.read_pos.load(Ordering::Relaxed);
         if flush_gen != consumed_gen {
             let target = self.inner.flush_target_pos.load(Ordering::Acquire);
-            if target.wrapping_sub(r) <= self.inner.capacity {
+            let skipped = target.wrapping_sub(r);
+            if skipped <= self.inner.capacity {
+                let ch = self.inner.channels.load(Ordering::Relaxed).max(1);
+                let skipped_frames = if ch == 2 { skipped >> 1 } else { skipped / ch };
+                self.inner
+                    .stream_read_frames
+                    .fetch_add(skipped_frames as u64, Ordering::Relaxed);
                 r = target;
                 self.inner.read_pos.store(r, Ordering::Release);
             }
@@ -1340,6 +1371,9 @@ impl AudioRingBuffer {
             self.inner
                 .played_frames
                 .fetch_add(frames as u64, Ordering::Relaxed);
+            self.inner
+                .stream_read_frames
+                .fetch_add(frames as u64, Ordering::Relaxed);
             let remaining = avail.saturating_sub(to_read);
             LAST_RING_BUFFERED_MS.store((remaining / 96) as u32, Ordering::Relaxed);
         }
@@ -1360,6 +1394,10 @@ impl AudioRingBuffer {
     /// Real-time safe: zero locks, zero allocations, zero syscalls, zero panics.
     pub fn drain_into_with_rt(&self, out: &mut [i16], rt: &RtAudioState) {
         let to_read = self.drain_into_raw(out);
+        ACTIVE_SPEAKER_FRAME.store(
+            self.inner.stream_read_frames.load(Ordering::Relaxed),
+            Ordering::Release,
+        );
         if out.is_empty() {
             return;
         }
@@ -3385,13 +3423,19 @@ impl Sink for WebOsAudioSink {
         }
 
         // Mix / TransportFade branch.
+        let mut latch_speaker_mix_total_frames: u64 = 0;
         if self.crossfade.is_mixing() {
+            let is_first_mix_packet = self.crossfade.mix_pos_frames() == 0;
+            let planned_total_frames = self.crossfade.mix_total_frames() as u64;
             if self
                 .crossfade
                 .mix_incoming_in_place(&mut self.output.scratch_f32)
             {
                 // Smart Silence skipped pure leading digital silence on Track B.
                 return Ok(());
+            }
+            if is_first_mix_packet && planned_total_frames > 0 {
+                latch_speaker_mix_total_frames = planned_total_frames;
             }
             // Cooperative UI-safe pacing during Track B burst decode/mixing on dual-core ARMv7:
             // when ring cushion is healthy (>= 900 ms), yield a 2 ms slice every 12 ms so the
@@ -3458,6 +3502,16 @@ impl Sink for WebOsAudioSink {
             )));
         }
 
+        if !self.output.headless {
+            ACTIVE_SPEAKER_SAMPLE_RATE.store(out_rate.max(8_000), Ordering::Relaxed);
+            if latch_speaker_mix_total_frames > 0 {
+                super::crossfade::record_speaker_mix_window(
+                    self.output.ring().written_frames(),
+                    latch_speaker_mix_total_frames,
+                    out_rate,
+                );
+            }
+        }
         self.output.ring().push_s16(&self.output.scratch_i16);
         Ok(())
     }

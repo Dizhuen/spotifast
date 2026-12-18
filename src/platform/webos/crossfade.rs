@@ -297,6 +297,14 @@ static CROSSFADE_CANCEL_SEQ: AtomicU64 = AtomicU64::new(0);
 static CROSSFADE_PROGRESS_PER_MILLE: AtomicU32 = AtomicU32::new(0);
 static CROSSFADE_TAIL_CAPTURED_SAMPLES: AtomicU32 = AtomicU32::new(0);
 static CROSSFADE_TAIL_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
+/// Exact SPSC ring frame where the first mixed packet entered the speaker buffer (`0` = none).
+static MIX_START_SPEAKER_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Exact post-Smart-Silence mixed frame count pushed into the speaker buffer.
+static MIX_TOTAL_SPEAKER_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Negotiated output sample rate for the active speaker mix window.
+static MIX_SPEAKER_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
+/// Monotonic generation ID incremented each time a new speaker mix window is latched.
+static MIX_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Sets the crossfade duration in milliseconds (`0..=12_000`; `0` disables crossfade).
 pub fn set_crossfade_ms(ms: u32) {
@@ -333,6 +341,8 @@ pub fn crossfade_smart_silence() -> bool {
 
 /// Signals the audio sink to start capturing the outgoing track's tail.
 pub fn begin_crossfade_capture() {
+    MIX_START_SPEAKER_FRAME.store(0, Ordering::Release);
+    MIX_TOTAL_SPEAKER_FRAMES.store(0, Ordering::Release);
     CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
     CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
     let seq = CROSSFADE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
@@ -387,20 +397,121 @@ pub fn crossfade_progress() -> f32 {
     (CROSSFADE_PROGRESS_PER_MILLE.load(Ordering::Relaxed) as f32 / 1_000.0).clamp(0.0, 1.0)
 }
 
-/// Lock-free UI snapshot returning `(phase, mix_progress_0_to_1, configured_crossfade_ms)`.
+/// Speaker-synchronized crossfade telemetry for 60 FPS timeline & droplet rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CrossfadeTelemetry {
+    /// Active lifecycle phase as heard at the speakers.
+    pub phase: CrossfadeUiPhase,
+    /// Exact audible mix progress in `0.0..=1.0` (`0.5` = exact 50/50 midpoint, `1.0` = end).
+    pub progress: f32,
+    /// Effective mix duration in milliseconds (post-Smart-Silence trim, or configured `cf_ms`).
+    pub duration_ms: u32,
+    /// User-configured crossfade duration in milliseconds (`0..=12_000`).
+    pub configured_ms: u32,
+    /// `true` when derived directly from the hardware speaker ring clock.
+    pub speaker_locked: bool,
+    /// Remaining Track A cushion in milliseconds before audible mixing begins (`0` once mixing).
+    pub cushion_remaining_ms: u32,
+    /// Monotonic generation ID incremented once per speaker mix window.
+    pub mix_generation: u64,
+}
+
+/// Latches the exact SPSC ring frame boundaries of a crossfade mix right before its first
+/// blended packet enters the speaker ring buffer.
+pub fn record_speaker_mix_window(start_frame: u64, total_frames: u64, sample_rate: u32) {
+    if total_frames == 0 {
+        return;
+    }
+    MIX_SPEAKER_SAMPLE_RATE.store(sample_rate.max(8_000), Ordering::Release);
+    MIX_TOTAL_SPEAKER_FRAMES.store(total_frames, Ordering::Release);
+    // Offset by 1 so `0` unambiguously means "no latched speaker window".
+    MIX_START_SPEAKER_FRAME.store(start_frame.saturating_add(1), Ordering::Release);
+    MIX_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Evaluates lock-free speaker-synchronized crossfade telemetry for a given speaker frame
+/// (allowing sub-quantum 60 FPS interpolation on the UI thread without syscalls in the RT audio callback).
 #[inline]
-pub fn crossfade_ui_snapshot() -> (CrossfadeUiPhase, f32, u32) {
+#[must_use]
+pub fn crossfade_telemetry_at_frame(speaker_frame: u64) -> CrossfadeTelemetry {
+    let cfg_ms = crossfade_ms();
+    let raw_start = MIX_START_SPEAKER_FRAME.load(Ordering::Acquire);
+    let total = MIX_TOTAL_SPEAKER_FRAMES.load(Ordering::Acquire);
+    let mix_gen = MIX_GENERATION.load(Ordering::Acquire);
+
+    if raw_start > 0 && total > 0 {
+        let start = raw_start - 1;
+        let sr = u64::from(MIX_SPEAKER_SAMPLE_RATE.load(Ordering::Acquire).max(8_000));
+        let eff_dur_ms = ((total.saturating_mul(1_000)) / sr).max(1) as u32;
+        if speaker_frame < start {
+            let cushion_rem_ms = (((start - speaker_frame).saturating_mul(1_000)) / sr) as u32;
+            return CrossfadeTelemetry {
+                phase: CrossfadeUiPhase::Preparing,
+                progress: 0.0,
+                duration_ms: eff_dur_ms,
+                configured_ms: cfg_ms,
+                speaker_locked: true,
+                cushion_remaining_ms: cushion_rem_ms,
+                mix_generation: mix_gen,
+            };
+        }
+        let end = start.saturating_add(total);
+        if speaker_frame < end {
+            let progress = ((speaker_frame - start) as f32 / (total as f32)).clamp(0.0, 1.0);
+            return CrossfadeTelemetry {
+                phase: CrossfadeUiPhase::Mixing,
+                progress,
+                duration_ms: eff_dur_ms,
+                configured_ms: cfg_ms,
+                speaker_locked: true,
+                cushion_remaining_ms: 0,
+                mix_generation: mix_gen,
+            };
+        }
+        return CrossfadeTelemetry {
+            phase: CrossfadeUiPhase::Idle,
+            progress: 0.0,
+            duration_ms: eff_dur_ms,
+            configured_ms: cfg_ms,
+            speaker_locked: true,
+            cushion_remaining_ms: 0,
+            mix_generation: mix_gen,
+        };
+    }
+
     let phase = match CROSSFADE_PHASE.load(Ordering::Acquire) {
         PHASE_CAPTURING | PHASE_TAIL_READY | PHASE_HANDOFF_ARMED => CrossfadeUiPhase::Preparing,
         PHASE_MIXING => CrossfadeUiPhase::Mixing,
         _ => CrossfadeUiPhase::Idle,
     };
-    let prog = if phase == CrossfadeUiPhase::Mixing {
+    let progress = if phase == CrossfadeUiPhase::Mixing {
         crossfade_progress()
     } else {
         0.0
     };
-    (phase, prog, crossfade_ms())
+    CrossfadeTelemetry {
+        phase,
+        progress,
+        duration_ms: cfg_ms,
+        configured_ms: cfg_ms,
+        speaker_locked: false,
+        cushion_remaining_ms: 0,
+        mix_generation: mix_gen,
+    }
+}
+
+/// Lock-free speaker-synchronized crossfade telemetry using the current hardware ring frame.
+#[inline]
+#[must_use]
+pub fn crossfade_telemetry() -> CrossfadeTelemetry {
+    crossfade_telemetry_at_frame(super::audio::current_speaker_frame())
+}
+
+/// Lock-free UI snapshot returning `(phase, mix_progress_0_to_1, configured_crossfade_ms)`.
+#[inline]
+pub fn crossfade_ui_snapshot() -> (CrossfadeUiPhase, f32, u32) {
+    let t = crossfade_telemetry();
+    (t.phase, t.progress, t.configured_ms)
 }
 
 /// Compact diagnostic status string for per-second FPS/telemetry logging.
@@ -462,6 +573,8 @@ pub fn cancel_crossfade() {
     let prev = CROSSFADE_PHASE.swap(PHASE_IDLE, Ordering::AcqRel);
     let seq = CROSSFADE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     CROSSFADE_CANCEL_SEQ.store(seq, Ordering::Release);
+    MIX_START_SPEAKER_FRAME.store(0, Ordering::Release);
+    MIX_TOTAL_SPEAKER_FRAMES.store(0, Ordering::Release);
     CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
     CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
     if prev != PHASE_IDLE {
@@ -581,6 +694,16 @@ impl CrossfadeEngine {
     #[inline]
     pub fn is_mixing(&self) -> bool {
         self.mixing
+    }
+
+    #[inline]
+    pub fn mix_pos_frames(&self) -> usize {
+        self.mix_pos_frames
+    }
+
+    #[inline]
+    pub fn mix_total_frames(&self) -> usize {
+        self.mix_total_frames
     }
 
     #[inline]

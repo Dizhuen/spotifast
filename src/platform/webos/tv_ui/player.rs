@@ -938,17 +938,8 @@ pub(super) fn render_player_sheet(
                 && !state.sleep_screen_blanked
                 && !state.visualizer_open
             {
-                if state.is_animating() || state.seek_scrub_debounce_secs > 0.0 {
-                    ui.ctx().request_repaint();
-                } else if state.idle_secs < 15.0 {
-                    // Smooth 20 Hz timeline glide while active without burning Mali-400 at 60+ FPS.
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(50));
-                } else {
-                    // Gentle 10 Hz glide in idle mode so the visible SeekBar stays fluid.
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(100));
-                }
+                // Locked 60 FPS timeline & droplet progression while the player is visible and playing.
+                ui.ctx().request_repaint();
             }
 
             let (p_title, p_sub, p_dur_secs, p_hint) = if let Some(ref np) = state.live.now_playing
@@ -1342,11 +1333,7 @@ pub(super) fn render_player_sheet(
         && !state.queue_open
         && !state.sleep_open
         && !state.visualizer_open
-        && let Some(next_tr) = state
-            .droplet
-            .displayed
-            .clone()
-            .or_else(|| state.up_next_track())
+        && let Some(next_tr) = state.droplet.visible_track(state.up_next_track())
     {
         paint_up_next_droplet(
             ui,

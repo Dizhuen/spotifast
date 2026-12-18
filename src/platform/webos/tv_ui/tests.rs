@@ -823,7 +823,9 @@ fn rapid_seek_debounces_into_single_live_seek_command() {
 }
 
 #[test]
-fn droplet_outline_sweeps_monotonically_through_crossfade_without_stalling() {
+fn droplet_12s_crossfade_exact_half_at_6s_and_complete_at_12s() {
+    use crate::platform::webos::audio::{CrossfadeTelemetry, CrossfadeUiPhase};
+
     let track_b = LiveTrackItem {
         uri: "spotify:track:bbbbbbbbbbbbbbbbbbbbbb".into(),
         title: "Track B".into(),
@@ -842,283 +844,435 @@ fn droplet_outline_sweeps_monotonically_through_crossfade_without_stalling() {
     };
 
     let mut ctrl = DropletOutlineController::default();
-    let cf_ms = 6_000u32;
-    let dur_ms = 200_000u32;
-
-    // 1. Mid-track: idle, ring at 0.
-    ctrl.step(
-        0.016,
-        Some("spotify:track:aaaaaaaaaaaaaaaaaaaaaa"),
-        Some(track_b.clone()),
-        true,
-        100_000,
-        dur_ms,
-        cf_ms,
-        crate::platform::webos::audio::CrossfadeUiPhase::Idle,
-        0.0,
-    );
-    assert_eq!(ctrl.phase, DropletPhase::Idle);
-    assert_eq!(ctrl.ring_progress, 0.0);
-
-    // 2. Enter 3s pre-lead window (rem = 9000 -> 7000 ms): must sweep monotonically.
-    let mut prev = 0.0_f32;
-    for i in 0..120 {
-        let pos = 190_500 + i * 25;
-        ctrl.step(
-            0.025,
-            Some("spotify:track:aaaaaaaaaaaaaaaaaaaaaa"),
-            Some(track_b.clone()),
-            true,
-            pos,
-            dur_ms,
-            cf_ms,
-            crate::platform::webos::audio::CrossfadeUiPhase::Idle,
-            0.0,
-        );
-        assert!(
-            ctrl.ring_progress >= prev - 1e-5,
-            "pre-lead ring moved backward: prev={prev}, cur={}",
-            ctrl.ring_progress
-        );
-        prev = ctrl.ring_progress;
-    }
-    assert_eq!(ctrl.phase, DropletPhase::Countdown);
-    assert!(prev > 0.15, "expected pre-lead progress > 0.15, got {prev}");
-
-    // 3. Audio enters Preparing -> Mixing and Track B becomes active:
-    // ring must NEVER freeze or drop backward, and must reach 1.0 cleanly.
-    for step_i in 0..260 {
-        let t = step_i as f32 / 240.0;
-        let phase = if step_i < 20 {
-            crate::platform::webos::audio::CrossfadeUiPhase::Preparing
-        } else if step_i < 240 {
-            crate::platform::webos::audio::CrossfadeUiPhase::Mixing
-        } else {
-            crate::platform::webos::audio::CrossfadeUiPhase::Idle
-        };
-        let active = if step_i < 25 {
-            "spotify:track:aaaaaaaaaaaaaaaaaaaaaa"
-        } else {
-            "spotify:track:bbbbbbbbbbbbbbbbbbbbbb"
-        };
-        ctrl.step(
-            0.025,
-            Some(active),
-            Some(track_c.clone()),
-            true,
-            if step_i < 25 {
-                194_000
-            } else {
-                (step_i - 25) * 25
-            },
-            dur_ms,
-            cf_ms,
-            phase,
-            t.clamp(0.0, 1.0),
-        );
-        if matches!(
-            ctrl.phase,
-            DropletPhase::CrossfadeMix | DropletPhase::FadingOut
-        ) {
-            assert!(
-                ctrl.ring_progress >= prev - 1e-5,
-                "crossfade ring moved backward at step {step_i}: prev={prev}, cur={}",
-                ctrl.ring_progress
-            );
-            prev = ctrl.ring_progress;
-        }
-    }
-    assert!(
-        prev >= 0.99,
-        "crossfade ring failed to reach 1.0: prev={prev}"
-    );
-
-    // 4. Even if audio crossfade lingers in Mixing after the ring completes, Track C must
-    //    glide in WITHOUT re-triggering a second outline ring, hold calmly, then fade smoothly.
-    for i in 0..45 {
-        let cf_p = if i < 25 {
-            crate::platform::webos::audio::CrossfadeUiPhase::Mixing
-        } else {
-            crate::platform::webos::audio::CrossfadeUiPhase::Idle
-        };
-        ctrl.step(
-            0.025,
-            Some("spotify:track:bbbbbbbbbbbbbbbbbbbbbb"),
-            Some(track_c.clone()),
-            true,
-            8_000 + i * 25,
-            dur_ms,
-            cf_ms,
-            cf_p,
-            if i < 25 { 1.0 } else { 0.0 },
-        );
-        if matches!(
-            ctrl.phase,
-            DropletPhase::FadingIn | DropletPhase::PostFadeHold
-        ) {
-            assert_eq!(
-                ctrl.ring_progress, 0.0,
-                "post-crossfade reveal must not draw an outline ring"
-            );
-            assert_eq!(ctrl.ring_alpha, 0.0);
-            assert_ne!(ctrl.phase, DropletPhase::CrossfadeMix);
-        }
-    }
-    assert_eq!(ctrl.phase, DropletPhase::PostFadeHold);
-    assert!(
-        ctrl.hold_alpha > 0.9,
-        "droplet should remain smoothly visible during post-crossfade hold"
-    );
-    assert_eq!(
-        ctrl.displayed.as_ref().map(|t| t.uri.as_str()),
-        Some("spotify:track:cccccccccccccccccccccc")
-    );
-
-    // 5. After the calm hold period elapses, hold_alpha decays smoothly to 0.0 -> Idle.
-    for i in 0..160 {
-        ctrl.step(
-            0.025,
-            Some("spotify:track:bbbbbbbbbbbbbbbbbbbbbb"),
-            Some(track_c.clone()),
-            true,
-            10_000 + i * 25,
-            dur_ms,
-            cf_ms,
-            crate::platform::webos::audio::CrossfadeUiPhase::Idle,
-            0.0,
-        );
-        assert_eq!(ctrl.ring_progress, 0.0);
-    }
-    assert_eq!(ctrl.phase, DropletPhase::Idle);
-    assert_eq!(ctrl.hold_alpha, 0.0);
-    assert_eq!(
-        ctrl.displayed.as_ref().map(|t| t.uri.as_str()),
-        Some("spotify:track:cccccccccccccccccccccc")
-    );
-    assert_eq!(ctrl.ring_progress, 0.0);
-}
-
-#[test]
-fn timeline_visual_frac_glides_smoothly_on_track_switch() {
     let mut clock = TimelineClock::default();
-    // 6s crossfade -> 3s outgoing half trimmed from Track 1, 3s incoming half trimmed from Track 2.
-    let cf_ms: u32 = 6_000;
-    let out_half: u32 = cf_ms / 2; // 3_000 ms
+    let cf_ms: u32 = 12_000;
+    let out_half: u32 = cf_ms / 2; // 6_000 ms
+    let dur_a: u32 = 200_000;
+    let dur_b: u32 = 180_000;
+
     let mut np = crate::platform::webos::live_bridge::LiveNowPlaying {
-        uri: Some("spotify:track:1111111111111111111111".into()),
-        title: "One".into(),
-        artist: "A".into(),
-        album: "Alb".into(),
-        duration_ms: 200_000,
-        position_ms: 194_000,
+        uri: Some("spotify:track:aaaaaaaaaaaaaaaaaaaaaa".into()),
+        title: "Track A".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_ms: dur_a,
+        position_ms: 184_000,
         is_playing: true,
         local_audio_active: true,
         status_hint: None,
         image_url: None,
     };
+
+    let cf_idle = CrossfadeTelemetry {
+        phase: CrossfadeUiPhase::Idle,
+        progress: 0.0,
+        duration_ms: cf_ms,
+        configured_ms: cf_ms,
+        speaker_locked: true,
+        cushion_remaining_ms: 0,
+        mix_generation: 0,
+    };
     clock.step(
-        0.016,
+        1.0 / 60.0,
+        Some(&np),
+        0,
+        dur_a,
+        None,
+        0.0,
+        cf_idle,
+        out_half,
+    );
+    ctrl.step(
+        1.0 / 60.0,
+        np.uri.as_deref(),
+        Some(track_b.clone()),
+        true,
+        clock.pos_ms(),
+        dur_a,
+        cf_idle,
+    );
+    assert_eq!(ctrl.phase, DropletPhase::Idle);
+    assert_eq!(ctrl.ring_progress, 0.0);
+    assert_eq!(clock.seekbar_duration_ms(), 194_000); // 200s - 6s out_trim
+
+    // 1. Preparing phase (Track A cushion draining for 2.0s before audible crossfade starts):
+    //    Droplet wakes smoothly into Arming, ring MUST stay at exact 0.0 (no premature sweep!).
+    np.uri = Some("spotify:track:bbbbbbbbbbbbbbbbbbbbbb".into());
+    np.duration_ms = dur_b;
+    np.position_ms = 0;
+    for i in 0..120 {
+        let cf_prep = CrossfadeTelemetry {
+            phase: CrossfadeUiPhase::Preparing,
+            progress: 0.0,
+            duration_ms: cf_ms,
+            configured_ms: cf_ms,
+            speaker_locked: true,
+            cushion_remaining_ms: 2_000_u32.saturating_sub(i * 16),
+            mix_generation: 1,
+        };
+        clock.step(
+            1.0 / 60.0,
+            Some(&np),
+            0,
+            dur_b,
+            None,
+            0.0,
+            cf_prep,
+            out_half,
+        );
+        ctrl.step(
+            1.0 / 60.0,
+            np.uri.as_deref(),
+            Some(track_c.clone()),
+            true,
+            clock.pos_ms(),
+            dur_b,
+            cf_prep,
+        );
+        assert_eq!(
+            ctrl.ring_progress, 0.0,
+            "ring must remain 0.0 during Preparing cushion drain"
+        );
+        assert!(
+            clock.midpoint_hold.is_some(),
+            "timeline must hold Track A during Preparing cushion drain"
+        );
+    }
+    assert_eq!(ctrl.phase, DropletPhase::Arming);
+    assert!(ctrl.hold_alpha >= 0.99);
+
+    // 2. Audible 12s crossfade at 60 FPS (720 frames):
+    //    - At t = 6.0s (frame 360): ring_progress == 0.500 (exact half!), Track A hits 100%, Track B starts at 0:00!
+    //    - At t = 12.0s (frame 720): ring_progress == 1.000 (exact completion!) -> CompletingOut!
+    let mut prev_ring = 0.0_f32;
+    let mut checked_midpoint = false;
+    for frame in 0..=720 {
+        let prog = (frame as f32 / 720.0).clamp(0.0, 1.0);
+        np.position_ms = (prog * cf_ms as f32).round() as u32;
+        let cf_mix = CrossfadeTelemetry {
+            phase: CrossfadeUiPhase::Mixing,
+            progress: prog,
+            duration_ms: cf_ms,
+            configured_ms: cf_ms,
+            speaker_locked: true,
+            cushion_remaining_ms: 0,
+            mix_generation: 1,
+        };
+        clock.step(1.0 / 60.0, Some(&np), 0, dur_b, None, 0.0, cf_mix, out_half);
+        ctrl.step(
+            1.0 / 60.0,
+            np.uri.as_deref(),
+            Some(track_c.clone()),
+            true,
+            clock.pos_ms(),
+            dur_b,
+            cf_mix,
+        );
+        if matches!(
+            ctrl.phase,
+            DropletPhase::CrossfadeSweep | DropletPhase::CompletingOut
+        ) {
+            assert!(
+                ctrl.ring_progress >= prev_ring - 1e-5,
+                "ring moved backward at frame {frame}: prev={prev_ring}, cur={}",
+                ctrl.ring_progress
+            );
+            prev_ring = ctrl.ring_progress;
+        }
+        if frame == 360 {
+            checked_midpoint = true;
+            assert!(
+                (ctrl.ring_progress - 0.5).abs() < 0.002,
+                "at 6s midpoint of 12s crossfade, ring must be exact 0.500, got {}",
+                ctrl.ring_progress
+            );
+            assert!(
+                clock.midpoint_hold.is_none(),
+                "at 6s midpoint, Track A hold must hand off to Track B"
+            );
+            assert!(
+                clock.outgoing_frac >= 0.99 && clock.outgoing_alpha > 0.5,
+                "Track A must complete to exact 100% at midpoint"
+            );
+            assert_eq!(clock.seekbar_duration_ms(), 168_000); // 180s - 6s in - 6s out
+            assert!(
+                clock.visual_frac < 0.01,
+                "Track B must start cleanly at 0:00 at midpoint, got {}",
+                clock.visual_frac
+            );
+        }
+    }
+    assert!(checked_midpoint);
+    assert!(
+        (prev_ring - 1.0).abs() < 0.004,
+        "at 12s end of crossfade, ring must be exact 1.000, got {prev_ring}"
+    );
+    assert_eq!(ctrl.phase, DropletPhase::CompletingOut);
+
+    // 3. Even if audio lingers in Mixing with same generation, Track C glides in with ZERO outline.
+    for i in 0..80 {
+        let cf_post = CrossfadeTelemetry {
+            phase: if i < 25 {
+                CrossfadeUiPhase::Mixing
+            } else {
+                CrossfadeUiPhase::Idle
+            },
+            progress: if i < 25 { 1.0 } else { 0.0 },
+            duration_ms: cf_ms,
+            configured_ms: cf_ms,
+            speaker_locked: true,
+            cushion_remaining_ms: 0,
+            mix_generation: 1,
+        };
+        ctrl.step(
+            1.0 / 60.0,
+            np.uri.as_deref(),
+            Some(track_c.clone()),
+            true,
+            12_000 + i * 16,
+            dur_b,
+            cf_post,
+        );
+        if matches!(
+            ctrl.phase,
+            DropletPhase::RevealingIn | DropletPhase::PostRevealHold
+        ) {
+            assert_eq!(
+                ctrl.ring_progress, 0.0,
+                "post-crossfade reveal must have zero outline"
+            );
+            assert_eq!(ctrl.ring_alpha, 0.0);
+        }
+    }
+    assert_eq!(ctrl.phase, DropletPhase::PostRevealHold);
+    assert!(ctrl.hold_alpha > 0.9);
+    assert_eq!(
+        ctrl.displayed.as_ref().map(|t| t.uri.as_str()),
+        Some("spotify:track:cccccccccccccccccccccc")
+    );
+
+    // 4. Calm hold expires smoothly to Idle with zero outline.
+    for i in 0..220 {
+        ctrl.step(
+            1.0 / 60.0,
+            np.uri.as_deref(),
+            Some(track_c.clone()),
+            true,
+            14_000 + i * 16,
+            dur_b,
+            cf_idle,
+        );
+        assert_eq!(ctrl.ring_progress, 0.0);
+    }
+    assert_eq!(ctrl.phase, DropletPhase::Idle);
+    assert_eq!(ctrl.hold_alpha, 0.0);
+}
+
+#[test]
+fn droplet_crossfade_pauses_and_cancels_cleanly_mid_mix() {
+    use crate::platform::webos::audio::{CrossfadeTelemetry, CrossfadeUiPhase};
+
+    let track_b = LiveTrackItem {
+        uri: "spotify:track:bbbbbbbbbbbbbbbbbbbbbb".into(),
+        title: "Track B".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_ms: 200_000,
+        image_url: None,
+    };
+    let mut ctrl = DropletOutlineController::default();
+    let cf_mid = CrossfadeTelemetry {
+        phase: CrossfadeUiPhase::Mixing,
+        progress: 0.40,
+        duration_ms: 12_000,
+        configured_ms: 12_000,
+        speaker_locked: true,
+        cushion_remaining_ms: 0,
+        mix_generation: 2,
+    };
+    ctrl.step(
+        1.0 / 60.0,
+        Some("spotify:track:a"),
+        Some(track_b.clone()),
+        true,
+        190_000,
+        200_000,
+        cf_mid,
+    );
+    assert_eq!(ctrl.phase, DropletPhase::CrossfadeSweep);
+    assert!((ctrl.ring_progress - 0.40).abs() < 1e-4);
+
+    // Pausing for 2 seconds keeps ring frozen at 0.40 without falsely completing.
+    for _ in 0..120 {
+        ctrl.step(
+            1.0 / 60.0,
+            Some("spotify:track:a"),
+            Some(track_b.clone()),
+            false,
+            190_000,
+            200_000,
+            cf_mid,
+        );
+    }
+    assert_eq!(ctrl.phase, DropletPhase::CrossfadeSweep);
+    assert!((ctrl.ring_progress - 0.40).abs() < 1e-4);
+
+    // Mid-mix cancel (e.g. user seeks backward): phase drops to Idle -> cleanly aborts to Idle.
+    let cf_cancelled = CrossfadeTelemetry {
+        phase: CrossfadeUiPhase::Idle,
+        progress: 0.0,
+        duration_ms: 12_000,
+        configured_ms: 12_000,
+        speaker_locked: false,
+        cushion_remaining_ms: 0,
+        mix_generation: 2,
+    };
+    ctrl.step(
+        1.0 / 60.0,
+        Some("spotify:track:a"),
+        Some(track_b),
+        true,
+        40_000,
+        200_000,
+        cf_cancelled,
+    );
+    assert_eq!(ctrl.phase, DropletPhase::Idle);
+}
+
+#[test]
+fn timeline_pause_never_jerks_backward_and_repeat_one_crossfade_holds_midpoint() {
+    use crate::platform::webos::audio::{CrossfadeTelemetry, CrossfadeUiPhase};
+
+    let mut clock = TimelineClock::default();
+    let cf_ms: u32 = 8_000;
+    let out_half: u32 = cf_ms / 2;
+    let mut np = crate::platform::webos::live_bridge::LiveNowPlaying {
+        uri: Some("spotify:track:repeat1".into()),
+        title: "Loop Track".into(),
+        artist: "A".into(),
+        album: "Alb".into(),
+        duration_ms: 200_000,
+        position_ms: 50_000,
+        is_playing: true,
+        local_audio_active: true,
+        status_hint: None,
+        image_url: None,
+    };
+    let cf_idle = CrossfadeTelemetry {
+        phase: CrossfadeUiPhase::Idle,
+        progress: 0.0,
+        duration_ms: cf_ms,
+        configured_ms: cf_ms,
+        speaker_locked: true,
+        cushion_remaining_ms: 0,
+        mix_generation: 0,
+    };
+    // Play at 60 FPS for 0.5s without bridge update -> advances smoothly to ~50_500 ms.
+    for _ in 0..30 {
+        clock.step(
+            1.0 / 60.0,
+            Some(&np),
+            0,
+            200_000,
+            None,
+            0.0,
+            cf_idle,
+            out_half,
+        );
+    }
+    let pos_before_pause = clock.pos_ms();
+    assert!(pos_before_pause >= 50_450);
+
+    // Pause while bridge still reports 50_000 ms: MUST freeze cleanly without snapping backward.
+    np.is_playing = false;
+    clock.step(
+        1.0 / 60.0,
         Some(&np),
         0,
         200_000,
         None,
         0.0,
-        crate::platform::webos::audio::CrossfadeUiPhase::Idle,
-        0.0,
-        cf_ms,
+        cf_idle,
         out_half,
     );
-    // Track 1 (no incoming crossfade, 3s outgoing half): effective duration is 197s.
-    assert_eq!(clock.seekbar_duration_ms(), 197_000);
-    assert!((clock.visual_frac - (194_000.0 / 197_000.0)).abs() < 0.02);
+    assert_eq!(clock.pos_ms(), pos_before_pause);
 
-    // CrossfadeNext switches np.uri to Track 2 (180s raw, 3s incoming + 3s outgoing -> 174s effective)
-    // at cf_audio_prog = 0.0. During the first half (0.0 -> 0.5), Track 1's SeekBar finishes smoothly
-    // to exact 100% (197s / 197s).
-    np.uri = Some("spotify:track:2222222222222222222222".into());
-    np.duration_ms = 180_000;
-    np.position_ms = 0;
+    // Resume near end of track and trigger Repeat-One crossfade restart on the SAME URI.
+    np.is_playing = true;
+    np.position_ms = 192_000;
     clock.step(
-        0.016,
+        1.0 / 60.0,
         Some(&np),
         0,
-        180_000,
+        200_000,
         None,
         0.0,
-        crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
-        0.05,
-        cf_ms,
+        cf_idle,
+        out_half,
+    );
+    assert!(clock.visual_frac > 0.95);
+
+    np.position_ms = 0;
+    let cf_mix_start = CrossfadeTelemetry {
+        phase: CrossfadeUiPhase::Mixing,
+        progress: 0.1,
+        duration_ms: cf_ms,
+        configured_ms: cf_ms,
+        speaker_locked: true,
+        cushion_remaining_ms: 0,
+        mix_generation: 7,
+    };
+    clock.step(
+        1.0 / 60.0,
+        Some(&np),
+        0,
+        200_000,
+        None,
+        0.0,
+        cf_mix_start,
         out_half,
     );
     assert!(
         clock.midpoint_hold.is_some(),
-        "first half of crossfade must hold outgoing Track 1 to finish to 100%"
+        "Repeat-One crossfade must enter midpoint hold instead of rewinding backward"
     );
-    assert_eq!(clock.seekbar_duration_ms(), 197_000);
+    assert!(clock.visual_frac > 0.95);
+}
 
-    // Advance smoothly to 50/50 crossfade midpoint (cf_audio_prog = 0.5, Track 2 raw pos = 3000 ms).
-    for step_i in 1..=25 {
-        let prog = 0.05 + (step_i as f32 / 25.0) * 0.45;
-        np.position_ms = (prog * cf_ms as f32) as u32;
-        clock.step(
-            0.12,
-            Some(&np),
-            0,
-            180_000,
-            None,
-            0.0,
-            crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
-            prog,
-            cf_ms,
-            out_half,
-        );
-    }
-    // At midpoint: Track 1 finished at exact 100% (outgoing_frac == 1.0) and Track 2 starts cleanly at 0% (0:00 / 2:54).
-    assert!(clock.midpoint_hold.is_none());
-    assert_eq!(clock.seekbar_duration_ms(), 174_000);
-    assert!(
-        clock.visual_frac < 0.02,
-        "Track 2 must start cleanly at 0% at crossfade midpoint, got {}",
-        clock.visual_frac
-    );
-    assert!(
-        clock.outgoing_frac >= 0.99 && clock.outgoing_alpha > 0.2,
-        "Track 1 must reach exact 100% before fading out, got frac={} alpha={}",
-        clock.outgoing_frac,
-        clock.outgoing_alpha
-    );
+#[test]
+fn speaker_crossfade_telemetry_aligns_exactly_with_ring_frames() {
+    use crate::platform::webos::audio::{
+        CrossfadeUiPhase, cancel_crossfade, crossfade_telemetry_at_frame, set_crossfade_ms,
+    };
+    use crate::platform::webos::crossfade::record_speaker_mix_window;
 
-    // Let outgoing fade settle and verify Track 2 plays cleanly toward 100% at raw 177s (180s - 3s).
-    for _ in 0..45 {
-        clock.step(
-            0.016,
-            Some(&np),
-            0,
-            180_000,
-            None,
-            0.0,
-            crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
-            0.8,
-            cf_ms,
-            out_half,
-        );
-    }
-    assert!(clock.outgoing_alpha < 0.05);
-    np.position_ms = 177_000;
-    clock.step(
-        0.016,
-        Some(&np),
-        0,
-        180_000,
-        None,
-        0.0,
-        crate::platform::webos::audio::CrossfadeUiPhase::Idle,
-        0.0,
-        cf_ms,
-        out_half,
-    );
-    assert_eq!(clock.seekbar_pos_ms(), 174_000);
-    assert_eq!(clock.seekbar_duration_ms(), 174_000);
+    set_crossfade_ms(12_000);
+    let sr = 48_000u32;
+    let total_frames = 12 * u64::from(sr); // 576_000 frames (exact 12s)
+    let start_frame = 200_000u64; // e.g. 2s of cushion ahead in ring
+    record_speaker_mix_window(start_frame, total_frames, sr);
+
+    // Cushion still playing -> Preparing, progress == 0.0
+    let t_prep = crossfade_telemetry_at_frame(start_frame - 48_000);
+    assert_eq!(t_prep.phase, CrossfadeUiPhase::Preparing);
+    assert_eq!(t_prep.progress, 0.0);
+    assert_eq!(t_prep.cushion_remaining_ms, 1_000);
+
+    // Exact start (t = 0s) -> Mixing, progress == 0.0
+    let t0 = crossfade_telemetry_at_frame(start_frame);
+    assert_eq!(t0.phase, CrossfadeUiPhase::Mixing);
+    assert!((t0.progress - 0.0).abs() < 1e-6);
+
+    // Exact midpoint (t = 6s) -> Mixing, progress == 0.500
+    let t6 = crossfade_telemetry_at_frame(start_frame + total_frames / 2);
+    assert_eq!(t6.phase, CrossfadeUiPhase::Mixing);
+    assert!((t6.progress - 0.5).abs() < 1e-6);
+
+    // Exact end (t = 12s) -> Idle
+    let t12 = crossfade_telemetry_at_frame(start_frame + total_frames);
+    assert_eq!(t12.phase, CrossfadeUiPhase::Idle);
+
+    cancel_crossfade();
 }
 
 #[test]

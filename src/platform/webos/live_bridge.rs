@@ -2096,7 +2096,7 @@ fn run_live_worker(
                         || st.shuffle != last_published_shuffle
                         || eng_repeat != last_published_repeat
                         || last_published_pos_ms == u32::MAX
-                        || (i64::from(pos) - i64::from(last_published_pos_ms)).abs() >= 450;
+                        || (i64::from(pos) - i64::from(last_published_pos_ms)).abs() >= 180;
                     let allow_state_update = state_changed
                         && (!in_crossfade_transition
                             || st.playing != last_published_playing
