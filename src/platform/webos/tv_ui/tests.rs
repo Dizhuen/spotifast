@@ -1,0 +1,1192 @@
+use super::*;
+
+#[test]
+fn bfs_proves_38_of_38_reachability_and_strong_connectivity() {
+    let proof = verify_reachability();
+    assert_eq!(proof.total_elements, 38);
+    assert_eq!(proof.browse_elements, 26);
+    assert_eq!(proof.player_elements, 12);
+    assert_eq!(proof.reachable_elements, 38);
+    assert!(proof.strongly_connected);
+    assert_eq!(proof.dead_ends, 0);
+    assert!(proof.max_hops_player_from_play <= 3);
+    assert_eq!(proof.hops_back_from_player, 1);
+}
+
+#[test]
+fn toggle_shuffle_and_cycle_repeat_survive_stale_live_snapshot() {
+    let mut st = TvUiState::default();
+    st.live.signed_in = true;
+    st.live.shuffle = false;
+    st.live.repeat_mode = RepeatMode::Off;
+    st.sync_playback_prefs_from_live();
+
+    st.handle_action(TvAction::ToggleShuffle);
+    assert!(st.shuffle);
+    st.handle_action(TvAction::CycleRepeat);
+    assert_eq!(st.repeat_mode, RepeatMode::Context);
+
+    // Stale live snapshot arriving before bridge processes command must NOT revert UI!
+    st.sync_playback_prefs_from_live();
+    assert!(st.shuffle);
+    assert_eq!(st.repeat_mode, RepeatMode::Context);
+
+    // Settle initial default transitions & input tail; toast alone must not force 60fps loop.
+    st.page_trans_progress = 1.0;
+    st.track_trans_progress = 1.0;
+    st.input_active_tail_secs = 0.0;
+    st.player_sheet_progress = st.target_progress;
+    assert!(st.status_toast.is_some());
+    assert!(!st.is_animating());
+}
+
+#[test]
+fn context_menu_opens_on_player_and_dispatches_track_radio() {
+    let mut st = TvUiState::default();
+    st.live.signed_in = true;
+    st.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+        uri: Some("spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string()),
+        title: "Never Gonna Give You Up".to_string(),
+        artist: "Rick Astley".to_string(),
+        album: "Whenever You Need Somebody".to_string(),
+        duration_ms: 213_000,
+        position_ms: 15_000,
+        is_playing: true,
+        local_audio_active: true,
+        status_hint: None,
+        image_url: None,
+    });
+    st.open_player();
+    assert!(st.can_open_track_context_menu());
+    st.handle_action(TvAction::ContextMenu);
+    let menu = st.track_menu.as_ref().expect("track menu opened");
+    let radio_idx = menu
+        .items
+        .iter()
+        .position(|&a| a == TrackMenuAction::TrackRadio)
+        .expect("TrackRadio present in menu");
+    for _ in 0..radio_idx {
+        st.handle_action(TvAction::Down);
+    }
+    st.handle_action(TvAction::Select);
+    assert!(st.track_menu.is_none());
+    assert!(
+        st.pending_live_commands
+            .iter()
+            .any(|c| matches!(c, LiveCommand::OpenTrackRadio { .. }))
+    );
+}
+
+#[test]
+fn droplet_tab_opens_and_back_closes_player_with_focus_restore() {
+    let mut state = TvUiState::default();
+    assert_eq!(state.focus, TvFocusId::TopPlayerDroplet);
+    state.handle_action(TvAction::Select);
+    assert!(state.player_open);
+    assert_eq!(state.focus, TvFocusId::PlayerPlayPause);
+    state.handle_action(TvAction::Back);
+    assert!(!state.player_open);
+    assert_eq!(state.focus, TvFocusId::TopPlayerDroplet);
+}
+
+#[test]
+fn all_8_pages_render_cleanly() {
+    let ctx = egui::Context::default();
+    let palette = crate::platform::webos::assets::install_webos_theme_and_fonts(&ctx, 2048);
+    let guard = crate::platform::webos::assets::WebOsTextureGuard::default();
+    let info = WebOsShowcaseInfo {
+        gles_version: (2, 0),
+        gl_vendor: "Mesa",
+        gl_renderer: "llvmpipe",
+        lan_url: "http://127.0.0.1:8787/",
+        guard: &guard,
+    };
+
+    for page in [
+        TvPage::Home,
+        TvPage::Playlist,
+        TvPage::Album,
+        TvPage::Artist,
+        TvPage::Search,
+        TvPage::Library,
+        TvPage::Settings,
+    ] {
+        let mut state = TvUiState {
+            page,
+            ..TvUiState::default()
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| render_tv_ui(ui, &palette, &info, &mut state));
+        assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
+    }
+}
+
+#[test]
+fn settings_account_auth_panel_renders_qr_and_status() {
+    let ctx = egui::Context::default();
+    let palette = crate::platform::webos::assets::install_webos_theme_and_fonts(&ctx, 2048);
+    let guard = crate::platform::webos::assets::WebOsTextureGuard::default();
+    let info = WebOsShowcaseInfo {
+        gles_version: (2, 0),
+        gl_vendor: "Mesa",
+        gl_renderer: "llvmpipe",
+        lan_url: "http://127.0.0.1:8787/",
+        guard: &guard,
+    };
+    let url = "http://127.0.0.1:8788/?t=testtoken";
+    let mut state = TvUiState {
+        page: TvPage::Settings,
+        settings_category: 3,
+        focus: TvFocusId::GridCard(3),
+        auth_qr: QrMatrix::from_url(url).ok(),
+        auth_companion_url: Some(url.to_string()),
+        ..TvUiState::default()
+    };
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| render_tv_ui(ui, &palette, &info, &mut state));
+    assert!(!out.shapes.is_empty());
+    out.textures_delta.clear();
+}
+
+#[test]
+fn vertical_lists_use_up_down_and_grids_use_left_right() {
+    let mut st = TvUiState {
+        page: TvPage::Settings,
+        focus: TvFocusId::GridCard(0),
+        ..TvUiState::default()
+    };
+    st.handle_action(TvAction::Down);
+    assert_eq!(st.focus, TvFocusId::GridCard(1));
+    st.handle_action(TvAction::Down);
+    assert_eq!(st.focus, TvFocusId::GridCard(2));
+    st.handle_action(TvAction::Up);
+    assert_eq!(st.focus, TvFocusId::GridCard(1));
+    st.handle_action(TvAction::Left);
+    assert_eq!(st.focus, TvFocusId::RailHome);
+
+    let mut pl = TvUiState {
+        page: TvPage::Playlist,
+        focus: TvFocusId::GridCard(0),
+        ..TvUiState::default()
+    };
+    pl.handle_action(TvAction::Down);
+    assert_eq!(pl.focus, TvFocusId::GridCard(1));
+    pl.handle_action(TvAction::Down);
+    assert_eq!(pl.focus, TvFocusId::GridCard(2));
+    pl.handle_action(TvAction::Up);
+    assert_eq!(pl.focus, TvFocusId::GridCard(1));
+
+    let mut home = TvUiState {
+        page: TvPage::Home,
+        focus: TvFocusId::GridCard(0),
+        ..TvUiState::default()
+    };
+    home.handle_action(TvAction::Right);
+    assert_eq!(home.focus, TvFocusId::GridCard(1));
+    home.handle_action(TvAction::Down);
+    assert_eq!(home.focus, TvFocusId::GridCard(5));
+    home.handle_action(TvAction::Left);
+    assert_eq!(home.focus, TvFocusId::GridCard(4));
+}
+
+#[test]
+fn action_pills_omit_like_on_liked_songs_and_scroll_beyond_eight_tracks() {
+    let mut s = TvUiState::default();
+    s.live.signed_in = true;
+    s.live.active_context_kind = Some(LiveItemKind::LikedSongs);
+    s.live.active_list_title = "Любимые треки".to_string();
+    s.live.active_tracks = std::sync::Arc::new(
+        (0..12)
+            .map(|i| LiveTrackItem {
+                uri: format!("spotify:track:{i}"),
+                title: format!("Track {i}"),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                duration_ms: 180_000,
+                image_url: Some(format!("https://i.scdn.co/image/{i}")),
+            })
+            .collect(),
+    );
+    s.page = TvPage::Playlist;
+    s.focus = TvFocusId::ActionPlay;
+    s.handle_action(TvAction::Right);
+    assert_eq!(s.focus, TvFocusId::ActionShuffle);
+    // Liked Songs must skip ActionLike and go to TopPlayerDroplet
+    s.handle_action(TvAction::Right);
+    assert_eq!(s.focus, TvFocusId::TopPlayerDroplet);
+
+    // Regular playlist includes ActionLike
+    s.live.active_context_kind = Some(LiveItemKind::Playlist);
+    s.live.active_list_title = "Мой микс".to_string();
+    s.focus = TvFocusId::ActionShuffle;
+    s.handle_action(TvAction::Right);
+    assert_eq!(s.focus, TvFocusId::ActionLike);
+
+    // Scrolling down past 8 tracks increments track_scroll_offset
+    s.focus = TvFocusId::GridCard(7);
+    s.handle_action(TvAction::Down);
+    assert_eq!(s.track_scroll_offset, 1);
+    assert_eq!(s.focus, TvFocusId::GridCard(7));
+}
+
+#[test]
+fn settings_eq_sleep_idle_fade_and_lyrics_dpad_work() {
+    // Equalizer is in Settings category 6 and responds to D-pad navigation.
+    let mut s = TvUiState {
+        page: TvPage::Settings,
+        focus: TvFocusId::GridCard(6),
+        ..TvUiState::default()
+    };
+    s.handle_action(TvAction::Select);
+    assert_eq!(s.settings_category, 6);
+    s.handle_action(TvAction::Right);
+    assert!(s.settings_eq_focused);
+    s.handle_action(TvAction::Right); // Auto-EQ Mode
+    s.handle_action(TvAction::Select);
+    assert_eq!(
+        s.auto_eq_config.mode,
+        crate::platform::webos::auto_eq::AutoEqMode::LockPerTrack
+    );
+    s.handle_action(TvAction::Right); // Auto-EQ Target
+    s.handle_action(TvAction::Select);
+    assert_eq!(
+        s.auto_eq_config.target,
+        crate::platform::webos::auto_eq::AutoEqTarget::Balanced
+    );
+    s.handle_action(TvAction::Right); // Auto-EQ Strength
+    s.handle_action(TvAction::Select);
+    assert_eq!(s.auto_eq_config.strength_pct, 100);
+    s.handle_action(TvAction::Right); // Preamp (idx 4)
+    s.handle_action(TvAction::Up); // +1.5 dB
+    assert!(s.eq_settings.on);
+    assert!((s.eq_settings.preamp_db - 1.5).abs() < 0.01);
+    s.handle_action(TvAction::Back);
+    assert!(!s.settings_eq_focused);
+    assert_eq!(s.focus, TvFocusId::GridCard(6));
+
+    // Sleep Mode button in Player opens Sleep panel & peak preview works.
+    s.open_player();
+    s.focus = TvFocusId::PlayerSleep;
+    s.handle_action(TvAction::Select);
+    assert!(s.sleep_open);
+    assert_eq!(s.focus, TvFocusId::PlayerPanel);
+    s.sleep_focus_idx = 5; // Preview peak
+    s.handle_action(TvAction::Select);
+    assert!(s.sleep_peak_preview_secs > 3.5);
+    s.handle_action(TvAction::Back);
+    assert_eq!(s.focus, TvFocusId::PlayerSleep);
+    s.sleep_open = false;
+
+    // Idle fade triggers after 15 seconds of inactivity in the player.
+    for _ in 0..80 {
+        s.tick(0.25);
+    }
+    assert!(s.idle_fade > 0.9);
+    s.note_user_activity();
+    s.tick(0.25);
+    assert!(s.idle_fade < 0.05);
+
+    // Instrumental lyrics do not trigger an infinite re-fetch loop.
+    s.live.signed_in = true;
+    s.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+        uri: Some("spotify:track:inst".to_string()),
+        title: "Instrumental".to_string(),
+        artist: "Artist".to_string(),
+        album: "Album".to_string(),
+        duration_ms: 120_000,
+        position_ms: 5_000,
+        is_playing: true,
+        local_audio_active: true,
+        status_hint: None,
+        image_url: None,
+    });
+    s.last_lyrics_uri = Some("spotify:track:inst".to_string());
+    s.live.lyrics.instrumental = true;
+    s.live.lyrics.loading = false;
+    s.pending_live_commands.clear();
+    s.trigger_lyrics_fetch();
+    assert!(s.pending_live_commands.is_empty());
+
+    // Lyrics line-by-line D-pad navigation, OK seek, and Right -> "Отследить".
+    s.live.lyrics.instrumental = false;
+    s.live.lyrics.synced = true;
+    if let Some(np) = s.live.now_playing.as_mut() {
+        np.position_ms = 1_500;
+    }
+    s.live.lyrics.lines = Arc::new(vec![
+        crate::lyrics::Line {
+            at_ms: Some(1_000),
+            text: "First line".to_string(),
+        },
+        crate::lyrics::Line {
+            at_ms: Some(5_000),
+            text: "Second line".to_string(),
+        },
+        crate::lyrics::Line {
+            at_ms: Some(10_000),
+            text: "Third line".to_string(),
+        },
+    ]);
+    s.focus = TvFocusId::PlayerLyrics;
+    s.handle_action(TvAction::Select);
+    assert!(s.lyrics_open);
+    assert_eq!(s.focus, TvFocusId::PlayerPanel);
+    s.lyrics_scroll = 0;
+    s.handle_action(TvAction::Down);
+    assert!(!s.lyrics_following);
+    assert_eq!(s.lyrics_scroll, 1);
+    s.handle_action(TvAction::Right);
+    assert!(s.lyrics_focus_follow);
+    s.handle_action(TvAction::Select);
+    assert!(s.lyrics_following);
+    assert!(!s.lyrics_focus_follow);
+    s.lyrics_scroll = 0;
+    s.handle_action(TvAction::Down);
+    s.pending_live_commands.clear();
+    s.handle_action(TvAction::Select);
+    assert!(
+        s.pending_live_commands
+            .iter()
+            .any(|c| matches!(c, LiveCommand::SeekToMs(5_000)))
+    );
+}
+
+#[test]
+fn liked_songs_850_triggers_lazy_load_near_end_and_shuffles_as_collection() {
+    let mut s = TvUiState::default();
+    s.live.signed_in = true;
+    s.live.active_context_kind = Some(LiveItemKind::LikedSongs);
+    s.live.active_list_title = "Любимые треки".to_string();
+    let page0 = std::sync::Arc::new(
+        (0..50)
+            .map(|i| LiveTrackItem {
+                uri: format!("spotify:track:{i}"),
+                title: format!("Song {i}"),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                duration_ms: 180_000,
+                image_url: None,
+            })
+            .collect::<Vec<_>>(),
+    );
+    s.live.saved_tracks = std::sync::Arc::clone(&page0);
+    s.live.active_tracks = page0;
+    s.live.saved_tracks_total = 850;
+    s.page = TvPage::Playlist;
+
+    // Scrolling near the end of page 0 triggers LoadMoreLikedSongs lazily
+    s.track_scroll_offset = 34;
+    s.focus = TvFocusId::GridCard(7);
+    s.handle_action(TvAction::Down);
+    let cmds = std::mem::take(&mut s.pending_live_commands);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, LiveCommand::LoadMoreLikedSongs)),
+        "scrolling near end of 50/850 liked songs must request next page lazily"
+    );
+
+    // Pressing Shuffle toggles shuffle mode without starting playback.
+    assert!(!s.shuffle);
+    s.focus = TvFocusId::ActionShuffle;
+    s.handle_action(TvAction::Select);
+    assert!(s.shuffle);
+    let shuf_cmds = std::mem::take(&mut s.pending_live_commands);
+    assert!(
+        shuf_cmds
+            .iter()
+            .any(|c| matches!(c, LiveCommand::SetShuffle(true)))
+    );
+    assert!(
+        !shuf_cmds
+            .iter()
+            .any(|c| matches!(c, LiveCommand::PlayTracks { .. }))
+    );
+
+    // Pressing Play ("Слушать") while shuffle is ON starts shuffled playback of Liked Songs.
+    s.focus = TvFocusId::ActionPlay;
+    s.handle_action(TvAction::Select);
+    let play_cmds = std::mem::take(&mut s.pending_live_commands);
+    assert!(play_cmds.iter().any(|c| matches!(
+        c,
+        LiveCommand::PlayTracks {
+            is_liked_context: true,
+            shuffle: true,
+            pick_random_first: true,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn opening_non_liked_playlist_clears_tracks_and_never_falls_back_to_liked_songs() {
+    let mut s = TvUiState::default();
+    s.live.signed_in = true;
+    s.live.saved_tracks = std::sync::Arc::new(vec![LiveTrackItem {
+        uri: "spotify:track:liked1".into(),
+        title: "Liked Song".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_ms: 180_000,
+        image_url: None,
+    }]);
+    s.live.active_context_kind = Some(LiveItemKind::LikedSongs);
+    s.live.active_tracks = std::sync::Arc::clone(&s.live.saved_tracks);
+
+    let card = LiveCardItem {
+        id: "pl123".into(),
+        uri: "spotify:playlist:pl123".into(),
+        title: "My Rock Mix".into(),
+        subtitle: "User".into(),
+        image_url: None,
+        kind: LiveItemKind::Playlist,
+    };
+    s.open_live_card(&card);
+
+    assert_eq!(s.page, TvPage::Playlist);
+    assert!(!s.active_is_liked_songs());
+    assert!(s.live.active_tracks.is_empty());
+    assert_eq!(s.active_tracks_len(), 0);
+    assert!(s.live.loading);
+}
+
+#[test]
+fn search_keyboard_7x4_ru_en_and_dispatch() {
+    let mut state = TvUiState::default();
+    state.live.signed_in = true;
+    state.focus = TvFocusId::TopSearch;
+    state.handle_action(TvAction::Select);
+    assert_eq!(state.page, TvPage::Search);
+    assert!(state.search_kb_open);
+    assert!(!state.search_kb_ru);
+
+    // Type 'a' (row 0, col 0)
+    state.handle_action(TvAction::Select);
+    assert_eq!(state.search_query, "a");
+
+    // Switch to RU (row 4, col 0 in EN)
+    state.search_kb_row = 4;
+    state.search_kb_col = 0;
+    state.handle_action(TvAction::Select);
+    assert!(state.search_kb_ru);
+
+    // Type 'а' (row 0, col 0 in RU)
+    state.search_kb_row = 0;
+    state.search_kb_col = 0;
+    state.handle_action(TvAction::Select);
+    assert_eq!(state.search_query, "aа");
+
+    // Submit search (row 4, col 6 in RU)
+    state.search_kb_row = 4;
+    state.search_kb_col = 6;
+    state.handle_action(TvAction::Select);
+    assert!(!state.search_kb_open);
+    assert!(state.pending_live_commands.iter().any(|c| matches!(
+        c,
+        LiveCommand::Search { query } if query == "aа"
+    )));
+}
+
+#[test]
+fn crossfade_timeline_monotonic_past_old_3s_cap_and_sub_1800ms_jitter() {
+    let mut s = TvUiState::default();
+    s.live.signed_in = true;
+    s.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+        uri: Some("spotify:track:cf1".into()),
+        title: "Crossfade Track".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_ms: 200_000,
+        position_ms: 190_000,
+        is_playing: true,
+        local_audio_active: true,
+        status_hint: None,
+        image_url: None,
+    });
+    let (p0, _) = s.interpolated_player_pos_ms(100.0);
+    assert_eq!(p0, 190_000);
+    // Simulate 4.5s poll stall during crossfade: must keep advancing smoothly (not freeze at +3s).
+    let (p1, _) = s.interpolated_player_pos_ms(104.5);
+    assert_eq!(p1, 194_500);
+    // Simulate 1.2s backward buffer skew during crossfade: must NOT snap backward.
+    if let Some(ref mut np) = s.live.now_playing {
+        np.position_ms = 193_300;
+    }
+    let (p2, _) = s.interpolated_player_pos_ms(104.6);
+    assert!(p2 >= p1, "expected monotonic timeline, got {p2} < {p1}");
+}
+
+#[test]
+fn lyrics_up_from_following_starts_one_above_tracked_active_line() {
+    let mut s = TvUiState::default();
+    s.player_open = true;
+    s.lyrics_open = true;
+    s.lyrics_following = true;
+    s.lyrics_focus_follow = false;
+    s.focus = TvFocusId::PlayerPanel;
+    s.lyrics_scroll = 0;
+    let lines: Vec<crate::lyrics::Line> = (0..20)
+        .map(|i| crate::lyrics::Line {
+            at_ms: Some((i as u32) * 5_000),
+            text: format!("Line {i}"),
+        })
+        .collect();
+    s.live.lyrics.synced = true;
+    s.live.lyrics.lines = Arc::new(lines);
+    // Tracked active line on screen is 12 even if stale now_playing.position_ms is 0.
+    s.lyrics_line_shown = Some(Some(12));
+
+    s.handle_action(TvAction::Up);
+    assert!(!s.lyrics_following);
+    assert_eq!(s.lyrics_scroll, 11);
+
+    // Next Up continues smoothly to line 10.
+    s.handle_action(TvAction::Up);
+    assert_eq!(s.lyrics_scroll, 10);
+}
+
+#[test]
+fn search_filter_chips_navigate_switch_and_activate() {
+    let mut s = TvUiState::default();
+    s.live.signed_in = true;
+    s.page = TvPage::Search;
+    s.focus = TvFocusId::TopSearch;
+    let tracks: Vec<LiveTrackItem> = (0..10)
+        .map(|i| LiveTrackItem {
+            uri: format!("spotify:track:{i}"),
+            title: format!("Track {i}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 180_000,
+            image_url: None,
+        })
+        .collect();
+    let artists: Vec<LiveCardItem> = (0..10)
+        .map(|i| LiveCardItem {
+            id: format!("a{i}"),
+            uri: format!("spotify:artist:a{i}"),
+            title: format!("Artist {i}"),
+            subtitle: "Исполнитель".into(),
+            image_url: None,
+            kind: LiveItemKind::Artist,
+        })
+        .collect();
+    s.live.search = Arc::new(LiveSearchResults {
+        query: "test".into(),
+        loading: false,
+        error: None,
+        tracks,
+        artists,
+        albums: Vec::new(),
+        playlists: Vec::new(),
+    });
+
+    // Down from TopSearch enters the active filter chip ("Все" = GridCard(11)).
+    s.handle_action(TvAction::Down);
+    assert_eq!(s.focus, TvFocusId::GridCard(SEARCH_CHIP_BASE));
+
+    // Right -> "Треки" (12), Select switches filter to 1.
+    s.handle_action(TvAction::Right);
+    assert_eq!(s.focus, TvFocusId::GridCard(SEARCH_CHIP_BASE + 1));
+    s.handle_action(TvAction::Select);
+    assert_eq!(s.search_filter, 1);
+    assert_eq!(s.search_scroll_offset, 0);
+
+    // Down enters tracks list and scrolls beyond row 7 into track 8.
+    s.handle_action(TvAction::Down);
+    assert_eq!(s.focus, TvFocusId::GridCard(0));
+    for _ in 0..8 {
+        s.handle_action(TvAction::Down);
+    }
+    assert_eq!(s.focus, TvFocusId::GridCard(7));
+    assert_eq!(s.search_scroll_offset, 1);
+    let menu_track = s.focused_track_for_menu().expect("track context menu");
+    assert_eq!(menu_track.0.uri, "spotify:track:8");
+
+    // Select plays track 8 (scroll_offset=1, slot=7).
+    s.handle_action(TvAction::Select);
+    assert!(
+        s.pending_live_commands
+            .iter()
+            .any(|c| matches!(c, LiveCommand::PlayTracks { start_index: 8, .. }))
+    );
+
+    // Switch to "Исполнители" (13), navigate Down to grid.
+    s.focus = TvFocusId::GridCard(SEARCH_CHIP_BASE + 2);
+    s.handle_action(TvAction::Select);
+    assert_eq!(s.search_filter, 2);
+    assert_eq!(s.search_scroll_offset, 0);
+    s.handle_action(TvAction::Down);
+    assert_eq!(s.focus, TvFocusId::GridCard(0));
+    s.handle_action(TvAction::Right);
+    assert_eq!(s.focus, TvFocusId::GridCard(1));
+    s.handle_action(TvAction::Down);
+    assert_eq!(s.focus, TvFocusId::GridCard(5));
+    assert_eq!(s.search_filtered_cards().len(), 10);
+}
+
+#[test]
+fn interpolated_pos_suppresses_micro_backward_jitter_during_playback() {
+    let mut s = TvUiState::default();
+    s.live.signed_in = true;
+    s.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+        uri: Some("spotify:track:a".into()),
+        title: "Track A".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_ms: 200_000,
+        position_ms: 100_000,
+        is_playing: true,
+        local_audio_active: true,
+        status_hint: None,
+        image_url: None,
+    });
+    let (p1, _) = s.interpolated_player_pos_ms(10.0);
+    assert_eq!(p1, 100_000);
+    let (p2, _) = s.interpolated_player_pos_ms(10.2);
+    assert!(p2 >= 100_190);
+    // Simulate bridge poll arriving 50ms behind interpolated UI position.
+    s.live.now_playing.as_mut().unwrap().position_ms = 100_150;
+    let (p3, _) = s.interpolated_player_pos_ms(10.22);
+    assert!(
+        p3 >= p2,
+        "seekbar must not twitch backwards on micro poll skew: p2={p2}, p3={p3}"
+    );
+    // Real seek backwards (> 800ms) must still be honored immediately.
+    s.live.now_playing.as_mut().unwrap().position_ms = 50_000;
+    let (p4, _) = s.interpolated_player_pos_ms(10.25);
+    assert_eq!(p4, 50_000);
+
+    // Regression test: forward bridge updates slightly behind displayed_ms must still
+    // advance the clock anchor so the timeline never freezes at 1 second.
+    s.live.now_playing.as_mut().unwrap().uri = Some("spotify:track:b".into());
+    s.live.now_playing.as_mut().unwrap().position_ms = 0;
+    let (t0, _) = s.interpolated_player_pos_ms(20.0);
+    assert_eq!(t0, 0);
+    let (t1, _) = s.interpolated_player_pos_ms(21.0);
+    assert_eq!(t1, 1_000);
+    // Bridge reports 960 ms (40 ms behind displayed 1000 ms): anchor MUST advance!
+    s.live.now_playing.as_mut().unwrap().position_ms = 960;
+    let (t2, _) = s.interpolated_player_pos_ms(21.02);
+    assert!(t2 >= 1_000);
+    let (t3, _) = s.interpolated_player_pos_ms(23.5);
+    assert!(
+        t3 >= 3_000,
+        "timeline must keep advancing past 0:01 when forward bridge updates lag slightly: t3={t3}"
+    );
+}
+
+#[test]
+fn repeat_one_shuffle_anchor_idle_skip_and_up_next_work() {
+    let mut s = TvUiState::default();
+    s.live.signed_in = true;
+    s.player_open = true;
+    s.idle_secs = 20.0;
+    s.idle_fade = 1.0;
+
+    // Next and Previous hardware actions must NOT reset idle_secs or wake chrome.
+    s.handle_action(TvAction::Next);
+    assert!(s.idle_secs >= 20.0);
+    s.handle_action(TvAction::Previous);
+    assert!(s.idle_secs >= 20.0);
+
+    // Repeat cycles 3 states: Off -> Context -> Track -> Off.
+    s.focus = TvFocusId::PlayerRepeat;
+    assert_eq!(s.repeat_mode, RepeatMode::Off);
+    s.handle_action(TvAction::Select);
+    assert_eq!(s.repeat_mode, RepeatMode::Context);
+    s.handle_action(TvAction::Select);
+    assert_eq!(s.repeat_mode, RepeatMode::Track);
+    s.handle_action(TvAction::Select);
+    assert_eq!(s.repeat_mode, RepeatMode::Off);
+
+    // Picking a specific track while shuffle is ON sends pick_random_first: false.
+    s.shuffle = true;
+    s.live.active_tracks = std::sync::Arc::new(vec![
+        LiveTrackItem {
+            uri: "spotify:track:a".into(),
+            title: "A".into(),
+            artist: "Art".into(),
+            album: "Alb".into(),
+            duration_ms: 180_000,
+            image_url: None,
+        },
+        LiveTrackItem {
+            uri: "spotify:track:b".into(),
+            title: "B".into(),
+            artist: "Art".into(),
+            album: "Alb".into(),
+            duration_ms: 180_000,
+            image_url: None,
+        },
+    ]);
+    s.pending_live_commands.clear();
+    s.play_live_track_at(1);
+    assert!(s.pending_live_commands.iter().any(|c| matches!(
+        c,
+        LiveCommand::PlayTracks {
+            start_index: 1,
+            shuffle: true,
+            pick_random_first: false,
+            ..
+        }
+    )));
+
+    // Up-Next respects queue order and hides on RepeatMode::Track.
+    s.live.queue_tracks = std::sync::Arc::clone(&s.live.active_tracks);
+    s.live.queue_index = 0;
+    s.repeat_mode = RepeatMode::Off;
+    assert_eq!(
+        s.up_next_track().map(|t| t.uri),
+        Some("spotify:track:b".to_string())
+    );
+    s.repeat_mode = RepeatMode::Track;
+    assert!(s.up_next_track().is_none());
+
+    // Sleep timer fades audio smoothly during the final 30s and NEVER wakes the screen on expiry.
+    s.sleep_settings.timer_minutes = 1;
+    s.sleep_settings.screen_off = true;
+    s.sleep_settings.power_off_tv = false;
+    s.is_playing = true;
+    s.start_sleep_mode();
+    assert!(s.sleep_screen_blanked);
+    s.sleep_remaining_secs = 15.0;
+    s.tick(0.1);
+    let mid_fade = crate::platform::webos::audio::sleep_fade_gain();
+    assert!(mid_fade > 0.2 && mid_fade < 0.8);
+    s.sleep_remaining_secs = 0.05;
+    s.tick(0.1);
+    assert!(!s.is_playing);
+    assert!(!s.sleep_active);
+    assert!(
+        s.sleep_screen_blanked,
+        "sleep timer expiry must keep the screen completely black"
+    );
+    // Pressing any key in the morning wakes the screen and restores full audio gain.
+    s.handle_action(TvAction::Select);
+    assert!(!s.sleep_screen_blanked);
+    assert!((crate::platform::webos::audio::sleep_fade_gain() - 1.0).abs() < 0.01);
+}
+
+#[test]
+fn rapid_seek_debounces_into_single_live_seek_command() {
+    let mut s = TvUiState::default();
+    s.live.signed_in = true;
+    s.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+        uri: Some("spotify:track:seektest".into()),
+        title: "Seek Test".into(),
+        artist: "Tester".into(),
+        album: "Test".into(),
+        duration_ms: 240_000,
+        position_ms: 10_000,
+        is_playing: true,
+        local_audio_active: true,
+        status_hint: None,
+        image_url: None,
+    });
+    s.open_player();
+    s.focus = TvFocusId::PlayerSeekBar;
+    s.pending_live_commands.clear();
+
+    // Simulate 10 rapid Right taps (+100s total) without waiting for debounce.
+    for _ in 0..10 {
+        s.handle_action(TvAction::Right);
+    }
+    // UI immediately previews 110s, while ZERO LiveCommand::Seek* have been emitted yet.
+    assert_eq!(s.seek_scrub_target_ms, Some(110_000));
+    assert!(
+        !s.pending_live_commands
+            .iter()
+            .any(|c| matches!(c, LiveCommand::SeekToMs(_) | LiveCommand::SeekRelativeMs(_)))
+    );
+    let (disp_ms, _) = s.interpolated_player_pos_ms(1.0);
+    assert_eq!(disp_ms, 110_000);
+
+    // After the 260ms debounce elapses, exactly ONE SeekToMs(110_000) is emitted.
+    s.tick(0.20);
+    s.tick(0.10);
+    let seeks: Vec<u32> = s
+        .pending_live_commands
+        .iter()
+        .filter_map(|c| match c {
+            LiveCommand::SeekToMs(ms) => Some(*ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seeks, vec![110_000]);
+}
+
+#[test]
+fn droplet_outline_sweeps_monotonically_through_crossfade_without_stalling() {
+    let track_b = LiveTrackItem {
+        uri: "spotify:track:bbbbbbbbbbbbbbbbbbbbbb".into(),
+        title: "Track B".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_ms: 200_000,
+        image_url: None,
+    };
+    let track_c = LiveTrackItem {
+        uri: "spotify:track:cccccccccccccccccccccc".into(),
+        title: "Track C".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_ms: 200_000,
+        image_url: None,
+    };
+
+    let mut ctrl = DropletOutlineController::default();
+    let cf_ms = 6_000u32;
+    let dur_ms = 200_000u32;
+
+    // 1. Mid-track: idle, ring at 0.
+    ctrl.step(
+        0.016,
+        Some("spotify:track:aaaaaaaaaaaaaaaaaaaaaa"),
+        Some(track_b.clone()),
+        true,
+        100_000,
+        dur_ms,
+        cf_ms,
+        crate::platform::webos::audio::CrossfadeUiPhase::Idle,
+        0.0,
+    );
+    assert_eq!(ctrl.phase, DropletPhase::Idle);
+    assert_eq!(ctrl.ring_progress, 0.0);
+
+    // 2. Enter 3s pre-lead window (rem = 9000 -> 7000 ms): must sweep monotonically.
+    let mut prev = 0.0_f32;
+    for i in 0..120 {
+        let pos = 190_500 + i * 25;
+        ctrl.step(
+            0.025,
+            Some("spotify:track:aaaaaaaaaaaaaaaaaaaaaa"),
+            Some(track_b.clone()),
+            true,
+            pos,
+            dur_ms,
+            cf_ms,
+            crate::platform::webos::audio::CrossfadeUiPhase::Idle,
+            0.0,
+        );
+        assert!(
+            ctrl.ring_progress >= prev - 1e-5,
+            "pre-lead ring moved backward: prev={prev}, cur={}",
+            ctrl.ring_progress
+        );
+        prev = ctrl.ring_progress;
+    }
+    assert_eq!(ctrl.phase, DropletPhase::Countdown);
+    assert!(prev > 0.15, "expected pre-lead progress > 0.15, got {prev}");
+
+    // 3. Audio enters Preparing -> Mixing and Track B becomes active:
+    // ring must NEVER freeze or drop backward, and must reach 1.0 cleanly.
+    for step_i in 0..260 {
+        let t = step_i as f32 / 240.0;
+        let phase = if step_i < 20 {
+            crate::platform::webos::audio::CrossfadeUiPhase::Preparing
+        } else if step_i < 240 {
+            crate::platform::webos::audio::CrossfadeUiPhase::Mixing
+        } else {
+            crate::platform::webos::audio::CrossfadeUiPhase::Idle
+        };
+        let active = if step_i < 25 {
+            "spotify:track:aaaaaaaaaaaaaaaaaaaaaa"
+        } else {
+            "spotify:track:bbbbbbbbbbbbbbbbbbbbbb"
+        };
+        ctrl.step(
+            0.025,
+            Some(active),
+            Some(track_c.clone()),
+            true,
+            if step_i < 25 {
+                194_000
+            } else {
+                (step_i - 25) * 25
+            },
+            dur_ms,
+            cf_ms,
+            phase,
+            t.clamp(0.0, 1.0),
+        );
+        if matches!(
+            ctrl.phase,
+            DropletPhase::CrossfadeMix | DropletPhase::FadingOut
+        ) {
+            assert!(
+                ctrl.ring_progress >= prev - 1e-5,
+                "crossfade ring moved backward at step {step_i}: prev={prev}, cur={}",
+                ctrl.ring_progress
+            );
+            prev = ctrl.ring_progress;
+        }
+    }
+    assert!(
+        prev >= 0.99,
+        "crossfade ring failed to reach 1.0: prev={prev}"
+    );
+
+    // 4. Advance through Completing -> FadingOut -> FadingIn -> Idle with Track C displayed.
+    for _ in 0..80 {
+        ctrl.step(
+            0.025,
+            Some("spotify:track:bbbbbbbbbbbbbbbbbbbbbb"),
+            Some(track_c.clone()),
+            true,
+            8_000,
+            dur_ms,
+            cf_ms,
+            crate::platform::webos::audio::CrossfadeUiPhase::Idle,
+            0.0,
+        );
+    }
+    assert_eq!(ctrl.phase, DropletPhase::Idle);
+    assert_eq!(
+        ctrl.displayed.as_ref().map(|t| t.uri.as_str()),
+        Some("spotify:track:cccccccccccccccccccccc")
+    );
+    assert_eq!(ctrl.ring_progress, 0.0);
+}
+
+#[test]
+fn timeline_visual_frac_glides_smoothly_on_track_switch() {
+    let mut clock = TimelineClock::default();
+    // 6s crossfade -> 3s outgoing half trimmed from Track 1, 3s incoming half trimmed from Track 2.
+    let cf_ms: u32 = 6_000;
+    let out_half: u32 = cf_ms / 2; // 3_000 ms
+    let mut np = crate::platform::webos::live_bridge::LiveNowPlaying {
+        uri: Some("spotify:track:1111111111111111111111".into()),
+        title: "One".into(),
+        artist: "A".into(),
+        album: "Alb".into(),
+        duration_ms: 200_000,
+        position_ms: 194_000,
+        is_playing: true,
+        local_audio_active: true,
+        status_hint: None,
+        image_url: None,
+    };
+    clock.step(
+        0.016,
+        Some(&np),
+        0,
+        200_000,
+        None,
+        0.0,
+        crate::platform::webos::audio::CrossfadeUiPhase::Idle,
+        0.0,
+        cf_ms,
+        out_half,
+    );
+    // Track 1 (no incoming crossfade, 3s outgoing half): effective duration is 197s.
+    assert_eq!(clock.seekbar_duration_ms(), 197_000);
+    assert!((clock.visual_frac - (194_000.0 / 197_000.0)).abs() < 0.02);
+
+    // CrossfadeNext switches np.uri to Track 2 (180s raw, 3s incoming + 3s outgoing -> 174s effective)
+    // at cf_audio_prog = 0.0. During the first half (0.0 -> 0.5), Track 1's SeekBar finishes smoothly
+    // to exact 100% (197s / 197s).
+    np.uri = Some("spotify:track:2222222222222222222222".into());
+    np.duration_ms = 180_000;
+    np.position_ms = 0;
+    clock.step(
+        0.016,
+        Some(&np),
+        0,
+        180_000,
+        None,
+        0.0,
+        crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
+        0.05,
+        cf_ms,
+        out_half,
+    );
+    assert!(
+        clock.midpoint_hold.is_some(),
+        "first half of crossfade must hold outgoing Track 1 to finish to 100%"
+    );
+    assert_eq!(clock.seekbar_duration_ms(), 197_000);
+
+    // Advance smoothly to 50/50 crossfade midpoint (cf_audio_prog = 0.5, Track 2 raw pos = 3000 ms).
+    for step_i in 1..=25 {
+        let prog = 0.05 + (step_i as f32 / 25.0) * 0.45;
+        np.position_ms = (prog * cf_ms as f32) as u32;
+        clock.step(
+            0.12,
+            Some(&np),
+            0,
+            180_000,
+            None,
+            0.0,
+            crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
+            prog,
+            cf_ms,
+            out_half,
+        );
+    }
+    // At midpoint: Track 1 finished at exact 100% (outgoing_frac == 1.0) and Track 2 starts cleanly at 0% (0:00 / 2:54).
+    assert!(clock.midpoint_hold.is_none());
+    assert_eq!(clock.seekbar_duration_ms(), 174_000);
+    assert!(
+        clock.visual_frac < 0.02,
+        "Track 2 must start cleanly at 0% at crossfade midpoint, got {}",
+        clock.visual_frac
+    );
+    assert!(
+        clock.outgoing_frac >= 0.99 && clock.outgoing_alpha > 0.2,
+        "Track 1 must reach exact 100% before fading out, got frac={} alpha={}",
+        clock.outgoing_frac,
+        clock.outgoing_alpha
+    );
+
+    // Let outgoing fade settle and verify Track 2 plays cleanly toward 100% at raw 177s (180s - 3s).
+    for _ in 0..45 {
+        clock.step(
+            0.016,
+            Some(&np),
+            0,
+            180_000,
+            None,
+            0.0,
+            crate::platform::webos::audio::CrossfadeUiPhase::Mixing,
+            0.8,
+            cf_ms,
+            out_half,
+        );
+    }
+    assert!(clock.outgoing_alpha < 0.05);
+    np.position_ms = 177_000;
+    clock.step(
+        0.016,
+        Some(&np),
+        0,
+        180_000,
+        None,
+        0.0,
+        crate::platform::webos::audio::CrossfadeUiPhase::Idle,
+        0.0,
+        cf_ms,
+        out_half,
+    );
+    assert_eq!(clock.seekbar_pos_ms(), 174_000);
+    assert_eq!(clock.seekbar_duration_ms(), 174_000);
+}
+
+#[test]
+fn lyrics_karaoke_button_toggles_audio_dsp_via_dpad() {
+    let mut s = TvUiState::default();
+    s.player_open = true;
+    s.lyrics_open = true;
+    s.focus = TvFocusId::PlayerPanel;
+    s.live.lyrics.lines = std::sync::Arc::new(vec![crate::lyrics::Line {
+        at_ms: Some(0),
+        text: "Hello world".into(),
+    }]);
+    assert!(!s.karaoke_enabled);
+
+    // First Right focuses "Отследить", second Right focuses "Караоке".
+    s.handle_action(TvAction::Right);
+    assert!(s.lyrics_focus_follow);
+    assert!(!s.lyrics_focus_karaoke);
+
+    s.handle_action(TvAction::Right);
+    assert!(!s.lyrics_focus_follow);
+    assert!(s.lyrics_focus_karaoke);
+
+    // Select toggles Karaoke ON and syncs atomic DSP flag.
+    s.handle_action(TvAction::Select);
+    assert!(s.karaoke_enabled);
+    assert!(crate::platform::webos::audio::karaoke_enabled());
+
+    // Select again toggles Karaoke OFF cleanly.
+    s.handle_action(TvAction::Select);
+    assert!(!s.karaoke_enabled);
+    assert!(!crate::platform::webos::audio::karaoke_enabled());
+
+    // Left returns focus to "Отследить", second Left returns to lyrics.
+    s.handle_action(TvAction::Left);
+    assert!(s.lyrics_focus_follow);
+    assert!(!s.lyrics_focus_karaoke);
+}
+
+#[test]
+fn queue_panel_edits_move_remove_and_clear_upcoming_tracks() {
+    let mut s = TvUiState::default();
+    s.live.signed_in = true;
+    s.player_open = true;
+    s.queue_open = true;
+    s.focus = TvFocusId::PlayerPanel;
+    let mk = |id: &str| LiveTrackItem {
+        uri: format!("spotify:track:{id}"),
+        title: format!("Track {id}"),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_ms: 180_000,
+        image_url: None,
+    };
+    s.live.queue_tracks = std::sync::Arc::new(vec![mk("0"), mk("1"), mk("2"), mk("3")]);
+    s.live.queue_index = 0;
+    s.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+        uri: Some("spotify:track:0".into()),
+        title: "Track 0".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_ms: 180_000,
+        position_ms: 10_000,
+        is_playing: true,
+        local_audio_active: true,
+        status_hint: None,
+        image_url: None,
+    });
+
+    // Move cursor to upcoming Track 2 (index 2), press Right to enter inline edit -> ↑ (col 0).
+    s.queue_cursor = 2;
+    s.handle_action(TvAction::Right);
+    assert_eq!(s.queue_edit_col, Some(0));
+
+    // Select moves Track 2 up to index 1 and cursor follows it!
+    s.handle_action(TvAction::Select);
+    assert_eq!(s.queue_cursor, 1);
+    assert_eq!(s.live.queue_tracks[1].uri, "spotify:track:2");
+    assert_eq!(s.live.queue_tracks[2].uri, "spotify:track:1");
+    assert!(matches!(
+        s.pending_live_commands.last(),
+        Some(LiveCommand::MoveQueueItem {
+            from_index: 2,
+            to_index: 1
+        })
+    ));
+
+    // Now at index 1 (first upcoming), can't move up so edit col auto-shifted to ↓ (1); Right -> ✕ (2).
+    assert_eq!(s.queue_edit_col, Some(1));
+    s.handle_action(TvAction::Right);
+    assert_eq!(s.queue_edit_col, Some(2));
+
+    // Select removes Track 2 from queue.
+    s.handle_action(TvAction::Select);
+    assert_eq!(s.live.queue_tracks.len(), 3);
+    assert_eq!(s.live.queue_tracks[1].uri, "spotify:track:1");
+    assert!(matches!(
+        s.pending_live_commands.last(),
+        Some(LiveCommand::RemoveFromQueue { index: 1 })
+    ));
+
+    // Up to row 0, then Up again focuses header "Очистить", Select clears remaining upcoming tracks.
+    s.queue_cursor = 0;
+    s.handle_action(TvAction::Up);
+    assert!(s.queue_focus_clear);
+    s.handle_action(TvAction::Select);
+    assert!(!s.queue_focus_clear);
+    assert_eq!(s.live.queue_tracks.len(), 1);
+    assert_eq!(s.live.queue_tracks[0].uri, "spotify:track:0");
+    assert!(matches!(
+        s.pending_live_commands.last(),
+        Some(LiveCommand::ClearUpcomingQueue)
+    ));
+}
