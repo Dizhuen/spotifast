@@ -2486,6 +2486,16 @@ impl WebOsAudioOutput {
         }
     }
 
+    /// Ensures the RT transport fade envelope is ramped back to `1.0` whenever
+    /// playback resumes after [`Self::flush_for_track_change`] ramped it to `0.0`
+    /// while keeping audio focus acquired and SDL2 running.
+    #[inline]
+    pub fn ensure_transport_fade_open(&self) {
+        if self.rt.transport_fade.target_gain() < 0.999 {
+            self.rt.transport_fade.ramp_to(1.0, TRANSPORT_FADE_MS);
+        }
+    }
+
     /// Marks a gapless track boundary without flushing, fading, or resetting DSP state.
     pub fn mark_track_boundary(&self) {
         self.track_boundaries.fetch_add(1, Ordering::Relaxed);
@@ -3049,6 +3059,8 @@ impl Sink for WebOsAudioSink {
             )
         {
             self.output.acquire_focus();
+        } else {
+            self.output.ensure_transport_fade_open();
         }
         Ok(())
     }
@@ -3111,6 +3123,7 @@ impl Sink for WebOsAudioSink {
                 return Ok(());
             }
         }
+        self.output.ensure_transport_fade_open();
 
         let out_rate = self.output.output_sample_rate();
 
@@ -3612,5 +3625,48 @@ mod tests {
         assert!(!sink.crossfade.is_mixing());
         assert!(!sink.output.ring().is_empty());
         set_crossfade_ms(DEFAULT_CROSSFADE_MS);
+    }
+    #[test]
+    fn stop_then_start_keeps_audio_audible_after_track_change_flush() {
+        let eq = Arc::new(std::sync::Mutex::new(crate::eq::EqSettings::default()));
+        let mut sink = WebOsAudioSink::headless(eq);
+        let mut conv = Converter::new(None);
+
+        sink.start().expect("first start");
+        assert!(sink.output.rt_state().transport_fade.target_gain() > 0.99);
+
+        // Simulate track switch: stop() calls flush_for_track_change() which ramps
+        // rt.transport_fade to 0.0 without pausing SDL or releasing audio focus.
+        sink.stop().expect("stop");
+        assert!(
+            sink.output.rt_state().transport_fade.target_gain() < 0.01,
+            "stop() should ramp transport_fade to silence"
+        );
+
+        // Next track starts while focus is still Acquired and SDL is unpaused.
+        sink.start().expect("second start");
+        assert!(
+            sink.output.rt_state().transport_fade.target_gain() > 0.99,
+            "start() must ramp transport_fade back to 1.0 after flush_for_track_change()"
+        );
+
+        // Push loud stereo samples and verify rendered RT envelope + ring output is non-zero.
+        let loud = vec![0.5_f64; 2048];
+        sink.write(AudioPacket::Samples(loud), &mut conv)
+            .expect("write after second start");
+        let mut out = vec![0i16; 2048];
+        let read = sink.output.ring().pop_s16(&mut out);
+        assert!(read > 0, "expected samples in ring buffer");
+        let mut peak = 0.0_f32;
+        for frame in out[..read].as_chunks::<2>().0 {
+            let g = sink.output.rt_state().transport_fade.next_gain_rt();
+            peak = peak
+                .max((f32::from(frame[0]) * g).abs())
+                .max((f32::from(frame[1]) * g).abs());
+        }
+        assert!(
+            peak > 2000.0,
+            "expected audible output after stop()->start(), got peak={peak}"
+        );
     }
 }

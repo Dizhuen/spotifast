@@ -808,7 +808,7 @@ impl Processor {
                         r = filter.run(r);
                     }
                 }
-                if self.applied.mono {
+                if self.effective_applied.mono {
                     let middle = (l + r) * 0.5;
                     l = middle;
                     r = middle;
