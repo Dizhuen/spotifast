@@ -5042,20 +5042,24 @@ async fn refresh_core_catalog(
         async {
             let mut all_pages: Vec<LiveCardItem> = Vec::new();
             let mut first_err: Option<String> = None;
-            for page in 0..4usize {
-                let offset = page * 50;
-                match t_playlists
-                    .get_json(token, &format!("/me/playlists?limit=50&offset={offset}"))
-                    .await
-                {
+            let mut next_path = "/me/playlists?limit=50&offset=0".to_string();
+            let mut offset = 0usize;
+            for page in 0..20usize {
+                match t_playlists.get_json(token, &next_path).await {
                     Ok(v) => {
-                        let parsed = parse_playlists(&v);
-                        let got = parsed.len();
-                        let has_next = v.get("next").is_some_and(|n| !n.is_null());
-                        all_pages.extend(parsed);
-                        if got < 50 || !has_next {
+                        let raw_len = v
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .map_or(0, Vec::len);
+                        all_pages.extend(parse_playlists(&v));
+                        let next_url = v.get("next").and_then(Value::as_str);
+                        if raw_len == 0 || next_url.is_none() {
                             break;
                         }
+                        offset += raw_len;
+                        next_path = next_url
+                            .and_then(next_spotify_api_path)
+                            .unwrap_or_else(|| format!("/me/playlists?limit=50&offset={offset}"));
                     }
                     Err(e) => {
                         if page == 0 {
@@ -5268,6 +5272,18 @@ async fn refresh_core_catalog(
     next_offset
 }
 
+fn next_spotify_api_path(next_url: &str) -> Option<String> {
+    if let Some(rest) = next_url.strip_prefix("https://api.spotify.com/v1")
+        && rest.starts_with('/')
+    {
+        return Some(rest.to_string());
+    }
+    if next_url.starts_with('/') {
+        return Some(next_url.to_string());
+    }
+    None
+}
+
 async fn fetch_playlist_tracks(
     transport: &mut QuotaTransport,
     token: &str,
@@ -5275,20 +5291,35 @@ async fn fetch_playlist_tracks(
 ) -> Result<Vec<LiveTrackItem>, String> {
     let mut out = Vec::new();
     let mut offset = 0usize;
+    let mut use_legacy_tracks = false;
     while offset < MAX_PLAYLIST_TRACKS_PAGINATED {
-        let val = transport
-            .get_json(
-                token,
-                &format!("/playlists/{playlist_id}/tracks?limit=50&offset={offset}"),
-            )
-            .await?;
-        let page = parse_saved_tracks(&val);
-        let n = page.len();
-        out.extend(page);
-        if n < 50 || val.get("next").and_then(Value::as_str).is_none() {
+        let endpoint = if use_legacy_tracks {
+            format!("/playlists/{playlist_id}/tracks?limit=50&offset={offset}")
+        } else {
+            format!("/playlists/{playlist_id}/items?limit=50&offset={offset}")
+        };
+        let val = match transport.get_json(token, &endpoint).await {
+            Ok(v) => v,
+            Err(_) if !use_legacy_tracks && offset == 0 => {
+                use_legacy_tracks = true;
+                transport
+                    .get_json(
+                        token,
+                        &format!("/playlists/{playlist_id}/tracks?limit=50&offset={offset}"),
+                    )
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
+        let raw_len = val
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        out.extend(parse_saved_tracks(&val));
+        if raw_len == 0 || val.get("next").and_then(Value::as_str).is_none() {
             break;
         }
-        offset += n;
+        offset += raw_len;
     }
     Ok(out)
 }
@@ -5961,7 +5992,7 @@ fn parse_saved_tracks(val: &Value) -> Vec<LiveTrackItem> {
     let mut out = Vec::new();
     if let Some(items) = val.get("items").and_then(Value::as_array) {
         for item in items {
-            if let Some(track_obj) = item.get("track")
+            if let Some(track_obj) = item.get("track").or_else(|| item.get("item"))
                 && let Some(track) = parse_track_object(track_obj)
             {
                 out.push(track);
@@ -5978,13 +6009,18 @@ fn parse_playlists(val: &Value) -> Vec<LiveCardItem> {
             let Some(id) = item.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            let Some(name) = item.get("name").and_then(Value::as_str) else {
-                continue;
-            };
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Плейлист");
             let owner = item
                 .get("owner")
-                .and_then(|o| o.get("display_name"))
+                .and_then(|o| o.get("display_name").or_else(|| o.get("id")))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("Плейлист");
             let total = item
                 .get("tracks")
@@ -5995,13 +6031,18 @@ fn parse_playlists(val: &Value) -> Vec<LiveCardItem> {
             let uri = item
                 .get("uri")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| format!("spotify:playlist:{id}"), ToOwned::to_owned);
+            let subtitle = if total > 0 {
+                format!("{owner} • {total} треков")
+            } else {
+                owner.to_string()
+            };
             out.push(LiveCardItem {
                 id: id.to_string(),
                 uri,
                 title: name.to_string(),
-                subtitle: format!("{owner} • {total} треков"),
+                subtitle,
                 image_url: first_image_url(item),
                 kind: LiveItemKind::Playlist,
             });
@@ -6078,18 +6119,60 @@ fn parse_followed_artists(val: &Value) -> Vec<LiveCardItem> {
     out
 }
 
+fn playlist_image_from_attrs(
+    attrs: &librespot_metadata::playlist::attribute::PlaylistAttributes,
+) -> Option<String> {
+    let direct_picture_size = attrs
+        .picture_sizes
+        .iter()
+        .filter_map(|p| normalize_spotify_image_url(&p.url))
+        .find(|url| !url.contains("mosaic.scdn.co"));
+    let raw_picture = (!attrs.picture.is_empty()).then(|| {
+        let mut hex = String::with_capacity(attrs.picture.len() * 2);
+        for b in &attrs.picture {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        format!("https://i.scdn.co/image/{hex}")
+    });
+    let mosaic_picture = attrs
+        .picture_sizes
+        .iter()
+        .filter_map(|p| normalize_spotify_image_url(&p.url))
+        .next();
+    direct_picture_size.or(raw_picture).or(mosaic_picture)
+}
+
+fn format_playlist_owner(owner: &str) -> &str {
+    let trimmed = owner.trim();
+    if trimmed.is_empty() {
+        "Плейлист"
+    } else if trimmed == "spotify" {
+        "Spotify"
+    } else {
+        trimmed
+    }
+}
+
 async fn sync_playlists_from_session(
     session: &Session,
     snapshot: &Arc<Mutex<LiveCatalogSnapshot>>,
     on_change: &Option<Arc<dyn Fn() + Send + Sync>>,
     account_id: Option<&str>,
 ) {
+    use librespot_metadata::Playlist as SessionPlaylist;
     use librespot_metadata::playlist::attribute::PlaylistAttributes;
     use librespot_protocol::playlist4_external::SelectedListContent;
     use protobuf::Message as _;
 
-    let mut mapped: Vec<LiveCardItem> = Vec::new();
+    let mut slots: Vec<Option<LiveCardItem>> = Vec::new();
+    let mut unresolved: Vec<(usize, String)> = Vec::new();
+    let mut seen_rootlist_ids: HashSet<String> = HashSet::new();
     let mut from = 0usize;
+    let mut pages = 0usize;
+    let mut raw_items = 0usize;
+    let mut skipped_gone = 0usize;
+
     loop {
         let bytes = match session.spclient().get_rootlist(from, Some(500)).await {
             Ok(b) => b,
@@ -6104,77 +6187,79 @@ async fn sync_playlists_from_session(
         let Ok(resp) = SelectedListContent::parse_from_bytes(&bytes) else {
             break;
         };
+        let total_len = resp
+            .has_length()
+            .then(|| usize::try_from(resp.length()).unwrap_or(0));
         let Some(contents) = resp.contents.into_option() else {
             break;
         };
-        if contents.meta_items.len() != contents.items.len() {
-            break;
-        }
+        pages += 1;
         let page_len = contents.items.len();
-        let more = contents.truncated() && page_len > 0;
-        for (item, meta) in contents.items.iter().zip(&contents.meta_items) {
-            let Some(id) = item.uri().strip_prefix("spotify:playlist:").or_else(|| {
-                item.uri()
-                    .strip_prefix("spotify:user:")
-                    .and_then(|rest| rest.split_once(":playlist:"))
-                    .map(|(_, pid)| pid)
-            }) else {
+        raw_items += page_len;
+        let more = (contents.truncated() || total_len.is_some_and(|t| from + page_len < t))
+            && page_len > 0;
+        for (idx, item) in contents.items.iter().enumerate() {
+            let Some(id) = item
+                .uri()
+                .trim()
+                .strip_prefix("spotify:playlist:")
+                .or_else(|| {
+                    item.uri()
+                        .trim()
+                        .strip_prefix("spotify:user:")
+                        .and_then(|rest| rest.split_once(":playlist:"))
+                        .map(|(_, pid)| pid)
+                })
+            else {
                 continue;
             };
-            if !matches!(meta.status_code(), 0 | 200) {
+            let id = id.split('?').next().unwrap_or(id).trim();
+            if id.is_empty() || !seen_rootlist_ids.insert(id.to_string()) {
                 continue;
             }
-            let Ok(attrs) = PlaylistAttributes::try_from(&*meta.attributes) else {
-                continue;
-            };
-            if attrs.name.trim().is_empty() {
+            let meta_opt = contents.meta_items.get(idx);
+            if let Some(meta) = meta_opt
+                && matches!(meta.status_code(), 404 | 410)
+            {
+                skipped_gone += 1;
                 continue;
             }
-            let owner = meta.owner_username();
-            let owner_label = if owner.is_empty() {
-                "Плейлист"
-            } else if owner == "spotify" {
-                "Spotify"
-            } else {
-                owner
-            };
-            let track_count = if meta.has_length() {
-                meta.length().max(0) as u64
-            } else {
-                0
-            };
-            let subtitle = if track_count > 0 {
-                format!("{owner_label} • {track_count} треков")
-            } else {
-                owner_label.to_string()
-            };
-            let direct_picture_size = attrs
-                .picture_sizes
-                .iter()
-                .filter_map(|p| normalize_spotify_image_url(&p.url))
-                .find(|url| !url.contains("mosaic.scdn.co"));
-            let raw_picture = (!attrs.picture.is_empty()).then(|| {
-                let mut hex = String::with_capacity(attrs.picture.len() * 2);
-                for b in &attrs.picture {
-                    use std::fmt::Write as _;
-                    let _ = write!(hex, "{b:02x}");
+            let inline_card = meta_opt.and_then(|meta| {
+                if !matches!(meta.status_code(), 0 | 200) {
+                    return None;
                 }
-                format!("https://i.scdn.co/image/{hex}")
+                let attrs = PlaylistAttributes::try_from(&*meta.attributes).ok()?;
+                let name = attrs.name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let owner_label = format_playlist_owner(meta.owner_username());
+                let track_count = if meta.has_length() {
+                    meta.length().max(0) as u64
+                } else {
+                    0
+                };
+                let subtitle = if track_count > 0 {
+                    format!("{owner_label} • {track_count} треков")
+                } else {
+                    owner_label.to_string()
+                };
+                Some(LiveCardItem {
+                    id: id.to_string(),
+                    uri: format!("spotify:playlist:{id}"),
+                    title: name.to_string(),
+                    subtitle,
+                    image_url: playlist_image_from_attrs(&attrs),
+                    kind: LiveItemKind::Playlist,
+                })
             });
-            let mosaic_picture = attrs
-                .picture_sizes
-                .iter()
-                .filter_map(|p| normalize_spotify_image_url(&p.url))
-                .next();
-            let image_url = direct_picture_size.or(raw_picture).or(mosaic_picture);
-            mapped.push(LiveCardItem {
-                id: id.to_string(),
-                uri: format!("spotify:playlist:{id}"),
-                title: attrs.name,
-                subtitle,
-                image_url,
-                kind: LiveItemKind::Playlist,
-            });
+            let slot_idx = slots.len();
+            if let Some(card) = inline_card {
+                slots.push(Some(card));
+            } else {
+                slots.push(None);
+                unresolved.push((slot_idx, id.to_string()));
+            }
         }
         if !more {
             break;
@@ -6182,8 +6267,78 @@ async fn sync_playlists_from_session(
         from += page_len;
     }
 
+    // Resolve rootlist playlists whose inline meta_items were missing, empty, or non-200
+    // (common for Blend, collaborative, shared/private, and personalized playlists) via
+    // zero-quota header-only SessionPlaylist::get_range(0, 0).
+    let mut resolved_via_header = 0usize;
+    if !unresolved.is_empty() {
+        const MAX_CONCURRENT_HEADERS: usize = 8;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HEADERS));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (slot_idx, pid) in unresolved {
+            let sess = session.clone();
+            let sem = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let sp_id = SpotifyId::from_base62(&pid).ok()?;
+                let uri = SpotifyUri::Playlist {
+                    id: sp_id,
+                    user: None,
+                };
+                let pl = SessionPlaylist::get_range(&sess, &uri, 0, 0).await.ok()?;
+                let name = pl.attributes.name.trim();
+                let title = if name.is_empty() {
+                    "Плейлист".to_string()
+                } else {
+                    name.to_string()
+                };
+                let owner_raw = match &pl.id {
+                    SpotifyUri::Playlist {
+                        user: Some(user), ..
+                    } => user.as_str(),
+                    _ => "",
+                };
+                let owner_label = format_playlist_owner(owner_raw);
+                let track_count = u64::try_from(pl.length).unwrap_or(0);
+                let subtitle = if track_count > 0 {
+                    format!("{owner_label} • {track_count} треков")
+                } else {
+                    owner_label.to_string()
+                };
+                Some((
+                    slot_idx,
+                    LiveCardItem {
+                        id: pid.clone(),
+                        uri: format!("spotify:playlist:{pid}"),
+                        title,
+                        subtitle,
+                        image_url: playlist_image_from_attrs(&pl.attributes),
+                        kind: LiveItemKind::Playlist,
+                    },
+                ))
+            });
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(Some((slot_idx, card))) = res
+                    && let Some(slot) = slots.get_mut(slot_idx)
+                {
+                    *slot = Some(card);
+                    resolved_via_header += 1;
+                }
+            }
+        })
+        .await;
+    }
+
+    let mut mapped: Vec<LiveCardItem> = slots.into_iter().flatten().collect();
     if mapped.is_empty() {
-        log_server::push_log("INFO", "[LIVE] Session rootlist returned 0 playlists");
+        log_server::push_log(
+            "INFO",
+            &format!(
+                "[LIVE] Session rootlist returned 0 playlists (pages={pages}, raw_items={raw_items}, skipped_gone={skipped_gone})"
+            ),
+        );
         return;
     }
 
@@ -6274,7 +6429,7 @@ async fn sync_playlists_from_session(
     log_server::push_log(
         "INFO",
         &format!(
-            "[LIVE] Synced {count} playlists via librespot session rootlist (0 Web API quota)"
+            "[LIVE] Synced {count} playlists via librespot session rootlist (pages={pages}, raw_items={raw_items}, resolved_header={resolved_via_header}, skipped_gone={skipped_gone}, 0 Web API quota)"
         ),
     );
 }
@@ -6655,7 +6810,7 @@ async fn fetch_playlist_tracks_via_session(
     const MAX_CONCURRENT_TRACK_META: usize = 16;
     let mut indexed: Vec<(usize, LiveTrackItem)> = Vec::new();
     let mut join_set = tokio::task::JoinSet::new();
-    for (idx, track_uri) in pl.tracks().take(100).cloned().enumerate() {
+    for (idx, track_uri) in pl.tracks().take(MAX_PLAYLIST_TRACKS_PAGINATED).cloned().enumerate() {
         let uri_str = track_uri.to_uri();
         if local_files::is_local_uri(&uri_str) {
             if let Some(local) = CachedLocalTrack::from_uri(&uri_str) {
@@ -7223,6 +7378,57 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn next_spotify_api_path_strips_host_and_keeps_query() {
+        assert_eq!(
+            next_spotify_api_path("https://api.spotify.com/v1/me/playlists?offset=50&limit=50")
+                .as_deref(),
+            Some("/me/playlists?offset=50&limit=50")
+        );
+        assert_eq!(
+            next_spotify_api_path("/me/playlists?offset=100&limit=50").as_deref(),
+            Some("/me/playlists?offset=100&limit=50")
+        );
+        assert_eq!(next_spotify_api_path("https://example.com/other"), None);
+    }
+
+    #[test]
+    fn parses_playlists_skipping_nulls_and_supporting_items_tracks_schema() {
+        let pl_json = serde_json::json!({
+            "items": [
+                null,
+                {
+                    "id": "75akzlRwm6rApW7oF9EmvP",
+                    "name": "Blend & Private",
+                    "owner": { "id": "friend123" },
+                    "items": { "total": 18 }
+                }
+            ]
+        });
+        let pls = parse_playlists(&pl_json);
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].id, "75akzlRwm6rApW7oF9EmvP");
+        assert_eq!(pls[0].uri, "spotify:playlist:75akzlRwm6rApW7oF9EmvP");
+        assert_eq!(pls[0].subtitle, "friend123 • 18 треков");
+
+        let items_json = serde_json::json!({
+            "items": [
+                {
+                    "item": {
+                        "uri": "spotify:track:abc",
+                        "name": "New Schema Song",
+                        "duration_ms": 180000,
+                        "artists": [{ "name": "Artist" }],
+                        "album": { "name": "Album" }
+                    }
+                }
+            ]
+        });
+        let tracks = parse_saved_tracks(&items_json);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "New Schema Song");
+    }
 
     #[test]
     fn parses_playlists_and_tracks_from_spotify_json() {
