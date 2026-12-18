@@ -452,7 +452,7 @@ struct LyricsGalleyCache {
 }
 
 /// Persisted scheduled track alarm ("Трек по таймеру" — e.g. launch a chosen song at 00:00).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScheduledTrackTimer {
     pub enabled: bool,
     pub hour: u8,
@@ -463,21 +463,6 @@ pub struct ScheduledTrackTimer {
     pub image_url: Option<String>,
     #[serde(skip)]
     pub last_fired_key: Option<(i32, u32, u32, u8, u8)>,
-}
-
-impl Default for ScheduledTrackTimer {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            hour: 0,
-            minute: 0,
-            track_uri: String::new(),
-            track_title: String::new(),
-            track_artist: String::new(),
-            image_url: None,
-            last_fired_key: None,
-        }
-    }
 }
 
 impl ScheduledTrackTimer {

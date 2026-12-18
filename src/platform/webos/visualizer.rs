@@ -3148,7 +3148,7 @@ impl PixelMilkdropVisualizer {
                     let sa = fast_sin_lut(lut, ang);
                     let px = (fx + ca * r) as i32;
                     let py = (fy + sa * r + droop) as i32;
-                    let spark_col = if (ray + (t * 10.0) as u32) % 2 == 0 {
+                    let spark_col = if (ray + (t * 10.0) as u32).is_multiple_of(2) {
                         col_a
                     } else {
                         col_b
