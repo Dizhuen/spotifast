@@ -5145,7 +5145,7 @@ mod tests {
 
     #[test]
     fn track_changed_resets_stale_position_from_previous_track() {
-        let mut state = PlayerStateSnapshot {
+        let mut state = LocalState {
             track_uri: Some("spotify:track:1111111111111111111111".into()),
             duration_ms: 210_000,
             position_ms: 204_500,
@@ -5153,25 +5153,12 @@ mod tests {
             playing: true,
             ..Default::default()
         };
-        let item = AudioItem {
-            track_id: librespot_core::SpotifyUri::from_uri("spotify:track:2222222222222222222222")
-                .expect("valid track uri"),
-            uri: "spotify:track:2222222222222222222222".into(),
-            name: "Track Two".into(),
-            duration_ms: 195_000,
-            covers: Vec::new(),
-            language: Vec::new(),
-            is_explicit: false,
-            unique_fields: UniqueFields::Track {
-                artists: Vec::new(),
-                album: "Album".into(),
-                album_artists: Vec::new(),
-                popularity: 0,
-                number: 2,
-                disc_number: 1,
-                is_local: false,
-            },
-        };
+        let item = sample_audio_item(
+            "spotify:track:2222222222222222222222",
+            "Track Two",
+            195_000,
+            false,
+        );
         state.apply_audio_item(&item);
         assert_eq!(
             state.track_uri.as_deref(),
