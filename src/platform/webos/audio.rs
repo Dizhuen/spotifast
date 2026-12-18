@@ -114,10 +114,10 @@ const GAIN_SCALE: u32 = 1 << 24;
 pub const TRACK_TRANSITION_FADE_IN_MS: u32 = 450;
 
 pub use super::crossfade::{
-    CROSSFADE_CUSHION_MS, CrossfadeCurve, DEFAULT_CROSSFADE_MS, MAX_CROSSFADE_MS,
+    CROSSFADE_CUSHION_MS, CrossfadeCurve, CrossfadeUiPhase, DEFAULT_CROSSFADE_MS, MAX_CROSSFADE_MS,
     arm_crossfade_handoff, begin_crossfade_capture, cancel_crossfade, crossfade_curve,
     crossfade_ms, crossfade_progress, crossfade_smart_silence, crossfade_status_label,
-    effective_cushion_ms, has_captured_crossfade_tail, is_crossfade_active,
+    crossfade_ui_snapshot, effective_cushion_ms, has_captured_crossfade_tail, is_crossfade_active,
     is_crossfade_capturing_or_ready, is_crossfade_tail_ready, set_crossfade_curve,
     set_crossfade_ms, set_crossfade_smart_silence,
 };

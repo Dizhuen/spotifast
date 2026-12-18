@@ -372,10 +372,35 @@ pub fn is_crossfade_active() -> bool {
     CROSSFADE_PHASE.load(Ordering::Acquire) == PHASE_MIXING
 }
 
+/// High-level crossfade lifecycle phase for lock-free 60 FPS UI synchronization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CrossfadeUiPhase {
+    #[default]
+    Idle,
+    Preparing,
+    Mixing,
+}
+
 /// Returns the current crossfade mix progress in `0.0..=1.0`.
 #[inline]
 pub fn crossfade_progress() -> f32 {
     (CROSSFADE_PROGRESS_PER_MILLE.load(Ordering::Relaxed) as f32 / 1_000.0).clamp(0.0, 1.0)
+}
+
+/// Lock-free UI snapshot returning `(phase, mix_progress_0_to_1, configured_crossfade_ms)`.
+#[inline]
+pub fn crossfade_ui_snapshot() -> (CrossfadeUiPhase, f32, u32) {
+    let phase = match CROSSFADE_PHASE.load(Ordering::Acquire) {
+        PHASE_CAPTURING | PHASE_TAIL_READY | PHASE_HANDOFF_ARMED => CrossfadeUiPhase::Preparing,
+        PHASE_MIXING => CrossfadeUiPhase::Mixing,
+        _ => CrossfadeUiPhase::Idle,
+    };
+    let prog = if phase == CrossfadeUiPhase::Mixing {
+        crossfade_progress()
+    } else {
+        0.0
+    };
+    (phase, prog, crossfade_ms())
 }
 
 /// Compact diagnostic status string for per-second FPS/telemetry logging.
