@@ -2831,12 +2831,10 @@ impl TvUiState {
                         return Some((tr.clone(), None, false));
                     }
                 }
-                TvPage::Search if self.search_filter == 1 => {
-                    if slot_idx < SEARCH_TRACK_ROWS {
-                        let abs_idx = self.search_scroll_offset.saturating_add(slot_idx);
-                        if let Some(tr) = self.live.search.tracks.get(abs_idx) {
-                            return Some((tr.clone(), None, false));
-                        }
+                TvPage::Search if self.search_filter == 1 && slot_idx < SEARCH_TRACK_ROWS => {
+                    let abs_idx = self.search_scroll_offset.saturating_add(slot_idx);
+                    if let Some(tr) = self.live.search.tracks.get(abs_idx) {
+                        return Some((tr.clone(), None, false));
                     }
                 }
                 _ => {}
@@ -11557,46 +11555,52 @@ fn render_fullscreen_spotifast_lyrics(
                 "Текст для этого трека не найден.".to_string(),
             )
         };
-        let heading_rect = ui.painter().text(
-            Pos2::new(column.center().x, column.bottom() + 8.0),
-            Align2::CENTER_TOP,
-            heading,
-            theme::semibold(13.0),
-            Color32::from_gray(200),
-        );
-        if state.live.lyrics.error.is_some()
-            || (!state.live.lyrics.loading && !state.live.lyrics.instrumental)
-        {
-            let retry = Rect::from_center_size(
-                Pos2::new(column.center().x, heading_rect.bottom() + 24.0),
-                Vec2::new(column.width(), 32.0),
+        if chrome_alpha > 0.01 {
+            let heading_color = Color32::from_gray(200).gamma_multiply(chrome_alpha);
+            let detail_color = Color32::from_gray(170).gamma_multiply(chrome_alpha);
+            let heading_rect = ui.painter().text(
+                Pos2::new(column.center().x, column.bottom() + 8.0),
+                Align2::CENTER_TOP,
+                heading,
+                theme::semibold(13.0),
+                heading_color,
             );
-            let mut retry_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(retry)
-                    .layout(egui::Layout::top_down(egui::Align::Center)),
-            );
-            if theme::pill_button(&mut retry_ui, palette, "Повторить", false).clicked() {
-                state.last_lyrics_uri = None;
-                state.trigger_lyrics_fetch();
-            }
-            if !detail.is_empty() {
+            if state.live.lyrics.error.is_some()
+                || (!state.live.lyrics.loading && !state.live.lyrics.instrumental)
+            {
+                let retry = Rect::from_center_size(
+                    Pos2::new(column.center().x, heading_rect.bottom() + 24.0),
+                    Vec2::new(column.width(), 32.0),
+                );
+                let mut retry_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(retry)
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                );
+                retry_ui.multiply_opacity(chrome_alpha);
+                if theme::pill_button(&mut retry_ui, palette, "Повторить", false).clicked()
+                {
+                    state.last_lyrics_uri = None;
+                    state.trigger_lyrics_fetch();
+                }
+                if !detail.is_empty() {
+                    ui.painter().text(
+                        Pos2::new(column.center().x, heading_rect.bottom() + 4.0),
+                        Align2::CENTER_TOP,
+                        detail,
+                        theme::regular(13.0),
+                        detail_color,
+                    );
+                }
+            } else if !detail.is_empty() {
                 ui.painter().text(
                     Pos2::new(column.center().x, heading_rect.bottom() + 4.0),
                     Align2::CENTER_TOP,
                     detail,
                     theme::regular(13.0),
-                    Color32::from_gray(170),
+                    detail_color,
                 );
             }
-        } else if !detail.is_empty() {
-            ui.painter().text(
-                Pos2::new(column.center().x, heading_rect.bottom() + 4.0),
-                Align2::CENTER_TOP,
-                detail,
-                theme::regular(13.0),
-                Color32::from_gray(170),
-            );
         }
         return;
     }
@@ -11897,13 +11901,37 @@ fn render_fullscreen_spotifast_lyrics(
             );
         }
 
+        let draw_origin = Pos2::new(base_x, y_top);
+        let line_xform = egui::emath::TSTransform::from_translation(draw_origin.to_vec2())
+            * egui::emath::TSTransform::from_scaling(grown);
+        if synced && lit > 0.04 {
+            let glow_strength = (lit * opacity).clamp(0.0, 1.0);
+            let outer_glow = Color32::WHITE.gamma_multiply(glow_strength * 0.14);
+            let inner_glow = Color32::WHITE.gamma_multiply(glow_strength * 0.22);
+            for (dx, dy) in [(-2.2, -2.2), (2.2, -2.2), (-2.2, 2.2), (2.2, 2.2)] {
+                let mut gshape =
+                    egui::epaint::TextShape::new(Pos2::ZERO, Arc::clone(&entry.quiet), outer_glow);
+                gshape.transform(
+                    egui::emath::TSTransform::from_translation(
+                        (draw_origin + Vec2::new(dx, dy)).to_vec2(),
+                    ) * egui::emath::TSTransform::from_scaling(grown),
+                );
+                clipped_painter.add(egui::Shape::Text(gshape));
+            }
+            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                let mut gshape =
+                    egui::epaint::TextShape::new(Pos2::ZERO, Arc::clone(&entry.quiet), inner_glow);
+                gshape.transform(
+                    egui::emath::TSTransform::from_translation(
+                        (draw_origin + Vec2::new(dx, dy)).to_vec2(),
+                    ) * egui::emath::TSTransform::from_scaling(grown),
+                );
+                clipped_painter.add(egui::Shape::Text(gshape));
+            }
+        }
         let mut shape =
             egui::epaint::TextShape::new(Pos2::ZERO, Arc::clone(&entry.quiet), final_color);
-        let draw_origin = Pos2::new(base_x, y_top);
-        shape.transform(
-            egui::emath::TSTransform::from_translation(draw_origin.to_vec2())
-                * egui::emath::TSTransform::from_scaling(grown),
-        );
+        shape.transform(line_xform);
         clipped_painter.add(egui::Shape::Text(shape));
 
         if synced
