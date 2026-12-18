@@ -2419,8 +2419,10 @@ impl TvUiState {
 
     /// Captures the currently playing (or active showcase) track into `scheduled_timer`.
     pub fn assign_current_track_to_timer(&mut self) {
-        if let Some(ref np) = self.live.now_playing {
-            self.scheduled_timer.track_uri = np.uri.clone();
+        if let Some(ref np) = self.live.now_playing
+            && let Some(ref uri) = np.uri
+        {
+            self.scheduled_timer.track_uri = uri.clone();
             self.scheduled_timer.track_title = np.title.clone();
             self.scheduled_timer.track_artist = np.artist.clone();
             self.scheduled_timer.image_url = np.image_url.clone();
@@ -2851,11 +2853,12 @@ impl TvUiState {
                 self.liked = !self.liked;
                 if self.is_live_active()
                     && let Some(ref np) = self.live.now_playing
+                    && let Some(ref uri) = np.uri
                 {
                     self.pending_live_commands
-                        .push(LiveCommand::ToggleSaveTrack {
-                            uri: np.uri.clone(),
-                            save: self.liked,
+                        .push(LiveCommand::ToggleLikeTrack {
+                            uri: uri.clone(),
+                            track: None,
                         });
                 }
                 return;
@@ -11370,7 +11373,14 @@ fn render_vinyl_player(
     painter.circle_filled(center + Vec2::new(-1.5, -1.5), 2.2, Color32::WHITE);
 
     // 7. Articulated brushed-aluminum tonearm tracking playback progress across the record.
-    let dur_ms = state.current_playback_dur_ms().max(1);
+    let dur_ms = state
+        .live
+        .now_playing
+        .as_ref()
+        .map(|n| n.duration_ms)
+        .filter(|&d| d > 0)
+        .unwrap_or_else(|| track.duration_secs.saturating_mul(1000))
+        .max(1);
     let pos_ms = state.current_playback_pos_ms().min(dur_ms);
     let song_prog = (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
     let pivot = Pos2::new(center.x + disc_r + 44.0, center.y - disc_r * 0.66);
@@ -11469,7 +11479,12 @@ fn render_vinyl_player(
         },
     );
 
-    let title = clean_track_title(track.title);
+    let (raw_title, artist_str, album_str) = if let Some(ref np) = state.live.now_playing {
+        (np.title.as_str(), np.artist.as_str(), np.album.as_str())
+    } else {
+        (track.title, track.artist, track.album)
+    };
+    let title = clean_track_title(raw_title);
     painter.text(
         Pos2::new(right_x, info_y + 48.0),
         Align2::LEFT_TOP,
@@ -11480,15 +11495,15 @@ fn render_vinyl_player(
     painter.text(
         Pos2::new(right_x, info_y + 96.0),
         Align2::LEFT_TOP,
-        truncate_chars(track.artist, 34),
+        truncate_chars(artist_str, 34),
         theme::semibold(20.0),
         palette.secondary,
     );
-    if !track.album.is_empty() {
+    if !album_str.is_empty() {
         painter.text(
             Pos2::new(right_x, info_y + 128.0),
             Align2::LEFT_TOP,
-            truncate_chars(track.album, 38),
+            truncate_chars(album_str, 38),
             theme::regular(15.0),
             Color32::from_rgba_unmultiplied(210, 218, 228, 175),
         );
