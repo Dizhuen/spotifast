@@ -128,7 +128,7 @@ impl TvFocusId {
         Self::PlayerClose,
     ];
 
-    const PLAYER_ROW1: [Self; 5] = [
+    pub(super) const PLAYER_ROW1: [Self; 5] = [
         Self::PlayerShuffle,
         Self::PlayerPrev,
         Self::PlayerPlayPause,
@@ -136,7 +136,7 @@ impl TvFocusId {
         Self::PlayerRepeat,
     ];
 
-    const PLAYER_ROW2: [Self; 6] = [
+    pub(super) const PLAYER_ROW2: [Self; 6] = [
         Self::PlayerLike,
         Self::PlayerQueue,
         Self::PlayerLyrics,
@@ -363,7 +363,7 @@ pub const SAMPLE_TRACKS: [TvTrackItem; GRID_COUNT] = [
 pub struct CoverTextureMap(pub HashMap<String, TextureHandle>);
 
 impl std::fmt::Debug for CoverTextureMap {
-    pub(super) fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CoverTextureMap")
             .field("len", &self.0.len())
             .finish()
@@ -372,13 +372,13 @@ impl std::fmt::Debug for CoverTextureMap {
 
 impl std::ops::Deref for CoverTextureMap {
     type Target = HashMap<String, TextureHandle>;
-    pub(super) fn deref(&self) -> &Self::Target {
+    fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
 impl std::ops::DerefMut for CoverTextureMap {
-    pub(super) fn deref_mut(&mut self) -> &mut Self::Target {
+    fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
@@ -387,7 +387,7 @@ impl std::ops::DerefMut for CoverTextureMap {
 pub(super) struct QrTexSlot(pub(super) Option<(String, TextureHandle)>);
 
 impl std::fmt::Debug for QrTexSlot {
-    pub(super) fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("QrTexSlot")
             .field(&self.0.as_ref().map(|(s, _)| s))
             .finish()
@@ -398,7 +398,7 @@ impl std::fmt::Debug for QrTexSlot {
 pub(super) struct VisualizerTexSlot(pub(super) Option<TextureHandle>);
 
 impl std::fmt::Debug for VisualizerTexSlot {
-    pub(super) fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(if self.0.is_some() {
             "Some(TextureHandle)"
         } else {

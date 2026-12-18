@@ -120,7 +120,7 @@ pub(super) struct FluidFocusState {
 }
 
 impl Default for FluidFocusState {
-    pub(super) fn default() -> Self {
+    fn default() -> Self {
         Self {
             current: None,
             target: None,

@@ -42,7 +42,7 @@ pub(super) struct TimelineClock {
 }
 
 impl Default for TimelineClock {
-    pub(super) fn default() -> Self {
+    fn default() -> Self {
         Self {
             uri: None,
             duration_ms: 1_000,
@@ -385,7 +385,7 @@ pub(super) struct DropletOutlineController {
 }
 
 impl Default for DropletOutlineController {
-    pub(super) fn default() -> Self {
+    fn default() -> Self {
         Self {
             displayed: None,
             last_active_uri: None,

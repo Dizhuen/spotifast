@@ -155,7 +155,7 @@ pub struct TvUiState {
 }
 
 impl Default for TvUiState {
-    pub(super) fn default() -> Self {
+    fn default() -> Self {
         Self {
             page: TvPage::Home,
             focus: TvFocusId::TopPlayerDroplet,
