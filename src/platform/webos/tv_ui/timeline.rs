@@ -1309,7 +1309,7 @@ fn paint_pill_progress_outline(
 pub(super) fn paint_up_next_droplet(
     ui: &mut egui::Ui,
     state: &mut TvUiState,
-    fallback_cover: egui::TextureId,
+    fallback_cover: &TextureHandle,
     next_track: &LiveTrackItem,
     cover_colors: [Color32; 4],
     sheet_rect: Rect,
