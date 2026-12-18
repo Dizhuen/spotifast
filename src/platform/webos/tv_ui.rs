@@ -1435,7 +1435,7 @@ impl TvUiState {
                 // the seekbar knob from twitching backwards on sub-second poll skew.
                 let is_anchor_backstep = np.is_playing
                     && base_ms < self.playback_pos_anchor_ms
-                    && self.playback_pos_anchor_ms - base_ms < 800;
+                    && self.playback_pos_anchor_ms - base_ms < 1_800;
                 if !is_anchor_backstep {
                     self.playback_pos_anchor_ms = base_ms;
                     self.playback_pos_anchor_time = now_time;
@@ -1444,7 +1444,7 @@ impl TvUiState {
             let raw_pos = if np.is_playing {
                 let elapsed = ((now_time - self.playback_pos_anchor_time).max(0.0) * 1000.0) as u32;
                 self.playback_pos_anchor_ms
-                    .saturating_add(elapsed.min(3_000))
+                    .saturating_add(elapsed.min(6_000))
                     .min(dur_ms)
             } else {
                 base_ms
@@ -1452,7 +1452,7 @@ impl TvUiState {
             let pos_ms = if !uri_changed
                 && np.is_playing
                 && raw_pos < self.playback_pos_displayed_ms
-                && self.playback_pos_displayed_ms - raw_pos < 800
+                && self.playback_pos_displayed_ms - raw_pos < 1_800
             {
                 self.playback_pos_displayed_ms
             } else {
@@ -1876,13 +1876,14 @@ impl TvUiState {
                 self.droplet_hold_elapsed += dt;
                 self.droplet_fade_alpha = 1.0;
                 let cf_active = super::audio::is_crossfade_active();
+                let cf_secs = (self.live.crossfade_ms as f32 / 1000.0).max(0.5);
                 let min_hold = if self.live.crossfade_ms > 0 {
-                    0.45
+                    cf_secs.clamp(0.6, 12.5)
                 } else {
                     0.95
                 };
                 if (!cf_active && self.droplet_hold_elapsed >= min_hold)
-                    || self.droplet_hold_elapsed >= 13.0
+                    || self.droplet_hold_elapsed >= (cf_secs + 1.5).min(13.5)
                 {
                     self.droplet_fade_phase = DropletFadePhase::FadingOut;
                 }
@@ -9073,7 +9074,7 @@ fn search_kb_grid(ru: bool) -> [[&'static str; 7]; 4] {
 fn render_search_tracks_tab(
     ui: &mut egui::Ui,
     palette: &Palette,
-    state: &TvUiState,
+    state: &mut TvUiState,
     covers: &[TextureHandle],
     search: &LiveSearchResults,
     rect: Rect,
@@ -9184,7 +9185,7 @@ fn render_search_tracks_tab(
 fn render_search_cards_tab(
     ui: &mut egui::Ui,
     palette: &Palette,
-    state: &TvUiState,
+    state: &mut TvUiState,
     covers: &[TextureHandle],
     search: &LiveSearchResults,
     rect: Rect,
@@ -11615,7 +11616,7 @@ fn render_fullscreen_spotifast_lyrics(
 
     let lyrics_rect = Rect::from_min_max(
         Pos2::new(column.right() + gap, below.top()),
-        Pos2::new(column.right() + gap + lyrics_width, below.bottom()),
+        Pos2::new(below.right(), below.bottom()),
     );
     let content = ui.new_child(egui::UiBuilder::new().max_rect(lyrics_rect));
 
@@ -11793,7 +11794,13 @@ fn render_fullscreen_spotifast_lyrics(
 
     // Direct clipped painter (zero ScrollArea / per-line ui.interact widget overhead -> 50 FPS on Mali-400).
     let scroll_y = state.lyrics_unsynced_scroll_y;
-    let base_x = viewport.left() + 8.0;
+    let max_line_w = cache
+        .entries
+        .iter()
+        .map(|e| e.quiet.size().x * if synced { LYRICS_SUNG_LINE_GROWTH } else { 1.0 })
+        .fold(0.0_f32, f32::max)
+        .min((viewport.width() - 16.0).max(0.0));
+    let base_x = viewport.left() + ((viewport.width() - max_line_w) * 0.5).max(8.0);
     let lines_origin_y = viewport.top() + padding - scroll_y;
     let vis_top = (viewport.top() - 160.0) - lines_origin_y;
     let vis_bot = (viewport.bottom() + 160.0) - lines_origin_y;
@@ -12287,29 +12294,44 @@ fn paint_up_next_droplet(
     let target_frac = if fading_out {
         1.0
     } else if holding_crossfade {
-        let base_hold = state.droplet_ring_progress.max(0.55);
-        if cf_active {
-            (0.55 + 0.45 * cf_prog).max(base_hold).clamp(0.0, 1.0)
+        // Blend monotonic wall-clock estimate with real decoder crossfade progress so the ring
+        // glides continuously at 60 FPS even between chunked decoder ring-buffer fills.
+        let hold_dur = (state.live.crossfade_ms as f32 / 1000.0).max(0.95);
+        let clock_prog = (state.droplet_hold_elapsed / hold_dur).clamp(0.0, 1.0);
+        let blended = if cf_active {
+            clock_prog.max(cf_prog)
         } else {
-            (0.55 + 0.45 * (state.droplet_hold_elapsed / 0.45).clamp(0.0, 1.0))
-                .max(base_hold)
-                .clamp(0.0, 1.0)
-        }
+            clock_prog
+        };
+        (0.50 + 0.50 * blended)
+            .max(state.droplet_ring_progress)
+            .clamp(0.0, 1.0)
     } else if in_pre_countdown {
         let span = (countdown_start_ms - cf_trigger_ms as f32).max(1_000.0);
-        let prog = ((countdown_start_ms - remaining_ms as f32) / span).clamp(0.0, 1.0);
-        (prog * 0.55)
-            .max(state.droplet_ring_progress)
-            .clamp(0.0, 0.55)
+        if remaining_ms as f32 >= cf_trigger_ms as f32 {
+            let prog = ((countdown_start_ms - remaining_ms as f32) / span).clamp(0.0, 1.0);
+            (prog * 0.50)
+                .max(state.droplet_ring_progress)
+                .clamp(0.0, 0.50)
+        } else {
+            // While awaiting the new track URI / handoff past cf_trigger_ms, keep gliding
+            // smoothly through the remaining countdown instead of freezing dead at 55%.
+            let over = (cf_trigger_ms as f32 - remaining_ms as f32).max(0.0);
+            let denom = (cf_trigger_ms as f32).max(1_000.0);
+            let tail = (over / denom).clamp(0.0, 1.0);
+            (0.50 + 0.45 * tail)
+                .max(state.droplet_ring_progress)
+                .clamp(0.0, 0.95)
+        }
     } else {
         0.0
     };
     if target_frac <= 0.001 {
         state.droplet_ring_progress = 0.0;
     } else {
-        let ring_alpha = 1.0 - (-dt_drop * 10.0).exp();
+        let ring_alpha = 1.0 - (-dt_drop * 12.0).exp();
         state.droplet_ring_progress += (target_frac - state.droplet_ring_progress) * ring_alpha;
-        if (target_frac - state.droplet_ring_progress).abs() < 0.002 {
+        if (target_frac - state.droplet_ring_progress).abs() < 0.0015 {
             state.droplet_ring_progress = target_frac;
         }
     }
@@ -14287,6 +14309,35 @@ mod tests {
             c,
             LiveCommand::Search { query } if query == "aа"
         )));
+    }
+
+    #[test]
+    fn crossfade_timeline_monotonic_past_old_3s_cap_and_sub_1800ms_jitter() {
+        let mut s = TvUiState::default();
+        s.live.signed_in = true;
+        s.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+            uri: Some("spotify:track:cf1".into()),
+            title: "Crossfade Track".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 200_000,
+            position_ms: 190_000,
+            is_playing: true,
+            local_audio_active: true,
+            status_hint: None,
+            image_url: None,
+        });
+        let (p0, _) = s.interpolated_player_pos_ms(100.0);
+        assert_eq!(p0, 190_000);
+        // Simulate 4.5s poll stall during crossfade: must keep advancing smoothly (not freeze at +3s).
+        let (p1, _) = s.interpolated_player_pos_ms(104.5);
+        assert_eq!(p1, 194_500);
+        // Simulate 1.2s backward buffer skew during crossfade: must NOT snap backward.
+        if let Some(ref mut np) = s.live.now_playing {
+            np.position_ms = 193_300;
+        }
+        let (p2, _) = s.interpolated_player_pos_ms(104.6);
+        assert!(p2 >= p1, "expected monotonic timeline, got {p2} < {p1}");
     }
 
     #[test]
