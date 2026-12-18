@@ -409,9 +409,10 @@ impl std::ops::DerefMut for CoverTextureMap {
 /// Clean-slate 60 FPS playback timeline clock & visual SeekBar controller.
 ///
 /// Decouples logical playback position (used for `MM:SS` readout, lyrics sync,
-/// and crossfade countdown) from the critically-damped `visual_frac` used to
-/// paint the SeekBar fill & knob so track switches, seeks, and crossfade
-/// handoffs glide smoothly without backward twitches or teleporting.
+/// and crossfade countdown) from the rendered SeekBar fill. On track switches
+/// (including crossfade handoffs), the outgoing track's fill completes smoothly
+/// to the right edge (`100%`) and fades out while the incoming track's bar
+/// grows cleanly forward from `0%` — never rewinding backward across the bar.
 #[derive(Clone, Debug)]
 struct TimelineClock {
     uri: Option<String>,
@@ -421,6 +422,8 @@ struct TimelineClock {
     #[cfg(test)]
     last_eval_time: Option<f64>,
     visual_frac: f32,
+    outgoing_frac: f32,
+    outgoing_alpha: f32,
     crossfade_glow: f32,
     initialized: bool,
 }
@@ -435,6 +438,8 @@ impl Default for TimelineClock {
             #[cfg(test)]
             last_eval_time: None,
             visual_frac: 0.0,
+            outgoing_frac: 0.0,
+            outgoing_alpha: 0.0,
             crossfade_glow: 0.0,
             initialized: false,
         }
@@ -451,6 +456,7 @@ impl TimelineClock {
     fn is_visual_settling(&self) -> bool {
         let target = (self.display_pos_ms as f32 / self.duration_ms.max(1) as f32).clamp(0.0, 1.0);
         (target - self.visual_frac).abs() > 0.001
+            || self.outgoing_alpha > 0.01
             || (self.crossfade_glow > 0.01 && self.crossfade_glow < 0.99)
     }
 
@@ -486,14 +492,18 @@ impl TimelineClock {
 
             if uri_changed {
                 clear_scrub = scrub_target_ms.is_some();
+                if self.initialized && self.visual_frac > 0.05 {
+                    // Preserve the outgoing track's fill so it completes smoothly to 100%
+                    // and fades out instead of rewinding backward across the SeekBar.
+                    self.outgoing_frac = self.visual_frac.clamp(0.0, 1.0);
+                    self.outgoing_alpha = 1.0;
+                }
                 self.uri = np.uri.clone();
                 self.duration_ms = dur_ms;
                 self.engine_pos_ms = base_ms;
                 self.display_pos_ms = base_ms;
-                if !self.initialized {
-                    self.visual_frac = (base_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
-                    self.initialized = true;
-                }
+                self.visual_frac = (base_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+                self.initialized = true;
             } else if let Some(scrub_ms) = scrub_target_ms {
                 let target_ms = f64::from(scrub_ms.min(dur_ms));
                 self.duration_ms = dur_ms;
@@ -516,14 +526,10 @@ impl TimelineClock {
                             self.display_pos_ms = base_ms;
                             snapped_seek = true;
                         } else if err > 600.0 {
-                            // Engine jumped noticeably ahead: blend swiftly forward.
                             self.display_pos_ms += err * 0.55;
                         } else if err > 0.0 {
-                            // Gentle forward catch-up with zero visible step.
                             self.display_pos_ms += err * 0.30;
                         }
-                        // Small backward skew (-1800..0 ms): never move display backwards;
-                        // rate-damping below lets the engine catch up invisibly.
                         self.engine_pos_ms = base_ms;
                     }
                     if !snapped_seek {
@@ -542,22 +548,31 @@ impl TimelineClock {
             let target_frac =
                 (self.display_pos_ms as f32 / self.duration_ms.max(1) as f32).clamp(0.0, 1.0);
             if dt_clamped > 0.0 {
+                let dt_vis = dt_clamped.min(0.1);
                 let speed = if scrub_target_ms.is_some() {
                     26.0
                 } else {
-                    18.0
+                    22.0
                 };
-                let k = 1.0 - (-dt_clamped.min(0.1) * speed).exp();
+                let k = 1.0 - (-dt_vis * speed).exp();
                 self.visual_frac += (target_frac - self.visual_frac) * k;
                 if (target_frac - self.visual_frac).abs() < 0.0005 {
                     self.visual_frac = target_frac;
                 }
+
+                // Smoothly finish the outgoing track's bar to 100% and fade it away.
+                if self.outgoing_alpha > 0.0 {
+                    let ok = 1.0 - (-dt_vis * 10.0).exp();
+                    self.outgoing_frac += (1.0 - self.outgoing_frac) * ok;
+                    self.outgoing_alpha = (self.outgoing_alpha - dt_vis * 1.85).max(0.0);
+                }
+
                 let target_glow = match cf_phase {
                     super::audio::CrossfadeUiPhase::Idle => 0.0,
                     super::audio::CrossfadeUiPhase::Preparing => 0.55,
                     super::audio::CrossfadeUiPhase::Mixing => 1.0,
                 };
-                let gk = 1.0 - (-dt_clamped.min(0.1) * 8.0).exp();
+                let gk = 1.0 - (-dt_vis * 8.0).exp();
                 self.crossfade_glow += (target_glow - self.crossfade_glow) * gk;
                 if (target_glow - self.crossfade_glow).abs() < 0.002 {
                     self.crossfade_glow = target_glow;
@@ -569,6 +584,7 @@ impl TimelineClock {
             self.display_pos_ms = self.engine_pos_ms;
             self.visual_frac =
                 (self.display_pos_ms as f32 / self.duration_ms as f32).clamp(0.0, 1.0);
+            self.outgoing_alpha = 0.0;
             self.crossfade_glow = 0.0;
         }
 
@@ -583,7 +599,6 @@ enum DropletPhase {
     Idle,
     Countdown,
     CrossfadeMix,
-    Completing,
     FadingOut,
     FadingIn,
 }
@@ -591,20 +606,20 @@ enum DropletPhase {
 /// Clean-slate Up-Next droplet & progressive perimeter outline state machine.
 ///
 /// Updated once per frame in `TvUiState::tick` (never mutated during painting).
-/// Guarantees a strictly monotonic, stall-free 0% -> 100% outline sweep across
-/// pre-crossfade lead-in, audio crossfade prepare/mix, peak completion, and
-/// smooth fade-out -> track swap -> fade-in.
+/// Maintains constant, stall-free angular velocity from `0% -> 100%` across
+/// pre-crossfade lead-in and audio crossfade mixing, then glides cleanly out
+/// and floats the next track in.
 #[derive(Clone, Debug)]
 struct DropletOutlineController {
     displayed: Option<LiveTrackItem>,
     last_active_uri: Option<String>,
     phase: DropletPhase,
     fade_alpha: f32,
+    slide_y_px: f32,
     ring_progress: f32,
     ring_alpha: f32,
     mix_start_progress: f32,
     mix_elapsed: f32,
-    complete_elapsed: f32,
 }
 
 impl Default for DropletOutlineController {
@@ -614,11 +629,11 @@ impl Default for DropletOutlineController {
             last_active_uri: None,
             phase: DropletPhase::Idle,
             fade_alpha: 1.0,
+            slide_y_px: 0.0,
             ring_progress: 0.0,
             ring_alpha: 0.0,
             mix_start_progress: 0.0,
             mix_elapsed: 0.0,
-            complete_elapsed: 0.0,
         }
     }
 }
@@ -626,7 +641,10 @@ impl Default for DropletOutlineController {
 impl DropletOutlineController {
     #[inline]
     fn is_animating(&self) -> bool {
-        self.phase != DropletPhase::Idle || self.ring_progress > 0.002 || self.ring_alpha > 0.01
+        self.phase != DropletPhase::Idle
+            || self.ring_progress > 0.002
+            || self.ring_alpha > 0.01
+            || self.slide_y_px.abs() > 0.05
     }
 
     #[inline]
@@ -638,7 +656,7 @@ impl DropletOutlineController {
     fn is_forced_visible(&self) -> bool {
         matches!(
             self.phase,
-            DropletPhase::CrossfadeMix | DropletPhase::Completing | DropletPhase::FadingOut
+            DropletPhase::CrossfadeMix | DropletPhase::FadingOut | DropletPhase::FadingIn
         )
     }
 
@@ -657,55 +675,59 @@ impl DropletOutlineController {
     ) {
         let dt = dt.clamp(0.0, 0.1);
         let rem_ms = dur_ms.saturating_sub(pos_ms);
-
-        // 1. Detect track switch.
-        if active_uri != self.last_active_uri.as_deref() {
-            let switched_to_displayed = active_uri.is_some()
-                && self.displayed.as_ref().map(|t| t.uri.as_str()) == active_uri;
-            self.last_active_uri = active_uri.map(str::to_string);
-
-            if switched_to_displayed {
-                if cf_ms > 0 {
-                    // Only enter CrossfadeMix if we didn't already enter it during Preparing.
-                    if self.phase != DropletPhase::CrossfadeMix
-                        && self.phase != DropletPhase::Completing
-                    {
-                        self.mix_start_progress = self.ring_progress.clamp(0.0, 0.85);
-                        self.mix_elapsed = 0.0;
-                        self.phase = DropletPhase::CrossfadeMix;
-                        self.fade_alpha = 1.0;
-                    }
-                } else {
-                    self.phase = DropletPhase::Completing;
-                    self.complete_elapsed = 0.0;
-                    self.fade_alpha = 1.0;
-                }
-            } else {
-                // Manual skip or jump to another track: reset cleanly.
-                self.displayed = up_next.clone();
-                self.phase = DropletPhase::Idle;
-                self.fade_alpha = 1.0;
-                self.ring_progress = 0.0;
-                self.ring_alpha = 0.0;
-                self.mix_start_progress = 0.0;
-                self.mix_elapsed = 0.0;
-                self.complete_elapsed = 0.0;
-            }
-        }
-
-        // 2. Advance droplet & outline phase machine.
         let cf_cushion = if cf_ms > 0 {
             super::audio::effective_cushion_ms(cf_ms)
         } else {
             0
         };
-        let pre_lead_ms: u32 = if cf_ms > 0 { 3_000 } else { 6_000 };
+        let pre_lead_ms: u32 = if cf_ms > 0 { 2_500 } else { 6_000 };
         let cf_trigger_ms: u32 = if cf_ms > 0 { cf_ms + cf_cushion } else { 0 };
         let countdown_start_ms: u32 = cf_trigger_ms + pre_lead_ms;
+        let total_sweep_secs = ((pre_lead_ms as f32 + cf_ms as f32) / 1_000.0).max(1.0);
+        let base_vel = 1.0 / total_sweep_secs;
 
+        // 1. Detect track switch.
+        if active_uri != self.last_active_uri.as_deref() {
+            let switched_to_displayed = active_uri.is_some()
+                && self.displayed.as_ref().map(|t| t.uri.as_str()) == active_uri;
+            let in_active_cf = cf_ms > 0
+                && (cf_phase != super::audio::CrossfadeUiPhase::Idle
+                    || self.phase == DropletPhase::CrossfadeMix);
+            self.last_active_uri = active_uri.map(str::to_string);
+
+            if switched_to_displayed || in_active_cf {
+                if cf_ms > 0 {
+                    // Never reset progress if we already entered CrossfadeMix during Preparing!
+                    if self.phase != DropletPhase::CrossfadeMix {
+                        self.mix_start_progress = self.ring_progress.clamp(0.0, 0.90);
+                        self.mix_elapsed = 0.0;
+                        self.phase = DropletPhase::CrossfadeMix;
+                        self.fade_alpha = 1.0;
+                        self.slide_y_px = 0.0;
+                    }
+                } else {
+                    self.ring_progress = 1.0;
+                    self.ring_alpha = 1.0;
+                    self.phase = DropletPhase::FadingOut;
+                }
+            } else {
+                // Manual skip or jump to an unrelated track: reset cleanly.
+                self.displayed = up_next.clone();
+                self.phase = DropletPhase::Idle;
+                self.fade_alpha = 1.0;
+                self.slide_y_px = 0.0;
+                self.ring_progress = 0.0;
+                self.ring_alpha = 0.0;
+                self.mix_start_progress = 0.0;
+                self.mix_elapsed = 0.0;
+            }
+        }
+
+        // 2. Advance droplet & outline phase machine with constant, fluid motion.
         match self.phase {
             DropletPhase::Idle => {
                 self.fade_alpha = 1.0;
+                self.slide_y_px += (0.0 - self.slide_y_px) * (1.0 - (-dt * 12.0).exp());
                 if self.displayed.as_ref().map(|t| t.uri.as_str())
                     != up_next.as_ref().map(|t| t.uri.as_str())
                 {
@@ -726,7 +748,7 @@ impl DropletOutlineController {
 
                 if is_playing && self.displayed.is_some() {
                     if cf_ms > 0 && cf_phase != super::audio::CrossfadeUiPhase::Idle {
-                        self.mix_start_progress = self.ring_progress.clamp(0.0, 0.85);
+                        self.mix_start_progress = self.ring_progress.clamp(0.0, 0.90);
                         self.mix_elapsed = 0.0;
                         self.phase = DropletPhase::CrossfadeMix;
                     } else if pos_ms >= 2_000
@@ -740,83 +762,66 @@ impl DropletOutlineController {
             }
             DropletPhase::Countdown => {
                 self.fade_alpha = 1.0;
+                self.slide_y_px = 0.0;
                 if cf_ms > 0 && cf_phase != super::audio::CrossfadeUiPhase::Idle {
-                    // Seamless handoff into CrossfadeMix starting from exact current ring_progress.
-                    self.mix_start_progress = self.ring_progress.clamp(0.0, 0.85);
+                    // Seamless handoff into CrossfadeMix at the exact current ring_progress.
+                    self.mix_start_progress = self.ring_progress.clamp(0.0, 0.90);
                     self.mix_elapsed = 0.0;
                     self.phase = DropletPhase::CrossfadeMix;
                 } else if !is_playing {
-                    // Calmly hold position while paused.
+                    // Hold calmly while paused.
                 } else if rem_ms > countdown_start_ms.saturating_add(1_500) {
                     // User sought backward outside the countdown window -> decay cleanly.
                     self.phase = DropletPhase::Idle;
                 } else {
-                    let target = if cf_ms > 0 {
-                        // Sweep smoothly 0.00 -> 0.30 across the 3s pre-lead, then glide gently
-                        // up to 0.42 if waiting a moment for audio handoff (never freezing).
-                        if rem_ms >= cf_trigger_ms {
-                            let lead_t = ((countdown_start_ms.saturating_sub(rem_ms)) as f32
-                                / pre_lead_ms.max(1) as f32)
-                                .clamp(0.0, 1.0);
-                            lead_t * 0.30
-                        } else {
-                            let over = cf_trigger_ms.saturating_sub(rem_ms) as f32;
-                            let extra = (over / cf_trigger_ms.max(1_000) as f32).clamp(0.0, 1.0);
-                            0.30 + 0.15 * extra
-                        }
-                    } else {
-                        ((countdown_start_ms.saturating_sub(rem_ms)) as f32
-                            / countdown_start_ms.max(1) as f32)
-                            .clamp(0.0, 1.0)
-                    };
-                    let mono_target = target.max(self.ring_progress).clamp(0.0, 1.0);
-                    let k = 1.0 - (-dt * 14.0).exp();
-                    self.ring_progress += (mono_target - self.ring_progress) * k;
+                    // Advance at continuous constant velocity matching total_sweep_secs
+                    // so there is NEVER a speed drop or stall before crossfade handoff.
+                    let time_frac = ((countdown_start_ms.saturating_sub(rem_ms)) as f32
+                        / countdown_start_ms.max(1) as f32)
+                        .clamp(0.0, 0.98);
+                    let steady_next = (self.ring_progress + base_vel * dt).min(0.95);
+                    let target = steady_next
+                        .max(time_frac * (pre_lead_ms as f32 / total_sweep_secs / 1_000.0));
+                    let k = 1.0 - (-dt * 16.0).exp();
+                    self.ring_progress = (self.ring_progress + (target - self.ring_progress) * k)
+                        .max(steady_next * 0.98)
+                        .clamp(0.0, 0.98);
                     self.ring_alpha = (self.ring_alpha + dt * 5.0).min(1.0);
                 }
             }
             DropletPhase::CrossfadeMix => {
                 self.fade_alpha = 1.0;
+                self.slide_y_px = 0.0;
                 self.mix_elapsed += dt;
                 let cf_secs = (cf_ms as f32 / 1_000.0).max(0.5);
                 let clock_t = (self.mix_elapsed / cf_secs).clamp(0.0, 1.0);
                 let mix_t = match cf_phase {
                     super::audio::CrossfadeUiPhase::Mixing => clock_t.max(cf_audio_prog),
-                    super::audio::CrossfadeUiPhase::Preparing => (clock_t * 0.85).min(0.85),
+                    super::audio::CrossfadeUiPhase::Preparing => clock_t,
                     super::audio::CrossfadeUiPhase::Idle => clock_t,
                 };
                 let span = (1.0 - self.mix_start_progress).max(0.05);
                 let target = (self.mix_start_progress + span * mix_t)
-                    .max(self.ring_progress)
+                    .max(self.ring_progress + base_vel * dt * 0.65)
                     .clamp(0.0, 1.0);
-                let k = 1.0 - (-dt * 14.0).exp();
-                self.ring_progress += (target - self.ring_progress) * k;
+                let k = 1.0 - (-dt * 16.0).exp();
+                self.ring_progress =
+                    (self.ring_progress + (target - self.ring_progress) * k).clamp(0.0, 1.0);
                 self.ring_alpha = (self.ring_alpha + dt * 6.0).min(1.0);
 
                 let audio_done = cf_phase == super::audio::CrossfadeUiPhase::Idle
                     && self.mix_elapsed >= (cf_secs * 0.60).max(0.45);
                 let hard_cap = self.mix_elapsed >= (cf_secs + 1.2).min(13.2);
-                if audio_done || self.ring_progress >= 0.994 || hard_cap {
-                    self.phase = DropletPhase::Completing;
-                    self.complete_elapsed = 0.0;
-                }
-            }
-            DropletPhase::Completing => {
-                self.fade_alpha = 1.0;
-                self.complete_elapsed += dt;
-                let k = 1.0 - (-dt * 22.0).exp();
-                self.ring_progress += (1.0 - self.ring_progress) * k;
-                if self.ring_progress > 0.996 {
+                if self.ring_progress >= 0.996 || audio_done || hard_cap {
                     self.ring_progress = 1.0;
-                }
-                self.ring_alpha = 1.0;
-                if self.complete_elapsed >= 0.28 {
+                    self.ring_alpha = 1.0;
                     self.phase = DropletPhase::FadingOut;
                 }
             }
             DropletPhase::FadingOut => {
                 self.ring_progress = 1.0;
-                self.fade_alpha = (self.fade_alpha - dt * 2.6).max(0.0);
+                self.fade_alpha = (self.fade_alpha - dt * 2.5).max(0.0);
+                self.slide_y_px = -7.0 * (1.0 - self.fade_alpha);
                 if self.fade_alpha <= 0.01 {
                     self.fade_alpha = 0.0;
                     self.displayed = up_next;
@@ -824,16 +829,18 @@ impl DropletOutlineController {
                     self.ring_alpha = 0.0;
                     self.mix_start_progress = 0.0;
                     self.mix_elapsed = 0.0;
-                    self.complete_elapsed = 0.0;
+                    self.slide_y_px = 7.0;
                     self.phase = DropletPhase::FadingIn;
                 }
             }
             DropletPhase::FadingIn => {
                 self.ring_progress = 0.0;
                 self.ring_alpha = 0.0;
-                self.fade_alpha = (self.fade_alpha + dt * 2.6).min(1.0);
+                self.fade_alpha = (self.fade_alpha + dt * 2.5).min(1.0);
+                self.slide_y_px = 7.0 * (1.0 - self.fade_alpha);
                 if self.fade_alpha >= 0.99 {
                     self.fade_alpha = 1.0;
+                    self.slide_y_px = 0.0;
                     self.phase = DropletPhase::Idle;
                 }
             }
@@ -12778,8 +12785,9 @@ fn paint_up_next_droplet(
     let ring_prog = state.droplet.ring_progress;
     let ring_alpha = state.droplet.ring_alpha;
     let forced_visible = state.droplet.is_forced_visible();
-    let completing = state.droplet.phase == DropletPhase::Completing;
+    let completing = state.droplet.phase == DropletPhase::FadingOut;
     let fade_alpha = state.droplet.fade_alpha;
+    let slide_y = state.droplet.slide_y_px;
 
     // Visible when chrome is shown, while countdown/ring is active, or during crossfade/fade-out.
     let base_alpha = if forced_visible {
@@ -12799,7 +12807,7 @@ fn paint_up_next_droplet(
     let droplet_rect = Rect::from_min_size(
         Pos2::new(
             sheet_rect.right() - 72.0 - droplet_w,
-            sheet_rect.top() + 24.0,
+            sheet_rect.top() + 24.0 + slide_y,
         ),
         Vec2::new(droplet_w, droplet_h),
     );
@@ -13780,6 +13788,8 @@ fn render_player_sheet(
             let interp_pos_ms = state.timeline.pos_ms();
             let interp_dur_ms = state.timeline.duration_ms.max(1);
             let timeline_frac = state.timeline.visual_frac.clamp(0.0, 1.0);
+            let timeline_out_frac = state.timeline.outgoing_frac.clamp(0.0, 1.0);
+            let timeline_out_alpha = state.timeline.outgoing_alpha.clamp(0.0, 1.0);
             let timeline_cf_glow = state.timeline.crossfade_glow.clamp(0.0, 1.0);
             if state.is_playing
                 && state.player_open
@@ -13926,6 +13936,22 @@ fn render_player_sheet(
                         0xB9,
                         0x54,
                         (38.0 + 44.0 * timeline_cf_glow) as u8,
+                    ),
+                );
+            }
+            // Outgoing track tail smoothly completes to 100% and fades out on track switch.
+            if timeline_out_alpha > 0.01 && timeline_out_frac > 0.01 {
+                let out_w = (bar_rect.width() * timeline_out_frac).max(bar_h);
+                let out_rect =
+                    Rect::from_min_size(bar_rect.min, Vec2::new(out_w, bar_rect.height()));
+                ui.painter().rect_filled(
+                    out_rect,
+                    bar_radius,
+                    Color32::from_rgba_unmultiplied(
+                        0x1E,
+                        0xD7,
+                        0x60,
+                        (185.0 * timeline_out_alpha) as u8,
                     ),
                 );
             }
@@ -15136,7 +15162,7 @@ mod tests {
             );
             if matches!(
                 ctrl.phase,
-                DropletPhase::CrossfadeMix | DropletPhase::Completing
+                DropletPhase::CrossfadeMix | DropletPhase::FadingOut
             ) {
                 assert!(
                     ctrl.ring_progress >= prev - 1e-5,
@@ -15199,8 +15225,8 @@ mod tests {
         );
         assert!((clock.visual_frac - 0.98).abs() < 0.02);
 
-        // Switch to Track 2 at 0 ms: logical pos_ms is immediately 0,
-        // while visual_frac glides smoothly rather than hard-teleporting in 1 frame.
+        // Switch to Track 2 at 0 ms: Track 2 starts cleanly at 0% (no backward rewind),
+        // while outgoing_frac finishes smoothly toward 100% and fades out.
         np.uri = Some("spotify:track:2222222222222222222222".into());
         np.position_ms = 0;
         clock.step(
@@ -15214,12 +15240,17 @@ mod tests {
         );
         assert_eq!(clock.pos_ms(), 0);
         assert!(
-            clock.visual_frac > 0.5 && clock.visual_frac < 0.95,
-            "expected smooth visual glide on first frame, got {}",
+            clock.visual_frac < 0.01,
+            "incoming track must start cleanly at 0%, got {}",
             clock.visual_frac
         );
-        // After ~300ms it settles cleanly near 0.
-        for _ in 0..25 {
+        assert!(
+            clock.outgoing_frac >= 0.98 && clock.outgoing_alpha > 0.9,
+            "outgoing track must finish smoothly to 100% and fade out, got frac={} alpha={}",
+            clock.outgoing_frac,
+            clock.outgoing_alpha
+        );
+        for _ in 0..45 {
             clock.step(
                 0.016,
                 Some(&np),
@@ -15231,9 +15262,9 @@ mod tests {
             );
         }
         assert!(
-            clock.visual_frac < 0.03,
-            "expected visual_frac settled near 0, got {}",
-            clock.visual_frac
+            clock.outgoing_alpha < 0.01,
+            "outgoing ghost bar must fade out cleanly, got {}",
+            clock.outgoing_alpha
         );
     }
 }
