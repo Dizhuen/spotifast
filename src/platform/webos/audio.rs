@@ -3302,10 +3302,9 @@ impl Sink for WebOsAudioSink {
             &auto_bands,
             auto_active,
         );
-        self.karaoke.process_f32(
-            &mut self.output.scratch_in_f32,
-            self.output.source_sample_rate(),
-        );
+        let in_rate = self.output.source_sample_rate();
+        self.karaoke
+            .process_f32(&mut self.output.scratch_in_f32, in_rate);
         self.limiter
             .process_f32(&mut self.output.scratch_in_f32, 1.0);
 
