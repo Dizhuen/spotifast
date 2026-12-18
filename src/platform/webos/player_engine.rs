@@ -887,9 +887,18 @@ impl LocalState {
             ),
         };
 
-        self.replay_pending = self.track_uri.as_deref() == Some(item.uri.as_str());
+        let uri_changed = self.track_uri.as_deref() != Some(item.uri.as_str());
+        self.replay_pending = !uri_changed;
         if self.preloaded_uri.as_deref() == Some(item.uri.as_str()) {
             self.preloaded_uri = None;
+        }
+        if uri_changed {
+            // Clear the previous track's tail position immediately so callers
+            // polling between TrackChanged and the first Playing event never
+            // see the new track at the old track's end-of-song position (which
+            // could otherwise falsely trigger an immediate second crossfade).
+            self.position_ms = 0;
+            self.position_updated_at = None;
         }
         self.track_uri = Some(item.uri.clone());
         self.track_name = item.name.clone();
@@ -5131,6 +5140,51 @@ mod tests {
         assert_ne!(
             o1, o2,
             "different seeds must produce distinct Fisher-Yates orders"
+        );
+    }
+
+    #[test]
+    fn track_changed_resets_stale_position_from_previous_track() {
+        let mut state = PlayerStateSnapshot {
+            track_uri: Some("spotify:track:1111111111111111111111".into()),
+            duration_ms: 210_000,
+            position_ms: 204_500,
+            position_updated_at: Some(Instant::now()),
+            playing: true,
+            ..Default::default()
+        };
+        let item = AudioItem {
+            track_id: librespot_core::SpotifyUri::from_uri("spotify:track:2222222222222222222222")
+                .expect("valid track uri"),
+            uri: "spotify:track:2222222222222222222222".into(),
+            name: "Track Two".into(),
+            duration_ms: 195_000,
+            covers: Vec::new(),
+            language: Vec::new(),
+            is_explicit: false,
+            unique_fields: UniqueFields::Track {
+                artists: Vec::new(),
+                album: "Album".into(),
+                album_artists: Vec::new(),
+                popularity: 0,
+                number: 2,
+                disc_number: 1,
+                is_local: false,
+            },
+        };
+        state.apply_audio_item(&item);
+        assert_eq!(
+            state.track_uri.as_deref(),
+            Some("spotify:track:2222222222222222222222")
+        );
+        assert_eq!(state.duration_ms, 195_000);
+        assert_eq!(
+            state.position_ms, 0,
+            "switching to a new track URI must reset stale position_ms"
+        );
+        assert!(
+            state.position_updated_at.is_none(),
+            "switching to a new track URI must clear stale position_updated_at"
         );
     }
 }

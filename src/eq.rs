@@ -190,11 +190,11 @@ fn chain(bands_db: &[f32; 10]) -> Vec<Biquad> {
     chain_at_rate(bands_db, f64::from(SAMPLE_RATE))
 }
 
-fn chain_at_rate(bands_db: &[f32; 10], sample_rate: f64) -> Vec<Biquad> {
+fn solved_bands_at_rate(bands_db: &[f32; 10], sample_rate: f64) -> [Option<Biquad>; 10] {
     let widths = band_widths();
     let target: [f64; 10] = bands_db.map(f64::from);
     if target.iter().all(|gain| gain.abs() <= f64::from(FLAT)) {
-        return Vec::new();
+        return [None; 10];
     }
     // How much each band moves every centre, per decibel it is given.
     let mut unit = [[0.0; 10]; 10];
@@ -223,9 +223,17 @@ fn chain_at_rate(bands_db: &[f32; 10], sample_rate: f64) -> Vec<Biquad> {
             *gain = (*gain - step).clamp(-SOLVED_LIMIT, SOLVED_LIMIT);
         }
     }
-    filters_for(&gains, &widths, sample_rate)
+    let mut slots = [None; 10];
+    for (index, filter) in filters_for(&gains, &widths, sample_rate) {
+        slots[index] = Some(filter);
+    }
+    slots
+}
+
+fn chain_at_rate(bands_db: &[f32; 10], sample_rate: f64) -> Vec<Biquad> {
+    solved_bands_at_rate(bands_db, sample_rate)
         .into_iter()
-        .map(|(_, filter)| filter)
+        .flatten()
         .collect()
 }
 
@@ -502,37 +510,166 @@ impl Biquad {
     }
 }
 
-/// Single-precision biquad filter for ARMv7 NEON / `f32` audio paths.
+/// Single-precision biquad filter for ARMv7 NEON / `f32` audio paths with
+/// click-free linear coefficient ramping and continuous delay-line tracking.
 /// Coefficients are solved in `f64` for filter accuracy, then narrowed to `f32`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct BiquadF32 {
     b0: f32,
     b1: f32,
     b2: f32,
     a1: f32,
     a2: f32,
+    tb0: f32,
+    tb1: f32,
+    tb2: f32,
+    ta1: f32,
+    ta2: f32,
+    db0: f32,
+    db1: f32,
+    db2: f32,
+    da1: f32,
+    da2: f32,
     x1: f32,
     x2: f32,
     y1: f32,
     y2: f32,
+    active: bool,
+}
+
+impl Default for BiquadF32 {
+    fn default() -> Self {
+        Self::identity()
+    }
 }
 
 impl From<&Biquad> for BiquadF32 {
     fn from(filter: &Biquad) -> Self {
+        let b0 = filter.b0 as f32;
+        let b1 = filter.b1 as f32;
+        let b2 = filter.b2 as f32;
+        let a1 = filter.a1 as f32;
+        let a2 = filter.a2 as f32;
         Self {
-            b0: filter.b0 as f32,
-            b1: filter.b1 as f32,
-            b2: filter.b2 as f32,
-            a1: filter.a1 as f32,
-            a2: filter.a2 as f32,
-            ..Self::default()
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            tb0: b0,
+            tb1: b1,
+            tb2: b2,
+            ta1: a1,
+            ta2: a2,
+            db0: 0.0,
+            db1: 0.0,
+            db2: 0.0,
+            da1: 0.0,
+            da2: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+            active: true,
         }
     }
 }
 
 impl BiquadF32 {
+    const fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            tb0: 1.0,
+            tb1: 0.0,
+            tb2: 0.0,
+            ta1: 0.0,
+            ta2: 0.0,
+            db0: 0.0,
+            db1: 0.0,
+            db2: 0.0,
+            da1: 0.0,
+            da2: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+            active: false,
+        }
+    }
+
+    #[inline]
+    fn is_identity_current(&self) -> bool {
+        (self.b0 - 1.0).abs() <= 1e-6
+            && self.b1.abs() <= 1e-6
+            && self.b2.abs() <= 1e-6
+            && self.a1.abs() <= 1e-6
+            && self.a2.abs() <= 1e-6
+    }
+
+    fn set_target(&mut self, target: Option<&Biquad>, inv_ramp_frames: f32) {
+        let (tb0, tb1, tb2, ta1, ta2) = match target {
+            Some(f) => (
+                f.b0 as f32,
+                f.b1 as f32,
+                f.b2 as f32,
+                f.a1 as f32,
+                f.a2 as f32,
+            ),
+            None => (1.0, 0.0, 0.0, 0.0, 0.0),
+        };
+        self.tb0 = tb0;
+        self.tb1 = tb1;
+        self.tb2 = tb2;
+        self.ta1 = ta1;
+        self.ta2 = ta2;
+        self.db0 = (tb0 - self.b0) * inv_ramp_frames;
+        self.db1 = (tb1 - self.b1) * inv_ramp_frames;
+        self.db2 = (tb2 - self.b2) * inv_ramp_frames;
+        self.da1 = (ta1 - self.a1) * inv_ramp_frames;
+        self.da2 = (ta2 - self.a2) * inv_ramp_frames;
+        self.active = self.active || target.is_some() || !self.is_identity_current();
+    }
+
+    fn snap_to_target(&mut self) {
+        self.b0 = self.tb0;
+        self.b1 = self.tb1;
+        self.b2 = self.tb2;
+        self.a1 = self.ta1;
+        self.a2 = self.ta2;
+        self.db0 = 0.0;
+        self.db1 = 0.0;
+        self.db2 = 0.0;
+        self.da1 = 0.0;
+        self.da2 = 0.0;
+        self.active = !self.is_identity_current();
+    }
+
+    #[inline]
+    fn step_ramp(&mut self) {
+        if self.active {
+            self.b0 += self.db0;
+            self.b1 += self.db1;
+            self.b2 += self.db2;
+            self.a1 += self.da1;
+            self.a2 += self.da2;
+        }
+    }
+
     #[inline]
     fn run(&mut self, x: f32) -> f32 {
+        if !self.active {
+            // Keep delay lines continuously tracking the signal while bypassed
+            // so activating this band later has zero state discontinuity.
+            self.x2 = self.x1;
+            self.x1 = x;
+            self.y2 = self.y1;
+            self.y1 = x;
+            return x;
+        }
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
             - self.a1 * self.y1
             - self.a2 * self.y2;
@@ -546,6 +683,9 @@ impl BiquadF32 {
     }
 }
 
+/// Duration (seconds) of the per-sample coefficient & gain ramp on live EQ changes.
+const F32_SMOOTH_RAMP_SECS: f64 = 0.016;
+
 /// The filters on the player's thread, rebuilt when the settings change.
 pub struct Processor {
     sample_rate: f64,
@@ -556,11 +696,20 @@ pub struct Processor {
     /// Last observed `EQ_GENERATION` (`u64::MAX` forces an initial sync).
     synced_generation: u64,
     packets_since_poll: u32,
-    /// One chain per channel; a band at flat is left out of the chain.
+    /// One chain per channel; a band at flat is left out of the `f64` chain.
     chains: Vec<Vec<Biquad>>,
-    chains_f32: Vec<Vec<BiquadF32>>,
+    /// Fixed 10-band per-channel `f32` chains so crossing 0 dB never resets delay lines.
+    chains_f32: Vec<[BiquadF32; 10]>,
     gain: f64,
     gain_f32: f32,
+    target_gain_f32: f32,
+    gain_step_f32: f32,
+    channel_gains_f32: [f32; 2],
+    target_channel_gains_f32: [f32; 2],
+    channel_gain_steps_f32: [f32; 2],
+    ramp_remaining_f32: u32,
+    has_processed_f32: bool,
+    any_band_active_f32: bool,
 }
 
 impl Processor {
@@ -578,9 +727,17 @@ impl Processor {
             synced_generation: u64::MAX,
             packets_since_poll: 0,
             chains: vec![Vec::new(); NUM_CHANNELS as usize],
-            chains_f32: vec![Vec::new(); NUM_CHANNELS as usize],
+            chains_f32: vec![[BiquadF32::identity(); 10]; NUM_CHANNELS as usize],
             gain: 1.0,
             gain_f32: 1.0,
+            target_gain_f32: 1.0,
+            gain_step_f32: 0.0,
+            channel_gains_f32: [1.0, 1.0],
+            target_channel_gains_f32: [1.0, 1.0],
+            channel_gain_steps_f32: [0.0, 0.0],
+            ramp_remaining_f32: 0,
+            has_processed_f32: false,
+            any_band_active_f32: false,
         };
         processor.rebuild();
         processor
@@ -590,38 +747,80 @@ impl Processor {
         self.rebuild_for_settings(self.applied, false);
     }
 
+    fn snap_f32_ramp(&mut self) {
+        self.gain_f32 = self.target_gain_f32;
+        self.gain_step_f32 = 0.0;
+        self.channel_gains_f32 = self.target_channel_gains_f32;
+        self.channel_gain_steps_f32 = [0.0, 0.0];
+        for chain in &mut self.chains_f32 {
+            for biquad in chain.iter_mut() {
+                biquad.snap_to_target();
+            }
+        }
+        self.ramp_remaining_f32 = 0;
+        self.any_band_active_f32 = self
+            .chains_f32
+            .first()
+            .is_some_and(|chain| chain.iter().any(|b| b.active));
+    }
+
     fn rebuild_for_settings(&mut self, settings: EqSettings, preserve_state: bool) {
         self.effective_applied = settings;
         self.gain = 10f64.powf(f64::from(settings.preamp_db) / 20.0);
-        self.gain_f32 = self.gain as f32;
-        let new_chains =
-            vec![chain_at_rate(&settings.bands_db, self.sample_rate); NUM_CHANNELS as usize];
+        let solved = solved_bands_at_rate(&settings.bands_db, self.sample_rate);
+        let new_chain_f64: Vec<Biquad> = solved.iter().flatten().cloned().collect();
+        self.chains = vec![new_chain_f64; NUM_CHANNELS as usize];
+
+        let target_gain_f32 = if settings.on { self.gain as f32 } else { 1.0 };
+        let gains_f64 = settings.channel_gains();
+        let target_ch_gains = [gains_f64[0] as f32, gains_f64[1] as f32];
+
         if preserve_state
-            && self.chains_f32.len() == new_chains.len()
-            && self
-                .chains_f32
-                .iter()
-                .zip(new_chains.iter())
-                .all(|(old_c, new_c)| old_c.len() == new_c.len())
+            && self.has_processed_f32
+            && self.chains_f32.len() == NUM_CHANNELS as usize
         {
-            // Update biquad coefficients in place while preserving delay lines (x1, x2, y1, y2)
-            // so smooth dynamic Auto-EQ modulation is 100% click-free.
-            for (old_c, new_c) in self.chains_f32.iter_mut().zip(new_chains.iter()) {
-                for (dst, src_f) in old_c.iter_mut().zip(new_c.iter()) {
-                    dst.b0 = src_f.b0 as f32;
-                    dst.b1 = src_f.b1 as f32;
-                    dst.b2 = src_f.b2 as f32;
-                    dst.a1 = src_f.a1 as f32;
-                    dst.a2 = src_f.a2 as f32;
+            // Fixed 10-band layout preserves delay lines even when bands cross 0 dB,
+            // and ramps coefficients + preamp smoothly over ~16 ms to eliminate clicks.
+            let ramp_frames = ((self.sample_rate * F32_SMOOTH_RAMP_SECS).round() as u32).max(64);
+            let inv = 1.0 / ramp_frames as f32;
+            self.target_gain_f32 = target_gain_f32;
+            self.gain_step_f32 = (target_gain_f32 - self.gain_f32) * inv;
+            self.target_channel_gains_f32 = target_ch_gains;
+            self.channel_gain_steps_f32 = [
+                (target_ch_gains[0] - self.channel_gains_f32[0]) * inv,
+                (target_ch_gains[1] - self.channel_gains_f32[1]) * inv,
+            ];
+            for chain in &mut self.chains_f32 {
+                for (slot, target_band) in chain.iter_mut().zip(solved.iter()) {
+                    let target = if settings.on {
+                        target_band.as_ref()
+                    } else {
+                        None
+                    };
+                    slot.set_target(target, inv);
                 }
             }
+            self.ramp_remaining_f32 = ramp_frames;
+            self.any_band_active_f32 = self.chains_f32[0].iter().any(|b| b.active);
         } else {
-            self.chains_f32 = new_chains
-                .iter()
-                .map(|chain| chain.iter().map(BiquadF32::from).collect())
-                .collect();
+            self.gain_f32 = target_gain_f32;
+            self.target_gain_f32 = target_gain_f32;
+            self.gain_step_f32 = 0.0;
+            self.channel_gains_f32 = target_ch_gains;
+            self.target_channel_gains_f32 = target_ch_gains;
+            self.channel_gain_steps_f32 = [0.0, 0.0];
+            let mut template = [BiquadF32::identity(); 10];
+            if settings.on {
+                for (slot, band) in template.iter_mut().zip(solved.iter()) {
+                    if let Some(filter) = band {
+                        *slot = BiquadF32::from(filter);
+                    }
+                }
+            }
+            self.chains_f32 = vec![template; NUM_CHANNELS as usize];
+            self.ramp_remaining_f32 = 0;
+            self.any_band_active_f32 = template.iter().any(|b| b.active);
         }
-        self.chains = new_chains;
     }
 
     /// Discards the previous signal without changing the filter settings.
@@ -638,6 +837,8 @@ impl Processor {
             filter.y1 = 0.0;
             filter.y2 = 0.0;
         }
+        self.snap_f32_ramp();
+        self.has_processed_f32 = false;
     }
 
     /// Runs interleaved stereo samples through the equalizer, in place.
@@ -732,7 +933,7 @@ impl Processor {
             .unwrap_or(self.applied);
         if wanted != self.applied {
             self.applied = wanted;
-            self.rebuild();
+            self.rebuild_for_settings(self.applied, true);
         }
     }
 
@@ -782,42 +983,108 @@ impl Processor {
 
     /// `process_f32` with the settings as they stand. No lock, no allocation.
     pub fn apply_f32(&mut self, samples: &mut [f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        self.has_processed_f32 = true;
         let _ftz = ScopedFlushToZero::enter();
-        let shaping =
-            self.effective_applied.on && !(self.chains_f32[0].is_empty() && self.gain_f32 == 1.0);
-        let gains_f64 = self.effective_applied.channel_gains();
-        let gains = [gains_f64[0] as f32, gains_f64[1] as f32];
-        let placing = self.effective_applied.mono || gains != [1.0, 1.0];
+        let ramping = self.ramp_remaining_f32 > 0;
+        let shaping = ramping
+            || (self.effective_applied.on
+                && (self.any_band_active_f32 || (self.gain_f32 - 1.0).abs() > 1e-6));
+        let placing =
+            ramping || self.effective_applied.mono || self.channel_gains_f32 != [1.0, 1.0];
         if !shaping && !placing {
             return;
         }
+        let mono = self.effective_applied.mono;
         if self.chains_f32.len() == 2 {
-            let (left_chain, right_chain) = self.chains_f32.split_at_mut(1);
-            let left_chain = &mut left_chain[0];
-            let right_chain = &mut right_chain[0];
-            for frame in samples.as_chunks_mut::<2>().0 {
-                let mut l = frame[0];
-                let mut r = frame[1];
-                if shaping {
-                    l *= self.gain_f32;
+            let (left_slice, right_slice) = self.chains_f32.split_at_mut(1);
+            let left_chain = &mut left_slice[0];
+            let right_chain = &mut right_slice[0];
+            if ramping {
+                let mut rem = self.ramp_remaining_f32;
+                let mut gain = self.gain_f32;
+                let mut ch_g = self.channel_gains_f32;
+                let gain_step = self.gain_step_f32;
+                let ch_step = self.channel_gain_steps_f32;
+                let mut finished = false;
+                for frame in samples.as_chunks_mut::<2>().0 {
+                    if rem > 0 {
+                        gain += gain_step;
+                        ch_g[0] += ch_step[0];
+                        ch_g[1] += ch_step[1];
+                        for filter in left_chain.iter_mut() {
+                            filter.step_ramp();
+                        }
+                        for filter in right_chain.iter_mut() {
+                            filter.step_ramp();
+                        }
+                        rem -= 1;
+                        if rem == 0 {
+                            gain = self.target_gain_f32;
+                            ch_g = self.target_channel_gains_f32;
+                            for filter in left_chain.iter_mut() {
+                                filter.snap_to_target();
+                            }
+                            for filter in right_chain.iter_mut() {
+                                filter.snap_to_target();
+                            }
+                            finished = true;
+                        }
+                    }
+                    let mut l = frame[0] * gain;
                     for filter in left_chain.iter_mut() {
                         l = filter.run(l);
                     }
-                    r *= self.gain_f32;
+                    let mut r = frame[1] * gain;
                     for filter in right_chain.iter_mut() {
                         r = filter.run(r);
                     }
+                    if mono {
+                        let middle = (l + r) * 0.5;
+                        l = middle;
+                        r = middle;
+                    }
+                    frame[0] = l * ch_g[0];
+                    frame[1] = r * ch_g[1];
                 }
-                if self.effective_applied.mono {
-                    let middle = (l + r) * 0.5;
-                    l = middle;
-                    r = middle;
+                self.gain_f32 = gain;
+                self.channel_gains_f32 = ch_g;
+                self.ramp_remaining_f32 = rem;
+                if finished {
+                    self.gain_step_f32 = 0.0;
+                    self.channel_gain_steps_f32 = [0.0, 0.0];
+                    self.any_band_active_f32 = self.chains_f32[0].iter().any(|b| b.active);
                 }
-                frame[0] = l * gains[0];
-                frame[1] = r * gains[1];
+            } else {
+                let gain = self.gain_f32;
+                let gains = self.channel_gains_f32;
+                for frame in samples.as_chunks_mut::<2>().0 {
+                    let mut l = frame[0];
+                    let mut r = frame[1];
+                    if shaping {
+                        l *= gain;
+                        for filter in left_chain.iter_mut() {
+                            l = filter.run(l);
+                        }
+                        r *= gain;
+                        for filter in right_chain.iter_mut() {
+                            r = filter.run(r);
+                        }
+                    }
+                    if mono {
+                        let middle = (l + r) * 0.5;
+                        l = middle;
+                        r = middle;
+                    }
+                    frame[0] = l * gains[0];
+                    frame[1] = r * gains[1];
+                }
             }
         } else {
             let channels = self.chains_f32.len();
+            let gains = self.channel_gains_f32;
             for frame in samples.chunks_exact_mut(channels) {
                 if shaping {
                     for (sample, chain) in frame.iter_mut().zip(self.chains_f32.iter_mut()) {
@@ -1155,5 +1422,73 @@ mod tests {
                 "{name}: f32 vs f64 RMS diff {db_diff:.4} dB >= 0.05 dB"
             );
         }
+    }
+
+    #[test]
+    fn process_f32_zero_crossing_and_manual_changes_are_click_free() {
+        let eq = shared();
+        {
+            let mut g = eq.lock().unwrap();
+            g.on = true;
+            g.preamp_db = 0.0;
+            g.bands_db = [0.0; 10];
+        }
+        let mut proc = Processor::new(eq.clone());
+
+        // Continuous 440 Hz stereo sine wave split into 512-frame packets.
+        // At 44.1 kHz, max sample-to-sample derivative of 0.3 * sin(2*pi*440*t) is
+        // 0.3 * 2 * pi * 440 / 44100 ~= 0.0188. A biquad state reset or abrupt
+        // gain step creates a spike > 0.15; smooth ramping keeps transitions clean.
+        let mut prev_l: Option<f32> = None;
+        let mut max_step = 0.0_f32;
+        let mut frame_idx = 0usize;
+
+        let auto_profiles: &[(f32, [f32; 10])] = &[
+            (0.0, [0.5, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            (-1.0, [2.0, -0.5, 0.8, 1.5, 0.0, -0.4, 0.6, 0.0, 0.0, 0.0]),
+            (-2.0, [0.0, 1.2, -1.0, 0.0, 2.5, 0.0, -1.2, 1.8, 0.0, 0.5]),
+            (0.0, [-1.5, 0.0, 0.0, 3.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            (0.0, [0.0; 10]),
+        ];
+
+        for (packet_i, &(extra_preamp, extra_bands)) in auto_profiles.iter().enumerate() {
+            // Also test a live manual EQ toggle + preset change mid-stream
+            if packet_i == 2 {
+                let mut g = eq.lock().unwrap();
+                g.preamp_db = -1.5;
+                g.bands_db = [3.0, 2.0, 0.0, -1.0, 0.0, 1.5, 2.5, 1.0, 0.0, 0.0];
+                drop(g);
+                bump_eq_generation();
+            } else if packet_i == 4 {
+                let mut g = eq.lock().unwrap();
+                g.on = false;
+                drop(g);
+                bump_eq_generation();
+            }
+
+            let mut buf = Vec::with_capacity(512 * 2);
+            for _ in 0..512 {
+                let t = frame_idx as f64 / f64::from(SAMPLE_RATE);
+                let s = (0.3 * (std::f64::consts::TAU * 440.0 * t).sin()) as f32;
+                buf.push(s);
+                buf.push(s);
+                frame_idx += 1;
+            }
+
+            proc.process_f32_with_offset(&mut buf, extra_preamp, &extra_bands, packet_i < 4);
+
+            for frame in buf.chunks_exact(2) {
+                let l = frame[0];
+                if let Some(p) = prev_l {
+                    max_step = max_step.max((l - p).abs());
+                }
+                prev_l = Some(l);
+            }
+        }
+
+        assert!(
+            max_step < 0.06,
+            "EQ transition produced audible click discontinuity: max_step={max_step:.4}"
+        );
     }
 }

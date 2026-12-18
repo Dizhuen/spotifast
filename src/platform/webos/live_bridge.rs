@@ -1855,6 +1855,7 @@ fn run_live_worker(
     let mut crossfade_capture_state: Option<(String, Instant)> = None;
     let mut crossfade_handoff_pending: Option<(String, Instant)> = None;
     let mut crossfade_completed_uri: Option<String> = None;
+    let mut crossfade_track_seen_at: Option<(String, Instant)> = None;
     let mut pending_cmds: std::collections::VecDeque<LiveCommand> =
         std::collections::VecDeque::new();
     let mut last_synced_queue_seq: u64 = 0;
@@ -2425,6 +2426,19 @@ fn run_live_worker(
                     let cf_ms = super::audio::crossfade_ms();
                     let effective_repeat = repeat_wanted;
 
+                    // Track when the current track URI was first observed so a newly started
+                    // track cannot trigger an outgoing crossfade in its opening seconds.
+                    if let Some(ref uri) = st.track_uri {
+                        if crossfade_track_seen_at
+                            .as_ref()
+                            .is_none_or(|(u, _)| u != uri)
+                        {
+                            crossfade_track_seen_at = Some((uri.clone(), Instant::now()));
+                        }
+                    } else {
+                        crossfade_track_seen_at = None;
+                    }
+
                     // Clear leaked capture state immediately if Track A transitioned naturally
                     // to Track B before our 20 ms poll observed tail_ready.
                     if let Some((ref cap_uri, _)) = crossfade_capture_state
@@ -2531,8 +2545,12 @@ fn run_live_worker(
                                         super::audio::cancel_crossfade();
                                     }
                                 }
-                            } else if rem_ms
-                                <= cf_ms + super::audio::effective_cushion_ms(cf_ms) + 600
+                            } else if !super::audio::is_crossfade_active()
+                                && pos >= 3_000
+                                && crossfade_track_seen_at.as_ref().is_some_and(|(u, t)| {
+                                    u == uri && t.elapsed() >= Duration::from_millis(4_000)
+                                })
+                                && rem_ms <= cf_ms + super::audio::effective_cushion_ms(cf_ms) + 600
                                 && crossfade_completed_uri.as_deref() != Some(uri.as_str())
                             {
                                 let has_next = {
@@ -2677,6 +2695,7 @@ fn run_live_worker(
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
+                crossfade_track_seen_at = None;
                 cover_fail_counts
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -3484,6 +3503,7 @@ fn run_live_worker(
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
+                crossfade_track_seen_at = None;
                 pending_session_restore = None;
                 playback_is_liked_context = is_liked_context;
 
@@ -3698,6 +3718,7 @@ fn run_live_worker(
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
+                crossfade_track_seen_at = None;
                 last_published_pos_ms = u32::MAX;
                 let engine_cur_uri = local_engine
                     .as_ref()
@@ -4014,6 +4035,7 @@ fn run_live_worker(
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
+                crossfade_track_seen_at = None;
                 if last_track_switch.is_some_and(|t| t.elapsed() < Duration::from_millis(350)) {
                     continue;
                 }
@@ -4091,6 +4113,7 @@ fn run_live_worker(
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
+                crossfade_track_seen_at = None;
                 if last_track_switch.is_some_and(|t| t.elapsed() < Duration::from_millis(350)) {
                     continue;
                 }
@@ -4218,6 +4241,7 @@ fn run_live_worker(
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
+                crossfade_track_seen_at = None;
                 let (cur_pos, max_dur) = snapshot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -4283,6 +4307,7 @@ fn run_live_worker(
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
                 crossfade_completed_uri = None;
+                crossfade_track_seen_at = None;
                 let (cur_pos, max_dur) = snapshot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
