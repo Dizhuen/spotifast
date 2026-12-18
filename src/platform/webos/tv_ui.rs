@@ -413,7 +413,6 @@ impl std::ops::DerefMut for CoverTextureMap {
 /// (including crossfade handoffs), the outgoing track's fill completes smoothly
 /// to the right edge (`100%`) and fades out while the incoming track's bar
 /// grows cleanly forward from `0%` — never rewinding backward across the bar.
-#[derive(Clone, Debug)]
 /// Holds the outgoing track's SeekBar during the first half (`0.0 -> 0.5`) of an
 /// active crossfade so Track 1 reaches exact `100%` (`D_1 - cf/2`) at the 50/50
 /// acoustic midpoint before Track 2 takes over cleanly at `0%` (`0:00`).
