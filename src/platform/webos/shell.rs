@@ -1151,10 +1151,11 @@ fn run_webos_inner(
             && ok_key_down_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(450))
         {
             ok_long_press_fired = true;
+            let ok_long_key = RemoteKey::ScancodeLong(SDL_SCANCODE_RETURN);
             if tv_ui.is_capturing_keymap() {
-                tv_ui.capture_keymap_button(RemoteKey::OkLong);
+                tv_ui.capture_keymap_button(ok_long_key);
                 got_input_or_wake = true;
-            } else if let Some(action) = tv_ui.resolve_remote_key(RemoteKey::OkLong) {
+            } else if let Some(action) = tv_ui.resolve_remote_key(ok_long_key) {
                 log_server::push_log(
                     "INFO",
                     &format!("[INPUT] {action:?} (ok_long_timer, page={:?})", tv_ui.page),

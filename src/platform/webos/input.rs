@@ -65,148 +65,49 @@ pub const SDL_SCANCODE_WEBOS_GREEN: i32 = 404;
 pub const SDL_SCANCODE_WEBOS_YELLOW: i32 = 405;
 pub const SDL_SCANCODE_WEBOS_BLUE: i32 = 406;
 
-/// Physical button on the LG TV remote (or keyboard). Carries zero action semantics.
+/// Raw remote / keyboard signal with zero hardcoded button-name mapping or signal merging.
+/// Every distinct SDL2 scancode (or fallback keysym) is preserved verbatim so any signal
+/// from any LG remote can be freely bound to any action without collisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RemoteKey {
-    Up,
-    Down,
-    Left,
-    Right,
-    Ok,
-    OkLong,
-    Back,
-    Play,
-    Pause,
-    Stop,
-    Next,
-    Prev,
-    FastForward,
-    Rewind,
-    Mute,
-    Red,
-    Green,
-    Yellow,
-    Blue,
-    BlueLong,
-    ChannelUp,
-    ChannelDown,
-    Num0,
-    Num1,
-    Num2,
-    Num3,
-    Num4,
-    Num5,
-    Num6,
-    Num7,
-    Num8,
-    Num9,
-    /// Any other physical button on an LG remote, preserved by exact SDL scancode.
-    RawScancode(i32),
+    /// Raw SDL2 scancode (short press).
+    Scancode(i32),
+    /// Raw SDL2 scancode (long press / hold).
+    ScancodeLong(i32),
+    /// Fallback raw SDL2 keysym when `scancode <= 0` (short press).
+    Sym(i32),
+    /// Fallback raw SDL2 keysym when `scancode <= 0` (long press / hold).
+    SymLong(i32),
 }
 
 impl RemoteKey {
-    /// Decodes raw SDL2 `(scancode, sym, long_press)` into a normalized physical [`RemoteKey`].
+    /// Preserves the exact raw SDL2 `(scancode, sym, long_press)` signal without collapsing
+    /// or guessing button names.
     pub fn from_sdl(scancode: i32, sym: i32, long_press: bool) -> Option<Self> {
-        let by_sc = match scancode {
-            SDL_SCANCODE_WEBOS_BACK | SDL_SCANCODE_ESCAPE => Some(Self::Back),
-            SDL_SCANCODE_UP => Some(Self::Up),
-            SDL_SCANCODE_DOWN => Some(Self::Down),
-            SDL_SCANCODE_LEFT => Some(Self::Left),
-            SDL_SCANCODE_RIGHT => Some(Self::Right),
-            SDL_SCANCODE_RETURN | SDL_SCANCODE_KP_ENTER => {
-                Some(if long_press { Self::OkLong } else { Self::Ok })
-            }
-            SDL_SCANCODE_AUDIOPLAY
-            | SDL_SCANCODE_WEBOS_PLAY
-            | SDL_SCANCODE_WEBOS_PLAY_ALT_LOW
-            | SDL_SCANCODE_WEBOS_PLAY_ALT_HIGH
-            | SDL_SCANCODE_WEBOS_PLAY_ALT_5
-            | SDL_SCANCODE_WEBOS_VK_PLAY => Some(Self::Play),
-            SDL_SCANCODE_PAUSE => Some(Self::Pause),
-            SDL_SCANCODE_AUDIOSTOP | SDL_SCANCODE_STOP => Some(Self::Stop),
-            SDL_SCANCODE_AUDIONEXT | SDL_SCANCODE_WEBOS_NEXT => Some(Self::Next),
-            SDL_SCANCODE_AUDIOPREV | SDL_SCANCODE_WEBOS_PREV => Some(Self::Prev),
-            SDL_SCANCODE_WEBOS_CH_UP => Some(Self::ChannelUp),
-            SDL_SCANCODE_WEBOS_CH_DOWN => Some(Self::ChannelDown),
-            SDL_SCANCODE_AUDIOFASTFORWARD => Some(Self::FastForward),
-            SDL_SCANCODE_AUDIOREWIND => Some(Self::Rewind),
-            SDL_SCANCODE_AUDIOMUTE => Some(Self::Mute),
-            SDL_SCANCODE_WEBOS_RED | SDL_SCANCODE_WEBOS_RED_HW => Some(Self::Red),
-            SDL_SCANCODE_WEBOS_GREEN | SDL_SCANCODE_WEBOS_GREEN_HW => Some(Self::Green),
-            SDL_SCANCODE_WEBOS_YELLOW | SDL_SCANCODE_WEBOS_YELLOW_HW => Some(Self::Yellow),
-            SDL_SCANCODE_WEBOS_BLUE | SDL_SCANCODE_WEBOS_BLUE_HW => Some(if long_press {
-                Self::BlueLong
-            } else {
-                Self::Blue
-            }),
-            SDL_SCANCODE_0 => Some(Self::Num0),
-            SDL_SCANCODE_1 => Some(Self::Num1),
-            SDL_SCANCODE_2 => Some(Self::Num2),
-            SDL_SCANCODE_3 => Some(Self::Num3),
-            SDL_SCANCODE_4 => Some(Self::Num4),
-            SDL_SCANCODE_5 => Some(Self::Num5),
-            SDL_SCANCODE_6 => Some(Self::Num6),
-            SDL_SCANCODE_7 => Some(Self::Num7),
-            SDL_SCANCODE_8 => Some(Self::Num8),
-            SDL_SCANCODE_9 => Some(Self::Num9),
-            _ => None,
-        };
-        if by_sc.is_some() {
-            return by_sc;
-        }
-        let by_sym = match sym {
-            0x4000_0105 | 0x1008_ff14 | 415 => Some(Self::Play),
-            0x4000_0048 | 0x1008_ff31 | 19 => Some(Self::Pause),
-            0x4000_0104 | 0x1008_ff15 | 413 => Some(Self::Stop),
-            0x4000_0102 | 0x1008_ff17 => Some(Self::Next),
-            0x4000_0103 | 0x1008_ff16 => Some(Self::Prev),
-            _ => None,
-        };
-        if by_sym.is_some() {
-            return by_sym;
-        }
         if scancode > 0 {
-            Some(Self::RawScancode(scancode))
+            Some(if long_press {
+                Self::ScancodeLong(scancode)
+            } else {
+                Self::Scancode(scancode)
+            })
+        } else if sym != 0 {
+            Some(if long_press {
+                Self::SymLong(sym)
+            } else {
+                Self::Sym(sym)
+            })
         } else {
             None
         }
     }
 
+    /// Formats the raw signal code without predefined button names.
     pub fn label_ru(self) -> Cow<'static, str> {
         match self {
-            Self::Up => Cow::Borrowed("Вверх"),
-            Self::Down => Cow::Borrowed("Вниз"),
-            Self::Left => Cow::Borrowed("Влево"),
-            Self::Right => Cow::Borrowed("Вправо"),
-            Self::Ok => Cow::Borrowed("OK"),
-            Self::OkLong => Cow::Borrowed("OK (удерж.)"),
-            Self::Back => Cow::Borrowed("Назад"),
-            Self::Play => Cow::Borrowed("Play ▶"),
-            Self::Pause => Cow::Borrowed("Pause ⏸"),
-            Self::Stop => Cow::Borrowed("Stop ⏹"),
-            Self::Next => Cow::Borrowed("След. ⏭"),
-            Self::Prev => Cow::Borrowed("Пред. ⏮"),
-            Self::FastForward => Cow::Borrowed("Вперёд ⏩"),
-            Self::Rewind => Cow::Borrowed("Назад ⏪"),
-            Self::Mute => Cow::Borrowed("Mute"),
-            Self::Red => Cow::Borrowed("Красная"),
-            Self::Green => Cow::Borrowed("Зелёная"),
-            Self::Yellow => Cow::Borrowed("Жёлтая"),
-            Self::Blue => Cow::Borrowed("Синяя"),
-            Self::BlueLong => Cow::Borrowed("Синяя (удерж.)"),
-            Self::ChannelUp => Cow::Borrowed("CH+"),
-            Self::ChannelDown => Cow::Borrowed("CH−"),
-            Self::Num0 => Cow::Borrowed("0"),
-            Self::Num1 => Cow::Borrowed("1"),
-            Self::Num2 => Cow::Borrowed("2"),
-            Self::Num3 => Cow::Borrowed("3"),
-            Self::Num4 => Cow::Borrowed("4"),
-            Self::Num5 => Cow::Borrowed("5"),
-            Self::Num6 => Cow::Borrowed("6"),
-            Self::Num7 => Cow::Borrowed("7"),
-            Self::Num8 => Cow::Borrowed("8"),
-            Self::Num9 => Cow::Borrowed("9"),
-            Self::RawScancode(sc) => Cow::Owned(format!("Кнопка #{sc}")),
+            Self::Scancode(sc) => Cow::Owned(format!("#{sc}")),
+            Self::ScancodeLong(sc) => Cow::Owned(format!("#{sc} (удерж.)")),
+            Self::Sym(sym) => Cow::Owned(format!("sym:{sym}")),
+            Self::SymLong(sym) => Cow::Owned(format!("sym:{sym} (удерж.)")),
         }
     }
 }
@@ -357,26 +258,69 @@ impl KeymapConfig {
             .copied()
             .map(|action| {
                 let keys = match action {
-                    TvAction::Up => vec![RemoteKey::Up],
-                    TvAction::Down => vec![RemoteKey::Down],
-                    TvAction::Left => vec![RemoteKey::Left],
-                    TvAction::Right => vec![RemoteKey::Right],
-                    TvAction::Select => vec![RemoteKey::Ok],
-                    TvAction::Back => vec![RemoteKey::Back],
-                    TvAction::Play => vec![RemoteKey::Play],
-                    TvAction::Pause => vec![RemoteKey::Pause],
-                    TvAction::Stop => vec![RemoteKey::Stop],
-                    TvAction::Next => vec![RemoteKey::Next, RemoteKey::ChannelUp],
-                    TvAction::Previous => vec![RemoteKey::Prev, RemoteKey::ChannelDown],
-                    TvAction::SeekForwardMs(_) => vec![RemoteKey::FastForward],
-                    TvAction::SeekBackwardMs(_) => vec![RemoteKey::Rewind],
-                    TvAction::MuteToggle => vec![RemoteKey::Mute],
-                    TvAction::ContextMenu => vec![RemoteKey::OkLong, RemoteKey::Red],
-                    TvAction::ToggleQueue => vec![RemoteKey::Green],
-                    TvAction::CycleLyricsMilkdrop => vec![RemoteKey::Yellow],
-                    TvAction::Search => vec![RemoteKey::Blue],
-                    TvAction::ToggleMiniPlayer => vec![RemoteKey::BlueLong],
-                    TvAction::ToggleVinylPlayer => vec![RemoteKey::Num0],
+                    TvAction::Up => vec![RemoteKey::Scancode(SDL_SCANCODE_UP)],
+                    TvAction::Down => vec![RemoteKey::Scancode(SDL_SCANCODE_DOWN)],
+                    TvAction::Left => vec![RemoteKey::Scancode(SDL_SCANCODE_LEFT)],
+                    TvAction::Right => vec![RemoteKey::Scancode(SDL_SCANCODE_RIGHT)],
+                    TvAction::Select => vec![
+                        RemoteKey::Scancode(SDL_SCANCODE_RETURN),
+                        RemoteKey::Scancode(SDL_SCANCODE_KP_ENTER),
+                    ],
+                    TvAction::Back => vec![
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_BACK),
+                        RemoteKey::Scancode(SDL_SCANCODE_ESCAPE),
+                    ],
+                    TvAction::Play => vec![
+                        RemoteKey::Scancode(SDL_SCANCODE_AUDIOPLAY),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_PLAY),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_VK_PLAY),
+                        RemoteKey::Sym(415),
+                    ],
+                    TvAction::Pause => vec![RemoteKey::Scancode(SDL_SCANCODE_PAUSE)],
+                    TvAction::Stop => vec![
+                        RemoteKey::Scancode(SDL_SCANCODE_AUDIOSTOP),
+                        RemoteKey::Scancode(SDL_SCANCODE_STOP),
+                    ],
+                    TvAction::Next => vec![
+                        RemoteKey::Scancode(SDL_SCANCODE_AUDIONEXT),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_NEXT),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_CH_UP),
+                    ],
+                    TvAction::Previous => vec![
+                        RemoteKey::Scancode(SDL_SCANCODE_AUDIOPREV),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_PREV),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_CH_DOWN),
+                    ],
+                    TvAction::SeekForwardMs(_) => {
+                        vec![RemoteKey::Scancode(SDL_SCANCODE_AUDIOFASTFORWARD)]
+                    }
+                    TvAction::SeekBackwardMs(_) => {
+                        vec![RemoteKey::Scancode(SDL_SCANCODE_AUDIOREWIND)]
+                    }
+                    TvAction::MuteToggle => vec![RemoteKey::Scancode(SDL_SCANCODE_AUDIOMUTE)],
+                    TvAction::ContextMenu => vec![
+                        RemoteKey::ScancodeLong(SDL_SCANCODE_RETURN),
+                        RemoteKey::ScancodeLong(SDL_SCANCODE_KP_ENTER),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_RED),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_RED_HW),
+                    ],
+                    TvAction::ToggleQueue => vec![
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_GREEN),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_GREEN_HW),
+                    ],
+                    TvAction::CycleLyricsMilkdrop => vec![
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_YELLOW),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_YELLOW_HW),
+                    ],
+                    TvAction::Search => vec![
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_BLUE),
+                        RemoteKey::Scancode(SDL_SCANCODE_WEBOS_BLUE_HW),
+                    ],
+                    TvAction::ToggleMiniPlayer => vec![
+                        RemoteKey::ScancodeLong(SDL_SCANCODE_WEBOS_BLUE),
+                        RemoteKey::ScancodeLong(SDL_SCANCODE_WEBOS_BLUE_HW),
+                    ],
+                    TvAction::ToggleVinylPlayer => vec![RemoteKey::Scancode(SDL_SCANCODE_0)],
                     _ => Vec::new(),
                 };
                 KeyBindingEntry { action, keys }
@@ -466,10 +410,11 @@ impl KeymapConfig {
                 });
             }
         }
-        // Migrate existing keymaps: if `OkLong` is not bound to any action yet,
+        // Migrate existing keymaps: if long-press OK (`#40 (удерж.)`) is not bound yet,
         // attach it to `ContextMenu` so long-press OK works immediately.
-        if cfg.resolve(RemoteKey::OkLong).is_none() {
-            cfg.bind_key(TvAction::ContextMenu, RemoteKey::OkLong);
+        let ok_long = RemoteKey::ScancodeLong(SDL_SCANCODE_RETURN);
+        if cfg.resolve(ok_long).is_none() {
+            cfg.bind_key(TvAction::ContextMenu, ok_long);
         }
         cfg
     }
@@ -618,35 +563,34 @@ mod tests {
     }
 
     #[test]
-    fn custom_keymap_supports_multiple_keys_and_overrides_defaults() {
+    fn custom_keymap_supports_multiple_raw_signals_without_collisions() {
         let mut km = KeymapConfig::default_preset();
-        assert_eq!(
-            km.resolve(RemoteKey::Num0),
-            Some(TvAction::ToggleVinylPlayer)
-        );
+        let k0 = RemoteKey::Scancode(SDL_SCANCODE_0);
+        let kred = RemoteKey::Scancode(SDL_SCANCODE_WEBOS_RED);
+        let k5 = RemoteKey::Scancode(SDL_SCANCODE_5);
+        let k499 = RemoteKey::Scancode(499);
+        assert_eq!(km.resolve(k0), Some(TvAction::ToggleVinylPlayer));
 
-        // Bind multiple buttons (Red + Num5 + RawScancode(499)) to Vinyl Player.
-        km.bind_key(TvAction::ToggleVinylPlayer, RemoteKey::Red);
-        km.bind_key(TvAction::ToggleVinylPlayer, RemoteKey::Num5);
-        km.bind_key(TvAction::ToggleVinylPlayer, RemoteKey::RawScancode(499));
-        assert_eq!(
-            km.resolve(RemoteKey::Red),
-            Some(TvAction::ToggleVinylPlayer)
+        // Raw signals are never merged: 450 and 452 remain distinct signals.
+        assert_ne!(
+            RemoteKey::from_sdl(450, 0, false),
+            RemoteKey::from_sdl(452, 0, false)
         );
-        assert_eq!(
-            km.resolve(RemoteKey::Num5),
-            Some(TvAction::ToggleVinylPlayer)
-        );
-        assert_eq!(
-            km.resolve(RemoteKey::RawScancode(499)),
-            Some(TvAction::ToggleVinylPlayer)
-        );
-        // Red was detached from ContextMenu (zero hardcoded fallback!).
-        assert!(!km.keys_for(TvAction::ContextMenu).contains(&RemoteKey::Red));
+        assert_eq!(k499.label_ru(), "#499");
+
+        // Bind multiple raw signals to Vinyl Player.
+        km.bind_key(TvAction::ToggleVinylPlayer, kred);
+        km.bind_key(TvAction::ToggleVinylPlayer, k5);
+        km.bind_key(TvAction::ToggleVinylPlayer, k499);
+        assert_eq!(km.resolve(kred), Some(TvAction::ToggleVinylPlayer));
+        assert_eq!(km.resolve(k5), Some(TvAction::ToggleVinylPlayer));
+        assert_eq!(km.resolve(k499), Some(TvAction::ToggleVinylPlayer));
+        // Signal was detached from ContextMenu (zero hardcoded fallback!).
+        assert!(!km.keys_for(TvAction::ContextMenu).contains(&kred));
 
         // Clearing an action removes all bindings with zero hardcoded fallback.
         km.clear_action(TvAction::ToggleVinylPlayer);
-        assert_eq!(km.resolve(RemoteKey::Num0), None);
-        assert_eq!(km.resolve(RemoteKey::Red), None);
+        assert_eq!(km.resolve(k0), None);
+        assert_eq!(km.resolve(kred), None);
     }
 }

@@ -1861,6 +1861,7 @@ pub struct WebOsAudioOutput {
     on_error: Option<AudioErrorHook>,
     last_error: Option<String>,
     sdl: Option<SdlAudioHandle>,
+    last_reopen_attempt: Option<Instant>,
 }
 
 impl WebOsAudioOutput {
@@ -1928,6 +1929,7 @@ impl WebOsAudioOutput {
             on_error: None,
             last_error,
             sdl,
+            last_reopen_attempt: None,
         }
     }
 
@@ -1973,6 +1975,7 @@ impl WebOsAudioOutput {
             on_error: None,
             last_error: None,
             sdl: None,
+            last_reopen_attempt: None,
         }
     }
 
@@ -2144,6 +2147,13 @@ impl WebOsAudioOutput {
         if !needs_reopen {
             return Ok(false);
         }
+        if self
+            .last_reopen_attempt
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            return Ok(false);
+        }
+        self.last_reopen_attempt = Some(Instant::now());
         self.try_reopen()
     }
 
@@ -2282,8 +2292,10 @@ impl WebOsAudioOutput {
 
     /// Applies pause/resume to the SDL2 audio device and notifies backpressure waiters.
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Release);
-        if let Some(sdl) = &self.sdl {
+        let prev = self.paused.swap(paused, Ordering::AcqRel);
+        if prev != paused
+            && let Some(sdl) = &self.sdl
+        {
             unsafe {
                 (sdl.pause_fn)(sdl.dev_id, c_int::from(paused));
             }
@@ -2464,6 +2476,9 @@ impl WebOsAudioOutput {
     /// hardware device or releasing webOS audio focus. Rapid `SDL_PauseAudioDevice`
     /// toggles during `Next`/`Previous` can destabilize webOS 3.5 `audiod`.
     pub fn flush_for_track_change(&self) {
+        self.rt.transport_fade.ramp_to(0.0, STOP_FADE_MS);
+        self.wait_for_rt_fade_out_if_live();
+        self.stalled.store(false, Ordering::Release);
         let _ = self.ring.request_flush();
         self.backpressure.notify_all();
         if let Some(tap) = &self.tap {
@@ -3022,7 +3037,14 @@ impl Sink for WebOsAudioSink {
             let fade_ms = track_transition_fade_ms().max(TRANSPORT_FADE_MS);
             self.fade.fade_in_ms(out_rate, fade_ms);
         }
-        self.output.acquire_focus();
+        if self.output.is_paused()
+            || !matches!(
+                self.output.focus_state(),
+                AudioFocusState::Acquired | AudioFocusState::Ducking
+            )
+        {
+            self.output.acquire_focus();
+        }
         Ok(())
     }
 
@@ -3033,7 +3055,10 @@ impl Sink for WebOsAudioSink {
             return Ok(());
         }
         self.clear_crossfade_state();
-        self.output.stop_and_flush();
+        // Keep the SDL2 audio device open and running (emitting silence from the flushed
+        // ring buffer) across track switches. Rapid `SDL_PauseAudioDevice(1)/(0)` toggles
+        // during Next/Previous destabilize webOS 3.5 `audiod` and can reboot/power off the TV.
+        self.output.flush_for_track_change();
         // Reset producer fade to Silent so the next `start()` always ramps 0.0 -> 1.0.
         self.fade = TransportFade::Silent;
         self.reset_dsp_for_new_track();

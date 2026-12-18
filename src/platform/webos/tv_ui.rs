@@ -2781,11 +2781,9 @@ impl TvUiState {
                         return Some((tr.clone(), None, false));
                     }
                 }
-                TvPage::Search => {
-                    if self.search_filter == 0 || self.search_filter == 1 {
-                        if let Some(tr) = self.live.search.tracks.get(slot_idx) {
-                            return Some((tr.clone(), None, false));
-                        }
+                TvPage::Search if self.search_filter == 0 || self.search_filter == 1 => {
+                    if let Some(tr) = self.live.search.tracks.get(slot_idx) {
+                        return Some((tr.clone(), None, false));
                     }
                 }
                 _ => {}
@@ -3135,6 +3133,9 @@ impl TvUiState {
                 return;
             }
             TvAction::Next => {
+                if is_repeat {
+                    return;
+                }
                 self.current_track_idx = (self.current_track_idx + 1) % GRID_COUNT;
                 self.progress_secs = 0;
                 if self.is_live_active() {
@@ -3146,6 +3147,9 @@ impl TvUiState {
                 return;
             }
             TvAction::Previous => {
+                if is_repeat {
+                    return;
+                }
                 let pos_ms = self.current_playback_pos_ms();
                 if pos_ms > PREVIOUS_RESTART_MS {
                     self.progress_secs = 0;
@@ -13193,7 +13197,11 @@ mod tests {
         assert!(st.shuffle);
         assert_eq!(st.repeat_mode, RepeatMode::Context);
 
-        // Toast alone must not force 60fps continuous animation loop.
+        // Settle initial default transitions; toast alone must not force 60fps animation loop.
+        st.page_trans_progress = 1.0;
+        st.track_trans_progress = 1.0;
+        st.backdrop_colors_current = st.backdrop_colors_target;
+        st.player_sheet_progress = st.target_progress;
         assert!(!st.is_animating());
     }
 
