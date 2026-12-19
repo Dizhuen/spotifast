@@ -474,9 +474,13 @@ impl TimelineClock {
 
         // 4. Steady-state 60 FPS Phase-Locked Loop (PLL) playback clock.
         if is_playing {
+            let dt_ms = f64::from(dt_clock) * 1_000.0;
             let expected_ms = (self.engine_pos_ms + f64::from(self.anchor_age_secs) * 1_000.0)
                 .min(f64::from(self.duration_ms));
-            let err = expected_ms - self.display_pos_ms;
+            // Compare expected position at `t_now` against our 1.0x predicted position at `t_now`
+            // so frame duration (`dt_clock`) never masquerades as phase error.
+            let predicted_ms = self.display_pos_ms + dt_ms;
+            let err = expected_ms - predicted_ms;
 
             if err.abs() >= 1_800.0 {
                 // External seek or large jump: snap cleanly.
@@ -487,20 +491,21 @@ impl TimelineClock {
                         compute_effective_duration(self.duration_ms, 0, self.out_trim_ms);
                 }
             } else {
-                // Symmetric dead-band PLL:
+                // Symmetric dead-band PLL with anti-overshoot clamping:
                 // - Within +/-35ms: exact 1.000x speed.
-                // - Behind (> +35ms): smoothly accelerate up to 1.35x to catch up with zero jump.
+                // - Behind (> +35ms): smoothly accelerate up to 1.35x without overshooting.
                 // - Ahead (< -35ms): smoothly ease down to 0.78x so the bar NEVER moves backward.
-                let rate = if err > 35.0 {
-                    1.0 + ((err - 35.0) / 500.0).clamp(0.0, 0.35)
+                let step_ms = if err > 35.0 {
+                    let rate = 1.0 + ((err - 35.0) / 500.0).clamp(0.0, 0.35);
+                    (dt_ms * rate).min(dt_ms + err)
                 } else if err < -35.0 {
-                    1.0 + ((err + 35.0) / 600.0).clamp(-0.22, 0.0)
+                    let rate = 1.0 + ((err + 35.0) / 600.0).clamp(-0.22, 0.0);
+                    (dt_ms * rate).max((dt_ms + err).max(0.0))
                 } else {
-                    1.0
+                    dt_ms
                 };
                 let stall_cap = (self.engine_pos_ms + 5_500.0).min(f64::from(self.duration_ms));
-                self.display_pos_ms =
-                    (self.display_pos_ms + f64::from(dt_clock) * 1_000.0 * rate).min(stall_cap);
+                self.display_pos_ms = (self.display_pos_ms + step_ms).min(stall_cap);
             }
         } else {
             // Paused: freeze cleanly in place (zero backward jerk!), only snapping on large external seeks.
