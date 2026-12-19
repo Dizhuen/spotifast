@@ -1197,19 +1197,21 @@ fn timeline_pause_never_jerks_backward_and_repeat_one_crossfade_holds_midpoint()
     );
     assert_eq!(clock.pos_ms(), pos_before_pause);
 
-    // Resume near end of track and trigger Repeat-One crossfade restart on the SAME URI.
+    // Resume near end of track and settle SeekBar glide before triggering Repeat-One crossfade.
     np.is_playing = true;
     np.position_ms = 192_000;
-    clock.step(
-        1.0 / 60.0,
-        Some(&np),
-        0,
-        200_000,
-        None,
-        0.0,
-        cf_idle,
-        out_half,
-    );
+    for _ in 0..20 {
+        clock.step(
+            1.0 / 60.0,
+            Some(&np),
+            0,
+            200_000,
+            None,
+            0.0,
+            cf_idle,
+            out_half,
+        );
+    }
     assert!(clock.visual_frac > 0.95);
 
     np.position_ms = 0;
