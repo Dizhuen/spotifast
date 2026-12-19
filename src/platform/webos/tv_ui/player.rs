@@ -482,7 +482,7 @@ pub(super) fn render_sleep_mode_panel(
             let mins = (state.sleep_remaining_secs / 60.0).ceil() as u32;
             format!("Активен · осталось ~{mins} мин")
         } else {
-            "Активен · без таймера".to_string()
+            "Активен · без ограничения (∞)".to_string()
         }
     } else {
         "↑↓ выбор · ←→ значение · OK применить".to_string()
@@ -500,7 +500,7 @@ pub(super) fn render_sleep_mode_panel(
     );
 
     let timer_label = if state.sleep_settings.timer_minutes == 0 {
-        "Выкл".to_string()
+        "Без таймера (∞)".to_string()
     } else {
         format!("{} мин", state.sleep_settings.timer_minutes)
     };
@@ -509,7 +509,9 @@ pub(super) fn render_sleep_mode_panel(
     } else {
         "Выкл"
     };
-    let power_label = if state.sleep_settings.power_off_tv {
+    let power_label = if state.sleep_settings.timer_minutes == 0 {
+        "Неприменимо (∞)"
+    } else if state.sleep_settings.power_off_tv {
         "Вкл"
     } else {
         "Выкл"
@@ -529,11 +531,17 @@ pub(super) fn render_sleep_mode_panel(
     };
     let primary_title = if state.sleep_active {
         "Остановить режим сна"
+    } else if state.sleep_settings.timer_minutes == 0 {
+        "Включить режим сна (∞)"
     } else {
         "Включить режим сна"
     };
     let primary_val = if state.sleep_active {
-        "Активен"
+        if state.sleep_settings.timer_minutes == 0 {
+            "Активен (∞)"
+        } else {
+            "Активен"
+        }
     } else {
         "Старт"
     };

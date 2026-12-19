@@ -1226,9 +1226,40 @@ pub fn shuffle_tracks_vec(
     out
 }
 
-/// Best-effort LG webOS 3.5 screen power control via `luna-send` (non-blocking).
-/// Tries `tvpower/power/turnOffScreen` first and falls back to
-/// `settingsservice/setSystemSettings` (`energySaving: "screen_off"`), logging the result.
+fn try_luna_call(uri: &str, payload: &str) -> bool {
+    for bin in ["luna-send", "luna-send-pub"] {
+        match std::process::Command::new(bin)
+            .args(["-n", "1", uri, payload])
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let ok = out.status.success() && stdout.contains(r#""returnValue":true"#);
+                log_server::push_log(
+                    "INFO",
+                    &format!(
+                        "[SLEEP] {bin} {uri} {payload} -> ok={ok} resp={}",
+                        stdout.trim()
+                    ),
+                );
+                if ok {
+                    return true;
+                }
+            }
+            Err(e) => {
+                log_server::push_log("WARN", &format!("[SLEEP] {bin} {uri} failed: {e}"));
+            }
+        }
+    }
+    false
+}
+
+/// Multi-layer LG webOS 3.5 physical screen backlight control (non-blocking):
+/// 1. `luna-send` / `luna-send-pub` -> `com.webos.service.tvpower/power/turnOffScreen`
+///    with webOS 3.5 `{"standbyMode":"active"}` (and `{}` fallback).
+/// 2. webOS 3.5 `com.webos.service.settings/setSystemSettings` (`energySaving: "screen_off"`,
+///    `energySavingModified: "true"`) + webOS 4+ `settingsservice` fallback.
+/// 3. Local LG SSAP WebSocket (`ws://127.0.0.1:3000`, works on non-rooted TVs after one-time pairing).
 pub fn webos_turn_screen(on: bool) {
     let _ = thread::Builder::new()
         .name("webos-luna-screen".to_string())
@@ -1238,41 +1269,34 @@ pub fn webos_turn_screen(on: bool) {
             } else {
                 "luna://com.webos.service.tvpower/power/turnOffScreen"
             };
-            let primary_out = std::process::Command::new("luna-send")
-                .args(["-n", "1", primary_uri, "{}"])
-                .output();
-            let primary_ok = match &primary_out {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let ok = out.status.success() && stdout.contains(r#""returnValue":true"#);
-                    log_server::push_log(
-                        "INFO",
-                        &format!("[SLEEP] {primary_uri} -> ok={ok} resp={}", stdout.trim()),
-                    );
-                    ok
-                }
-                Err(e) => {
-                    log_server::push_log("WARN", &format!("[SLEEP] {primary_uri} failed: {e}"));
-                    false
-                }
+            if try_luna_call(primary_uri, r#"{"standbyMode":"active"}"#)
+                || try_luna_call(primary_uri, "{}")
+            {
+                return;
+            }
+            let energy_payload = if on {
+                r#"{"category":"picture","settings":{"energySaving":"off","energySavingModified":"true"}}"#
+            } else {
+                r#"{"category":"picture","settings":{"energySaving":"screen_off","energySavingModified":"true"}}"#
             };
-            if !on && !primary_ok {
-                let fallback_uri = "luna://com.webos.settingsservice/setSystemSettings";
-                let fallback_payload =
-                    r#"{"category":"picture","settings":{"energySaving":"screen_off"}}"#;
-                if let Ok(out) = std::process::Command::new("luna-send")
-                    .args(["-n", "1", fallback_uri, fallback_payload])
-                    .output()
-                {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    log_server::push_log(
-                        "INFO",
-                        &format!(
-                            "[SLEEP] fallback energySaving=screen_off -> {}",
-                            stdout.trim()
-                        ),
-                    );
-                }
+            if try_luna_call(
+                "luna://com.webos.service.settings/setSystemSettings",
+                energy_payload,
+            ) || try_luna_call(
+                "luna://com.webos.settingsservice/setSystemSettings",
+                energy_payload,
+            ) {
+                return;
+            }
+            match super::power::ssap_turn_screen(on) {
+                Ok(resp) => log_server::push_log(
+                    "INFO",
+                    &format!("[SLEEP] SSAP turn_screen(on={on}) -> {resp}"),
+                ),
+                Err(e) => log_server::push_log(
+                    "WARN",
+                    &format!("[SLEEP] SSAP turn_screen(on={on}) failed: {e}"),
+                ),
             }
         });
 }
@@ -1317,6 +1341,20 @@ pub fn webos_power_off_tv() {
                     }
                     Err(e) => {
                         log_server::push_log("WARN", &format!("[SLEEP] {uri} failed: {e}"));
+                    }
+                }
+            }
+            if !powered_off {
+                match super::power::ssap_power_off_tv() {
+                    Ok(resp) => {
+                        log_server::push_log("INFO", &format!("[SLEEP] SSAP power_off -> {resp}"));
+                        powered_off = true;
+                    }
+                    Err(e) => {
+                        log_server::push_log(
+                            "WARN",
+                            &format!("[SLEEP] SSAP power_off failed: {e}"),
+                        );
                     }
                 }
             }

@@ -1526,3 +1526,29 @@ fn ambient_context_menu_and_sleep_panel_controls_work() {
         )
     );
 }
+
+#[test]
+fn unlimited_sleep_mode_keeps_screen_blanked_and_never_fades_or_stops() {
+    let mut st = TvUiState::default();
+    st.is_playing = true;
+    st.sleep_settings.timer_minutes = 0; // Unlimited (∞)
+    st.sleep_settings.screen_off = true;
+    st.start_sleep_mode();
+    assert!(st.sleep_active);
+    assert!(st.sleep_screen_blanked);
+    assert_eq!(st.sleep_fade_gain, 1.0);
+
+    // Simulate 3 hours of playback in unlimited sleep mode — must never pause or fade!
+    for _ in 0..360 {
+        st.tick(30.0);
+    }
+    assert!(st.sleep_active);
+    assert!(st.is_playing);
+    assert!(st.sleep_screen_blanked);
+    assert!((st.sleep_fade_gain - 1.0).abs() < 1e-4);
+
+    // First remote press wakes screen cleanly while keeping playback alive.
+    st.handle_action(TvAction::Select);
+    assert!(!st.sleep_screen_blanked);
+    assert!(st.is_playing);
+}
