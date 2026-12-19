@@ -780,28 +780,29 @@ pub(super) fn render_fullscreen_spotifast_lyrics(
             * egui::emath::TSTransform::from_scaling(grown);
         if synced && lit > 0.04 {
             let glow_strength = (lit * opacity).clamp(0.0, 1.0);
-            let outer_glow = Color32::WHITE.gamma_multiply(glow_strength * 0.14);
-            let inner_glow = Color32::WHITE.gamma_multiply(glow_strength * 0.22);
-            for (dx, dy) in [(-2.2, -2.2), (2.2, -2.2), (-2.2, 2.2), (2.2, 2.2)] {
-                let mut gshape =
-                    egui::epaint::TextShape::new(Pos2::ZERO, Arc::clone(&entry.quiet), outer_glow);
-                gshape.transform(
-                    egui::emath::TSTransform::from_translation(
-                        (draw_origin + Vec2::new(dx, dy)).to_vec2(),
-                    ) * egui::emath::TSTransform::from_scaling(grown),
-                );
-                clipped_painter.add(egui::Shape::Text(gshape));
-            }
-            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-                let mut gshape =
-                    egui::epaint::TextShape::new(Pos2::ZERO, Arc::clone(&entry.quiet), inner_glow);
-                gshape.transform(
-                    egui::emath::TSTransform::from_translation(
-                        (draw_origin + Vec2::new(dx, dy)).to_vec2(),
-                    ) * egui::emath::TSTransform::from_scaling(grown),
-                );
-                clipped_painter.add(egui::Shape::Text(gshape));
-            }
+            // Cheap GPU-friendly active-line highlight: soft ambient halo rect + 1 subtle
+            // shadow pass (2 TextShapes total instead of 9, cutting Mali-400 text fillrate by ~78%).
+            let halo_rect = Rect::from_min_size(
+                Pos2::new(base_x - 10.0, y_top - 3.0),
+                Vec2::new(
+                    (scaled_size.x + 20.0).min(avail_w + 6.0),
+                    scaled_size.y + 6.0,
+                ),
+            );
+            clipped_painter.rect_filled(
+                halo_rect,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * glow_strength) as u8),
+            );
+            let soft_glow = Color32::WHITE.gamma_multiply(glow_strength * 0.24);
+            let mut gshape =
+                egui::epaint::TextShape::new(Pos2::ZERO, Arc::clone(&entry.quiet), soft_glow);
+            gshape.transform(
+                egui::emath::TSTransform::from_translation(
+                    (draw_origin + Vec2::new(0.0, 1.2)).to_vec2(),
+                ) * egui::emath::TSTransform::from_scaling(grown),
+            );
+            clipped_painter.add(egui::Shape::Text(gshape));
         }
         let mut shape =
             egui::epaint::TextShape::new(Pos2::ZERO, Arc::clone(&entry.quiet), final_color);

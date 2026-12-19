@@ -54,6 +54,7 @@ pub struct TvUiState {
     pub visualizer_open: bool,
     pub visualizer: super::visualizer::PixelMilkdropVisualizer,
     pub(super) visualizer_tex: VisualizerTexSlot,
+    pub(super) visualizer_frame_accum: f32,
     pub visualizer_osd_secs: f32,
     pub(super) droplet: DropletOutlineController,
     pub(super) input_active_tail_secs: f32,
@@ -218,6 +219,7 @@ impl Default for TvUiState {
             visualizer_open: false,
             visualizer: super::visualizer::PixelMilkdropVisualizer::new(),
             visualizer_tex: VisualizerTexSlot(None),
+            visualizer_frame_accum: 1.0,
             visualizer_osd_secs: 0.0,
             droplet: DropletOutlineController::default(),
             input_active_tail_secs: 0.0,
@@ -548,7 +550,37 @@ impl TvUiState {
 
     /// Evicts least-recently-used album art textures when `live_covers` exceeds `max_entries`.
     pub fn evict_lru_covers(&mut self, max_entries: usize) {
-        if self.live_covers.len() <= max_entries {
+        self.evict_covers_for_vram_budget(6, max_entries);
+    }
+
+    /// Dual-tier VRAM-safe LRU cover eviction for Mali-400 (48 MiB VRAM ceiling):
+    /// - Caps high-resolution (`> 256px`, e.g. `640×640` = 1.64 MiB) covers at `max_hq`
+    ///   (max ~9.8 MiB VRAM while keeping full 640×640 quality for current/prev/next tracks).
+    /// - Caps total cached covers (thumbnails + HQ) at `max_total`.
+    pub fn evict_covers_for_vram_budget(&mut self, max_hq: usize, max_total: usize) {
+        const HQ_SIDE_THRESHOLD: usize = 256;
+        // 1. Cap HQ (>256px) textures separately so 640×640 covers never exhaust Mali-400 VRAM.
+        let mut hq_entries: Vec<(String, u64)> = self
+            .live_covers
+            .iter()
+            .filter(|(_, h)| {
+                let [w, hh] = h.resolution();
+                w.max(hh) > HQ_SIDE_THRESHOLD
+            })
+            .map(|(k, _)| (k.clone(), self.cover_last_used.get(k).copied().unwrap_or(0)))
+            .collect();
+        if hq_entries.len() > max_hq {
+            hq_entries.sort_unstable_by_key(|(_, tick)| *tick);
+            let to_remove = hq_entries.len().saturating_sub(max_hq);
+            for (url, _) in hq_entries.into_iter().take(to_remove) {
+                self.live_covers.remove(&url);
+                self.cover_last_used.remove(&url);
+                self.requested_covers.remove(&url);
+                self.requested_hq_covers.remove(&url);
+            }
+        }
+        // 2. Cap total cover entries (thumbnails + HQ).
+        if self.live_covers.len() <= max_total {
             return;
         }
         let mut entries: Vec<(String, u64)> = self
@@ -557,7 +589,7 @@ impl TvUiState {
             .map(|k| (k.clone(), self.cover_last_used.get(k).copied().unwrap_or(0)))
             .collect();
         entries.sort_unstable_by_key(|(_, tick)| *tick);
-        let to_remove = self.live_covers.len().saturating_sub(max_entries);
+        let to_remove = self.live_covers.len().saturating_sub(max_total);
         for (url, _) in entries.into_iter().take(to_remove) {
             self.live_covers.remove(&url);
             self.cover_last_used.remove(&url);

@@ -1740,8 +1740,10 @@ async fn load_or_fetch_cover(
     } else {
         FilterType::Triangle
     };
-    let (disk, img, colors) =
-        tokio::task::spawn_blocking(move || -> Option<(Vec<u8>, ColorImage, [[u8; 3]; 2])> {
+    let tmp_path = path.with_extension("rgba.tmp");
+    let final_path = path;
+    let (img, colors) =
+        tokio::task::spawn_blocking(move || -> Option<(ColorImage, [[u8; 3]; 2])> {
             let dyn_img = image::load_from_memory(&raw).ok()?;
             let resized = if dyn_img.width() > max_side || dyn_img.height() > max_side {
                 dyn_img.resize(max_side, max_side, filter)
@@ -1751,22 +1753,25 @@ async fn load_or_fetch_cover(
             let rgba = resized.to_rgba8();
             let (w, h) = rgba.dimensions();
             let pixels = rgba.into_raw();
+            // Atomic cover cache write directly from `pixels` without allocating a duplicate
+            // 1.64 MB `Vec<u8>` buffer (saves peak RAM on LG LJ615V).
+            if let Ok(mut f) = std::fs::File::create(&tmp_path) {
+                use std::io::Write;
+                if f.write_all(&w.to_le_bytes()).is_ok()
+                    && f.write_all(&h.to_le_bytes()).is_ok()
+                    && f.write_all(&pixels).is_ok()
+                {
+                    let _ = std::fs::rename(&tmp_path, &final_path);
+                } else {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+            }
             let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
             let colors = crate::platform::webos::tv_ui::extract_cover_gradient_colors(&img);
-            let mut disk = Vec::with_capacity(8 + pixels.len());
-            disk.extend_from_slice(&w.to_le_bytes());
-            disk.extend_from_slice(&h.to_le_bytes());
-            disk.extend_from_slice(&pixels);
-            Some((disk, img, colors))
+            Some((img, colors))
         })
         .await
         .ok()??;
-
-    // Atomic cover cache write: write `.rgba.tmp` then rename into place.
-    let tmp_path = path.with_extension("rgba.tmp");
-    if tokio::fs::write(&tmp_path, &disk).await.is_ok() {
-        let _ = tokio::fs::rename(&tmp_path, &path).await;
-    }
 
     Some((img, colors))
 }

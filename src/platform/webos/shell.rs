@@ -1308,8 +1308,11 @@ fn run_webos_inner(
                 let Some((url, img, colors)) = pending_cover_uploads.pop_front() else {
                     break;
                 };
-                if tv_ui.live_covers.len() >= 48 && !tv_ui.live_covers.contains_key(&url) {
-                    tv_ui.evict_lru_covers(47);
+                let is_hq_upload = img.resolution()[0].max(img.resolution()[1]) > 256;
+                if is_hq_upload {
+                    tv_ui.evict_covers_for_vram_budget(5, 47);
+                } else if tv_ui.live_covers.len() >= 48 && !tv_ui.live_covers.contains_key(&url) {
+                    tv_ui.evict_covers_for_vram_budget(6, 47);
                 }
                 cover_tex_seq = cover_tex_seq.wrapping_add(1);
                 let handle = egui_ctx.load_texture(

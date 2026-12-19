@@ -634,34 +634,52 @@ pub(super) fn render_player_sheet(
             .and_then(|n| n.image_url.as_deref())
             .and_then(|u| state.live_cover_colors.get(u).copied())
             .unwrap_or_else(|| fallback_cover_gradient_from_accent(track.accent_rgb));
+        const VIS_FRAME_INTERVAL: f32 = 1.0 / 30.0;
         let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.08);
-        let tap = super::audio::shared_audio_tap();
-        tap.window_into(&mut state.pcm_buf, 0);
         let playing = state.is_playing;
-        let pixels = state
-            .visualizer
-            .render_frame(dt, &state.pcm_buf, cover_colors, playing)
-            .to_vec();
-        let img =
-            egui::ColorImage::new([super::visualizer::VIS_W, super::visualizer::VIS_H], pixels);
-        let tex_id = match state.visualizer_tex.0.as_mut() {
-            Some(existing)
-                if existing.resolution()
-                    == [super::visualizer::VIS_W, super::visualizer::VIS_H] =>
-            {
-                existing.set_partial([0, 0], img, egui::TextureOptions::NEAREST);
-                existing.id()
+        let has_valid_tex = state.visualizer_tex.0.as_ref().is_some_and(|existing| {
+            existing.resolution() == [super::visualizer::VIS_W, super::visualizer::VIS_H]
+        });
+        state.visualizer_frame_accum = (state.visualizer_frame_accum + dt).min(0.12);
+        let should_upload =
+            !has_valid_tex || (playing && state.visualizer_frame_accum >= VIS_FRAME_INTERVAL);
+        let tex_id = if should_upload {
+            let step_dt = state.visualizer_frame_accum.clamp(0.001, 0.08);
+            state.visualizer_frame_accum = 0.0;
+            let tap = super::audio::shared_audio_tap();
+            tap.window_into(&mut state.pcm_buf, 0);
+            let pixels = state
+                .visualizer
+                .render_frame(step_dt, &state.pcm_buf, cover_colors, playing)
+                .to_vec();
+            let img =
+                egui::ColorImage::new([super::visualizer::VIS_W, super::visualizer::VIS_H], pixels);
+            match state.visualizer_tex.0.as_mut() {
+                Some(existing)
+                    if existing.resolution()
+                        == [super::visualizer::VIS_W, super::visualizer::VIS_H] =>
+                {
+                    existing.set_partial([0, 0], img, egui::TextureOptions::NEAREST);
+                    existing.id()
+                }
+                _ => {
+                    let handle = ui.ctx().load_texture(
+                        "webos_pixel_milkdrop",
+                        img,
+                        egui::TextureOptions::NEAREST,
+                    );
+                    let id = handle.id();
+                    state.visualizer_tex.0 = Some(handle);
+                    id
+                }
             }
-            _ => {
-                let handle = ui.ctx().load_texture(
-                    "webos_pixel_milkdrop",
-                    img,
-                    egui::TextureOptions::NEAREST,
-                );
-                let id = handle.id();
-                state.visualizer_tex.0 = Some(handle);
-                id
-            }
+        } else {
+            state
+                .visualizer_tex
+                .0
+                .as_ref()
+                .map(|h| h.id())
+                .unwrap_or_else(|| cover.id())
         };
         ui.painter().image(
             tex_id,
