@@ -96,17 +96,14 @@ pub(super) fn render_vinyl_player(
     painter.circle_filled(center, 6.0, Color32::from_rgb(0xD4, 0xD8, 0xE0));
     painter.circle_filled(center + Vec2::new(-1.5, -1.5), 2.2, Color32::WHITE);
 
-    // 7. Articulated brushed-aluminum tonearm tracking playback progress across the record.
-    let dur_ms = state
-        .live
-        .now_playing
-        .as_ref()
-        .map(|n| n.duration_ms)
-        .filter(|&d| d > 0)
-        .unwrap_or_else(|| track.duration_secs.saturating_mul(1000))
-        .max(1);
-    let pos_ms = state.current_playback_pos_ms().min(dur_ms);
-    let song_prog = (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+    if state.is_playing && state.player_open && !state.sleep_screen_blanked {
+        ui.ctx().request_repaint();
+    }
+
+    // 7. Articulated brushed-aluminum tonearm tracking 60 FPS crossfade-aligned progress.
+    let dur_ms = state.timeline.seekbar_duration_ms().max(1);
+    let pos_ms = state.timeline.seekbar_pos_ms().min(dur_ms);
+    let song_prog = state.timeline.visual_frac.clamp(0.0, 1.0);
     let pivot = Pos2::new(center.x + disc_r + 44.0, center.y - disc_r * 0.66);
     // Rest angle: straight down (+1.50 rad); outer groove: ~1.84 rad; inner groove: ~2.18 rad.
     let arm_t = ease_out_cubic(state.vinyl_tonearm_t.clamp(0.0, 1.0));

@@ -634,6 +634,8 @@ impl TvUiState {
                 if is_repeat {
                     return;
                 }
+                self.timeline.midpoint_hold = None;
+                self.timeline.in_crossfade_track_b = false;
                 self.current_track_idx = (self.current_track_idx + 1) % GRID_COUNT;
                 self.progress_secs = 0;
                 if self.is_live_active() {
@@ -648,6 +650,8 @@ impl TvUiState {
                 if is_repeat {
                     return;
                 }
+                self.timeline.midpoint_hold = None;
+                self.timeline.in_crossfade_track_b = false;
                 let pos_ms = self.current_playback_pos_ms();
                 if pos_ms > PREVIOUS_RESTART_MS {
                     self.progress_secs = 0;

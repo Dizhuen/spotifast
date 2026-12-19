@@ -640,9 +640,7 @@ impl TvUiState {
             return None;
         }
         let cur_idx = self
-            .live
-            .now_playing
-            .as_ref()
+            .display_now_playing()
             .and_then(|np| np.uri.as_deref())
             .and_then(|u| self.live.queue_tracks.iter().position(|t| t.uri == u))
             .unwrap_or_else(|| self.live.queue_index.min(total - 1));
@@ -844,6 +842,7 @@ impl TvUiState {
             self.seek_scrub_debounce_secs,
             cf,
             out_trim_ms,
+            self.repeat_mode == RepeatMode::Track,
         );
         if clear_scrub {
             self.seek_scrub_target_ms = None;
@@ -1254,7 +1253,7 @@ impl TvUiState {
         if self.track_trans_progress < 1.0 {
             self.track_trans_progress = (self.track_trans_progress + dt / 0.42).min(1.0);
         }
-        let active_uri_owned = self.live.now_playing.as_ref().and_then(|np| np.uri.clone());
+        let active_uri_owned = self.display_now_playing().and_then(|np| np.uri.clone());
         let up_next_candidate = if self.is_live_active() {
             self.up_next_live_ref().cloned()
         } else {

@@ -152,6 +152,12 @@ pub fn current_speaker_sample_rate() -> u32 {
         .load(Ordering::Relaxed)
         .max(8_000)
 }
+
+#[cfg(test)]
+pub(crate) fn set_test_speaker_frame(frame: u64, sample_rate: u32) {
+    ACTIVE_SPEAKER_SAMPLE_RATE.store(sample_rate.max(8_000), Ordering::Relaxed);
+    ACTIVE_SPEAKER_FRAME.store(frame, Ordering::Release);
+}
 use super::crossfade::{CaptureStep, CrossfadeEngine};
 
 /// Global lock-free sleep peak ceiling in fixed-point `0..=GAIN_SCALE` (`0` = disabled).

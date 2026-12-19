@@ -27,6 +27,8 @@ use crate::platform::webos::audio;
 use crate::platform::webos::visualizer;
 
 mod chrome;
+#[cfg(test)]
+mod crossfade_visual_100_tests;
 mod lyrics;
 mod navigation;
 mod overlays;

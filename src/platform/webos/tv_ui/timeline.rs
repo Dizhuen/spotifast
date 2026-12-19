@@ -122,7 +122,10 @@ pub(super) struct TimelineClock {
     /// Subtle luminous crossfade glow on the SeekBar (`0.0..=1.0`).
     pub(super) crossfade_glow: f32,
     /// True while Track B is in the second half (`0.5 -> 1.0`) of an active crossfade mix.
-    in_crossfade_track_b: bool,
+    pub(super) in_crossfade_track_b: bool,
+    /// Post-crossfade handoff grace timer (seconds): prevents backward hard-snaps right
+    /// after `in_crossfade_track_b` hands off to the PLL if engine `position_ms` lagged.
+    post_cf_grace_secs: f32,
     /// Monotonic crossfade generation observed on the last track transition.
     last_mix_generation: u64,
     /// Time elapsed since the last `engine_pos_ms` change (for accurate anchor extrapolation).
@@ -187,6 +190,7 @@ impl TimelineClock {
         let clamped = target_ms.min(dur);
         self.midpoint_hold = None;
         self.in_crossfade_track_b = false;
+        self.post_cf_grace_secs = 0.0;
         self.duration_ms = dur;
         if clamped < self.in_trim_ms {
             self.in_trim_ms = 0;
@@ -226,6 +230,7 @@ impl TimelineClock {
         scrub_debounce_secs: f32,
         cf: CrossfadeTelemetry,
         out_trim_ms: u32,
+        is_repeat_track: bool,
     ) -> bool {
         let dt_clock = dt.clamp(0.0, 10.0);
         let dt_vis = dt.clamp(0.0, 0.1);
@@ -251,11 +256,15 @@ impl TimelineClock {
         };
 
         // Detect track changes, including Repeat-One crossfade restarts on the same URI.
+        // Guard `mix_generation` with `is_repeat_track` so delayed Track B metadata during a
+        // normal Track A -> Track B crossfade never falsely resets Track A back to 0:00.
         let uri_changed = self.initialized && np_uri.is_some() && np_uri != self.uri.as_deref();
         let repeat_cf_restart = self.initialized
             && !uri_changed
             && cf.phase != CrossfadeUiPhase::Idle
-            && ((cf.mix_generation > 0 && cf.mix_generation != self.last_mix_generation)
+            && ((is_repeat_track
+                && cf.mix_generation > 0
+                && cf.mix_generation != self.last_mix_generation)
                 || (base_ms + 3_000.0 < self.engine_pos_ms
                     && self.display_pos_ms > f64::from(cf_eff_ms.max(1_000))));
 
@@ -386,8 +395,14 @@ impl TimelineClock {
             return false;
         }
 
-        // Track engine anchor updates cleanly.
-        let engine_updated = (base_ms - self.engine_pos_ms).abs() >= 0.5;
+        // Track engine anchor updates cleanly and detect genuine external/user seeks
+        // (discrete backward or large forward jump in engine `position_ms`).
+        let prev_engine_pos = self.engine_pos_ms;
+        let engine_updated = (base_ms - prev_engine_pos).abs() >= 0.5;
+        let expected_prev_engine =
+            prev_engine_pos + f64::from(self.anchor_age_secs + dt_clock) * 1_000.0;
+        let engine_seeked = engine_updated
+            && (base_ms + 1_800.0 < prev_engine_pos || base_ms > expected_prev_engine + 1_800.0);
         if engine_updated {
             self.engine_pos_ms = base_ms;
             self.anchor_age_secs = 0.0;
@@ -481,9 +496,15 @@ impl TimelineClock {
                 self.step_visual_accents(dt_vis, cf.phase);
                 return false;
             } else {
-                // Crossfade completed (or cancelled): seamlessly hand off to the 60 FPS PLL clock.
+                // Crossfade completed (or cancelled): seamlessly hand off to the 60 FPS PLL clock
+                // with a 2.5s grace window so slightly lagging engine `position_ms` converges via
+                // gentle 0.78x PLL pacing instead of snapping the SeekBar backward.
                 self.in_crossfade_track_b = false;
+                self.post_cf_grace_secs = 2.5;
             }
+        }
+        if self.post_cf_grace_secs > 0.0 {
+            self.post_cf_grace_secs = (self.post_cf_grace_secs - dt_clock).max(0.0);
         }
 
         // 4. Steady-state 60 FPS Phase-Locked Loop (PLL) playback clock.
@@ -496,7 +517,13 @@ impl TimelineClock {
             let predicted_ms = self.display_pos_ms + dt_ms;
             let err = expected_ms - predicted_ms;
 
-            if err.abs() >= 1_800.0 {
+            // Hard-snap on a genuine seek or large forward deficit. If display is merely ahead
+            // of a continuously advancing engine (e.g. post-crossfade delayed metadata or Smart
+            // Silence trim), NEVER snap backward — smoothly ease via PLL until locked.
+            let should_hard_snap = engine_seeked
+                || err >= 1_800.0
+                || (err <= -12_500.0 && self.post_cf_grace_secs <= 0.0);
+            if should_hard_snap {
                 // External seek or large jump: snap cleanly.
                 self.display_pos_ms = expected_ms;
                 if self.display_pos_ms < f64::from(self.in_trim_ms) {
@@ -513,7 +540,8 @@ impl TimelineClock {
                     let rate = 1.0 + ((err - 35.0) / 500.0).clamp(0.0, 0.35);
                     (dt_ms * rate).min(dt_ms + err)
                 } else if err < -35.0 {
-                    let rate = 1.0 + ((err + 35.0) / 600.0).clamp(-0.22, 0.0);
+                    let max_slowdown = if err < -1_500.0 { -0.28 } else { -0.22 };
+                    let rate = 1.0 + ((err + 35.0) / 600.0).clamp(max_slowdown, 0.0);
                     (dt_ms * rate).max((dt_ms + err).max(0.0))
                 } else {
                     dt_ms
@@ -767,7 +795,6 @@ impl DropletOutlineController {
 
         match self.phase {
             DropletPhase::Idle => {
-                self.fade_alpha = 1.0;
                 self.completion_pulse = 0.0;
                 self.slide_y_px *= (1.0 - dt * 14.0).max(0.0);
                 if self.slide_y_px.abs() < 0.05 {
@@ -786,10 +813,23 @@ impl DropletOutlineController {
                     && track_switched
                     && self.displayed.is_some();
 
-                // Keep displayed Up-Next fresh while Idle, EXCEPT when crossfade Preparing/Mixing
-                // arrives on the exact same frame `active_uri` pre-switched to Track B (preserve Track B!).
+                // Keep displayed Up-Next fresh while Idle, smoothly fading out if queue becomes empty
+                // instead of popping out in a single frame.
                 if !entering_cf_on_switch {
-                    self.displayed = up_next.clone();
+                    if up_next.is_some() {
+                        self.displayed = up_next.clone();
+                        self.fade_alpha = (self.fade_alpha + dt * 3.5).min(1.0);
+                    } else if self.displayed.is_some() {
+                        self.fade_alpha = (self.fade_alpha - dt * 4.5).max(0.0);
+                        if self.fade_alpha <= 0.01 {
+                            self.fade_alpha = 0.0;
+                            self.displayed = None;
+                        }
+                    } else {
+                        self.fade_alpha = 0.0;
+                    }
+                } else {
+                    self.fade_alpha = (self.fade_alpha + dt * 3.5).min(1.0);
                 }
 
                 if can_crossfade && cf.phase == CrossfadeUiPhase::Mixing && self.displayed.is_some()
@@ -827,7 +867,11 @@ impl DropletOutlineController {
             }
 
             DropletPhase::Arming => {
-                self.fade_alpha = 1.0;
+                if self.displayed.is_some() {
+                    self.fade_alpha = (self.fade_alpha + dt * 3.5).min(1.0);
+                } else {
+                    self.fade_alpha = 0.0;
+                }
                 self.completion_pulse = 0.0;
                 self.slide_y_px *= (1.0 - dt * 14.0).max(0.0);
 
@@ -878,7 +922,7 @@ impl DropletOutlineController {
             }
 
             DropletPhase::CrossfadeSweep => {
-                self.fade_alpha = 1.0;
+                self.fade_alpha = (self.fade_alpha + dt * 4.5).min(1.0);
                 self.hold_alpha = (self.hold_alpha + dt * 4.5).min(1.0);
                 self.slide_y_px *= (1.0 - dt * 12.0).max(0.0);
                 if self.slide_y_px.abs() < 0.05 {
@@ -903,11 +947,16 @@ impl DropletOutlineController {
                         }
                     }
                     CrossfadeUiPhase::Idle => {
-                        if self.ring_progress >= 0.90 {
-                            // Normal completion: speaker crossed the final frame between UI ticks.
+                        if self.ring_progress >= 0.50 {
+                            // Normal completion or Smart Silence early finish past midpoint:
+                            // close ring cleanly, fade out, and reveal next track without outline.
                             self.finish_crossfade_sweep(cf, false);
                         } else {
-                            // Crossfade was cancelled mid-way (user seek / skip / stop).
+                            // Crossfade was cancelled in first half (user seek / skip / stop):
+                            // immediately clear outline so no stale partial ring is drawn on another track.
+                            self.ring_progress = 0.0;
+                            self.ring_alpha = 0.0;
+                            self.completion_pulse = 0.0;
                             self.phase = DropletPhase::Idle;
                             self.displayed = up_next;
                         }
@@ -987,6 +1036,20 @@ impl DropletOutlineController {
             DropletPhase::PostRevealHold => {
                 const HOLD_SECS: f32 = 2.2;
                 const DECAY_SECS: f32 = 0.65;
+
+                // If a brand-new back-to-back crossfade starts mixing during calm hold,
+                // transition straight into CrossfadeSweep so its outline starts cleanly at t = 0.
+                if cf_ms > 0
+                    && !cf_already_completed
+                    && cf.phase == CrossfadeUiPhase::Mixing
+                    && self.displayed.is_some()
+                {
+                    self.phase = DropletPhase::CrossfadeSweep;
+                    self.ring_progress = cf.progress.clamp(0.0, 1.0);
+                    self.ring_alpha = 0.0;
+                    self.phase_timer = 0.0;
+                    return;
+                }
 
                 self.phase_timer += dt;
                 self.fade_alpha = 1.0;

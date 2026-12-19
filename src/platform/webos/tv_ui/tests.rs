@@ -881,6 +881,7 @@ fn droplet_12s_crossfade_exact_half_at_6s_and_complete_at_12s() {
         0.0,
         cf_idle,
         out_half,
+        false,
     );
     ctrl.step(
         1.0 / 60.0,
@@ -919,6 +920,7 @@ fn droplet_12s_crossfade_exact_half_at_6s_and_complete_at_12s() {
             0.0,
             cf_prep,
             out_half,
+            false,
         );
         ctrl.step(
             1.0 / 60.0,
@@ -975,7 +977,17 @@ fn droplet_12s_crossfade_exact_half_at_6s_and_complete_at_12s() {
             cushion_remaining_ms: 0,
             mix_generation: 1,
         };
-        clock.step(1.0 / 60.0, Some(&np), 0, dur_b, None, 0.0, cf_mix, out_half);
+        clock.step(
+            1.0 / 60.0,
+            Some(&np),
+            0,
+            dur_b,
+            None,
+            0.0,
+            cf_mix,
+            out_half,
+            false,
+        );
         ctrl.step(
             1.0 / 60.0,
             np.uri.as_deref(),
@@ -1204,6 +1216,7 @@ fn timeline_pause_never_jerks_backward_and_repeat_one_crossfade_holds_midpoint()
             0.0,
             cf_idle,
             out_half,
+            true,
         );
     }
     let pos_before_pause = clock.pos_ms();
@@ -1220,6 +1233,7 @@ fn timeline_pause_never_jerks_backward_and_repeat_one_crossfade_holds_midpoint()
         0.0,
         cf_idle,
         out_half,
+        true,
     );
     assert_eq!(clock.pos_ms(), pos_before_pause);
 
@@ -1236,6 +1250,7 @@ fn timeline_pause_never_jerks_backward_and_repeat_one_crossfade_holds_midpoint()
             0.0,
             cf_idle,
             out_half,
+            true,
         );
     }
     assert!(clock.visual_frac > 0.95);
@@ -1259,6 +1274,7 @@ fn timeline_pause_never_jerks_backward_and_repeat_one_crossfade_holds_midpoint()
         0.0,
         cf_mix_start,
         out_half,
+        true,
     );
     assert!(
         clock.midpoint_hold.is_some(),
