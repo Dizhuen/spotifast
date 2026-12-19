@@ -22,12 +22,52 @@ type LSCallOneReplyFn = unsafe extern "C" fn(
     ret_token: *mut u64,
     lserror: *mut c_void,
 ) -> bool;
+type LSErrorInitFn = unsafe extern "C" fn(lserror: *mut c_void) -> bool;
+type LSErrorFreeFn = unsafe extern "C" fn(lserror: *mut c_void);
+
+/// Properly aligned opaque storage for `libluna-service2`'s `LSError` struct.
+#[repr(C, align(8))]
+struct LsErrorBuf([u8; 256]);
+
+/// RAII wrapper ensuring every `LSError` passed into `libluna-service2` is
+/// initialized with `LSErrorInit` and released with `LSErrorFree` (preventing
+/// heap leaks on error messages and satisfying LS2 magic/alignment invariants).
+struct LsErrorGuard {
+    buf: LsErrorBuf,
+    free_fn: Option<LSErrorFreeFn>,
+}
+
+impl LsErrorGuard {
+    unsafe fn new(init_fn: Option<LSErrorInitFn>, free_fn: Option<LSErrorFreeFn>) -> Self {
+        let mut buf = LsErrorBuf([0u8; 256]);
+        if let Some(init) = init_fn {
+            let _ = unsafe { init(buf.0.as_mut_ptr().cast()) };
+        }
+        Self { buf, free_fn }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.buf.0.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for LsErrorGuard {
+    fn drop(&mut self) {
+        if let Some(free) = self.free_fn {
+            unsafe {
+                free(self.buf.0.as_mut_ptr().cast());
+            }
+        }
+    }
+}
 
 struct Ls2Handle {
     lib: *mut c_void,
     sh: *mut c_void,
     unregister: LSUnregisterFn,
     call_one_reply: LSCallOneReplyFn,
+    error_init: Option<LSErrorInitFn>,
+    error_free: Option<LSErrorFreeFn>,
 }
 
 unsafe impl Send for Ls2Handle {}
@@ -37,8 +77,8 @@ impl Drop for Ls2Handle {
     fn drop(&mut self) {
         unsafe {
             if !self.sh.is_null() {
-                let mut err = [0u8; 256];
-                let _ = (self.unregister)(self.sh, err.as_mut_ptr().cast());
+                let mut err = LsErrorGuard::new(self.error_init, self.error_free);
+                let _ = (self.unregister)(self.sh, err.as_mut_ptr());
             }
             if !self.lib.is_null() {
                 libc::dlclose(self.lib);
@@ -61,13 +101,33 @@ impl Ls2Handle {
                 libc::dlclose(lib);
                 return None;
             }
+            let error_init_sym = libc::dlsym(lib, c"LSErrorInit".as_ptr());
+            let error_free_sym = libc::dlsym(lib, c"LSErrorFree".as_ptr());
+
             let register: LSRegisterFn = std::mem::transmute(register_sym);
             let unregister: LSUnregisterFn = std::mem::transmute(unregister_sym);
             let call_one_reply: LSCallOneReplyFn = std::mem::transmute(call_sym);
+            let error_init: Option<LSErrorInitFn> = if error_init_sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, LSErrorInitFn>(
+                    error_init_sym,
+                ))
+            };
+            let error_free: Option<LSErrorFreeFn> = if error_free_sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, LSErrorFreeFn>(
+                    error_free_sym,
+                ))
+            };
 
             let mut sh: *mut c_void = std::ptr::null_mut();
-            let mut err = [0u8; 256];
-            if !register(APP_ID.as_ptr(), &mut sh, err.as_mut_ptr().cast()) || sh.is_null() {
+            let registered = {
+                let mut err = LsErrorGuard::new(error_init, error_free);
+                register(APP_ID.as_ptr(), &mut sh, err.as_mut_ptr()) && !sh.is_null()
+            };
+            if !registered {
                 libc::dlclose(lib);
                 return None;
             }
@@ -76,14 +136,16 @@ impl Ls2Handle {
                 sh,
                 unregister,
                 call_one_reply,
+                error_init,
+                error_free,
             })
         }
     }
 
     fn call(&self, uri: &CStr, payload: &CStr) {
         let mut token: u64 = 0;
-        let mut err = [0u8; 256];
         unsafe {
+            let mut err = LsErrorGuard::new(self.error_init, self.error_free);
             let _ = (self.call_one_reply)(
                 self.sh,
                 uri.as_ptr(),
@@ -91,7 +153,7 @@ impl Ls2Handle {
                 None,
                 std::ptr::null_mut(),
                 &mut token,
-                err.as_mut_ptr().cast(),
+                err.as_mut_ptr(),
             );
         }
     }
