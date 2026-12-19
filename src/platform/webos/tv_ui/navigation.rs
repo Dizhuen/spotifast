@@ -300,6 +300,7 @@ impl TvUiState {
             TrackMenuAction::OpenQueue,
             TrackMenuAction::GoToAlbum,
             TrackMenuAction::GoToArtist,
+            TrackMenuAction::PlayAsAmbient,
             TrackMenuAction::SleepTimer,
             TrackMenuAction::TrackRadio,
             TrackMenuAction::TrackInfo,
@@ -497,6 +498,27 @@ impl TvUiState {
                                     track_uri: track.uri,
                                     fallback_artist: track.artist,
                                 });
+                        }
+                    }
+                    TrackMenuAction::PlayAsAmbient => {
+                        if !track.uri.is_empty() {
+                            let already_saved =
+                                self.live.ambient_tracks.iter().any(|t| t.uri == track.uri);
+                            self.pending_live_commands
+                                .push(LiveCommand::PlayOrSaveAmbient {
+                                    uri: track.uri.clone(),
+                                    title: track.title.clone(),
+                                    artist: track.artist.clone(),
+                                });
+                            if already_saved {
+                                self.live.ambient_active_uri = Some(track.uri);
+                                self.show_toast(format!("Фоновый звук: {}", track.title));
+                            } else {
+                                self.live.ambient_downloading = Some(track.title.clone());
+                                self.show_toast(format!("Сохраняю фон: {}…", track.title));
+                            }
+                        } else {
+                            self.show_toast("Этот трек нельзя поставить фоном");
                         }
                     }
                     TrackMenuAction::SleepTimer => {
@@ -1099,15 +1121,55 @@ impl TvUiState {
         }
     }
 
+    fn cycle_ambient_selection(&mut self, forward: bool) {
+        let n = self.live.ambient_tracks.len();
+        if n == 0 {
+            self.show_toast("Откройте меню любого трека → «Играть фоном»");
+            return;
+        }
+        // Index 0 = Off (None), indices 1..=n = saved ambient tracks.
+        let total_slots = n + 1;
+        let cur_slot = self
+            .live
+            .ambient_active_uri
+            .as_deref()
+            .and_then(|u| self.live.ambient_tracks.iter().position(|t| t.uri == u))
+            .map_or(0, |i| i + 1);
+        let next_slot = if forward {
+            (cur_slot + 1) % total_slots
+        } else {
+            (cur_slot + total_slots - 1) % total_slots
+        };
+        let next_uri = if next_slot == 0 {
+            None
+        } else {
+            self.live
+                .ambient_tracks
+                .get(next_slot - 1)
+                .map(|t| t.uri.clone())
+        };
+        self.live.ambient_active_uri = next_uri.clone();
+        self.pending_live_commands
+            .push(LiveCommand::SelectAmbient { uri: next_uri });
+    }
+
     pub(super) fn handle_sleep_panel_action(&mut self, action: TvAction) -> bool {
         const TIMER_PRESETS: [u32; 6] = [0, 15, 30, 45, 60, 90];
+        let max_row = if self.live.ambient_active_uri.is_some() {
+            8
+        } else {
+            7
+        };
+        if self.sleep_focus_idx > max_row {
+            self.sleep_focus_idx = max_row;
+        }
         match action {
             TvAction::Up => {
                 self.sleep_focus_idx = self.sleep_focus_idx.saturating_sub(1);
                 true
             }
             TvAction::Down => {
-                if self.sleep_focus_idx < 5 {
+                if self.sleep_focus_idx < max_row {
                     self.sleep_focus_idx += 1;
                     true
                 } else {
@@ -1135,6 +1197,22 @@ impl TvUiState {
                     self.persist_and_sync_sleep();
                     true
                 }
+                6 => {
+                    self.cycle_ambient_selection(false);
+                    true
+                }
+                7 => {
+                    let cur = if self.live.ambient_volume_pct == 0 {
+                        crate::platform::webos::ambient::DEFAULT_AMBIENT_VOLUME_PCT
+                    } else {
+                        self.live.ambient_volume_pct
+                    };
+                    let next = cur.saturating_sub(5).max(5);
+                    self.live.ambient_volume_pct = next;
+                    self.pending_live_commands
+                        .push(LiveCommand::SetAmbientVolume(next));
+                    true
+                }
                 _ => false,
             },
             TvAction::Right => match self.sleep_focus_idx {
@@ -1156,6 +1234,22 @@ impl TvUiState {
                     self.sleep_settings.peak_limit_pct =
                         (self.sleep_settings.peak_limit_pct + 5).min(100);
                     self.persist_and_sync_sleep();
+                    true
+                }
+                6 => {
+                    self.cycle_ambient_selection(true);
+                    true
+                }
+                7 => {
+                    let cur = if self.live.ambient_volume_pct == 0 {
+                        crate::platform::webos::ambient::DEFAULT_AMBIENT_VOLUME_PCT
+                    } else {
+                        self.live.ambient_volume_pct
+                    };
+                    let next = (cur + 5).min(100);
+                    self.live.ambient_volume_pct = next;
+                    self.pending_live_commands
+                        .push(LiveCommand::SetAmbientVolume(next));
                     true
                 }
                 _ => true,
@@ -1194,10 +1288,49 @@ impl TvUiState {
                         self.sleep_settings.peak_limit_on = !self.sleep_settings.peak_limit_on;
                         self.persist_and_sync_sleep();
                     }
-                    _ => {
+                    5 => {
                         // Row 5: live 4-second preview of the configured peak ceiling
                         self.sleep_peak_preview_secs = 4.0;
                         self.sync_sleep_peak_limiter();
+                    }
+                    6 => {
+                        if self.live.ambient_active_uri.is_some() {
+                            self.live.ambient_active_uri = None;
+                            self.pending_live_commands
+                                .push(LiveCommand::SelectAmbient { uri: None });
+                        } else if let Some(first) = self.live.ambient_tracks.first() {
+                            let uri = first.uri.clone();
+                            self.live.ambient_active_uri = Some(uri.clone());
+                            self.pending_live_commands
+                                .push(LiveCommand::SelectAmbient { uri: Some(uri) });
+                        } else {
+                            self.show_toast("Откройте меню любого трека → «Играть фоном»");
+                        }
+                    }
+                    7 => {
+                        let cur = if self.live.ambient_volume_pct == 0 {
+                            crate::platform::webos::ambient::DEFAULT_AMBIENT_VOLUME_PCT
+                        } else {
+                            self.live.ambient_volume_pct
+                        };
+                        let next = match cur {
+                            0..=30 => 45,
+                            31..=55 => 65,
+                            56..=75 => 85,
+                            _ => 25,
+                        };
+                        self.live.ambient_volume_pct = next;
+                        self.pending_live_commands
+                            .push(LiveCommand::SetAmbientVolume(next));
+                    }
+                    _ => {
+                        if let Some(uri) = self.live.ambient_active_uri.take() {
+                            self.live.ambient_tracks.retain(|t| t.uri != uri);
+                            self.pending_live_commands
+                                .push(LiveCommand::DeleteAmbient(uri));
+                            self.sleep_focus_idx = 6;
+                            self.show_toast("Фоновый трек удалён");
+                        }
                     }
                 }
                 true

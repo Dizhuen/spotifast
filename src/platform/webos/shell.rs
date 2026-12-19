@@ -305,6 +305,10 @@ fn summarize_live_command(cmd: &LiveCommand) -> Option<String> {
         LiveCommand::SetAudioCacheQuotaMb(mb) => format!("SetAudioCacheQuotaMb({mb}MB)"),
         LiveCommand::SetLocalFilesFolder(dir) => format!("SetLocalFilesFolder({dir:?})"),
         LiveCommand::RescanLocalFiles => "RescanLocalFiles".to_string(),
+        LiveCommand::PlayOrSaveAmbient { title, .. } => format!("PlayOrSaveAmbient('{title}')"),
+        LiveCommand::SelectAmbient { uri } => format!("SelectAmbient({uri:?})"),
+        LiveCommand::SetAmbientVolume(pct) => format!("SetAmbientVolume({pct}%)"),
+        LiveCommand::DeleteAmbient(uri) => format!("DeleteAmbient({uri})"),
         LiveCommand::ClearSession => "ClearSession".to_string(),
     };
     Some(summary)

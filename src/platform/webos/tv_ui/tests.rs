@@ -1431,3 +1431,98 @@ fn queue_panel_edits_move_remove_and_clear_upcoming_tracks() {
         Some(LiveCommand::ClearUpcomingQueue)
     ));
 }
+
+#[test]
+fn ambient_context_menu_and_sleep_panel_controls_work() {
+    let mut st = TvUiState::default();
+    st.live.signed_in = true;
+    st.live.now_playing = Some(crate::platform::webos::live_bridge::LiveNowPlaying {
+        uri: Some("spotify:track:rain_tent_01".to_string()),
+        title: "Rain on a Tent".to_string(),
+        artist: "Nature Sounds".to_string(),
+        album: "Sleep Rain".to_string(),
+        duration_ms: 180_000,
+        position_ms: 5_000,
+        is_playing: true,
+        local_audio_active: true,
+        status_hint: None,
+        image_url: None,
+    });
+    st.open_player();
+    st.handle_action(TvAction::ContextMenu);
+    let menu = st.track_menu.as_ref().expect("track menu opened");
+    let amb_idx = menu
+        .items
+        .iter()
+        .position(|&a| a == TrackMenuAction::PlayAsAmbient)
+        .expect("PlayAsAmbient present in menu");
+    for _ in 0..amb_idx {
+        st.handle_action(TvAction::Down);
+    }
+    st.handle_action(TvAction::Select);
+    assert!(st.track_menu.is_none());
+    assert!(st.pending_live_commands.iter().any(|c| matches!(
+        c,
+        LiveCommand::PlayOrSaveAmbient { uri, .. } if uri == "spotify:track:rain_tent_01"
+    )));
+
+    // Simulate two saved ambient tracks in persistent library and test Sleep panel rows 6..=8.
+    st.pending_live_commands.clear();
+    st.live.ambient_downloading = None;
+    st.live.ambient_active_uri = None;
+    st.live.ambient_volume_pct = 45;
+    st.live.ambient_tracks = vec![
+        crate::platform::webos::ambient::AmbientTrackMeta {
+            id: "rain_tent_01".to_string(),
+            uri: "spotify:track:rain_tent_01".to_string(),
+            title: "Rain on a Tent".to_string(),
+            artist: "Nature Sounds".to_string(),
+            duration_ms: 180_000,
+            file_name: "rain_tent_01.amb".to_string(),
+            size_bytes: 5_000_000,
+        },
+        crate::platform::webos::ambient::AmbientTrackMeta {
+            id: "rain_car_02".to_string(),
+            uri: "spotify:track:rain_car_02".to_string(),
+            title: "Rain on Car Roof".to_string(),
+            artist: "Nature Sounds".to_string(),
+            duration_ms: 150_000,
+            file_name: "rain_car_02.amb".to_string(),
+            size_bytes: 4_200_000,
+        },
+    ];
+    st.sleep_open = true;
+    st.focus = TvFocusId::PlayerPanel;
+    st.sleep_focus_idx = 6;
+    st.handle_action(TvAction::Right);
+    assert_eq!(
+        st.live.ambient_active_uri.as_deref(),
+        Some("spotify:track:rain_tent_01")
+    );
+    st.handle_action(TvAction::Right);
+    assert_eq!(
+        st.live.ambient_active_uri.as_deref(),
+        Some("spotify:track:rain_car_02")
+    );
+    // Row 7: volume adjustment
+    st.handle_action(TvAction::Down);
+    assert_eq!(st.sleep_focus_idx, 7);
+    st.handle_action(TvAction::Right);
+    assert_eq!(st.live.ambient_volume_pct, 50);
+    assert!(
+        st.pending_live_commands
+            .iter()
+            .any(|c| matches!(c, LiveCommand::SetAmbientVolume(50)))
+    );
+    // Row 8: delete active ambient track
+    st.handle_action(TvAction::Down);
+    assert_eq!(st.sleep_focus_idx, 8);
+    st.handle_action(TvAction::Select);
+    assert!(st.live.ambient_active_uri.is_none());
+    assert_eq!(st.live.ambient_tracks.len(), 1);
+    assert!(
+        st.pending_live_commands.iter().any(
+            |c| matches!(c, LiveCommand::DeleteAmbient(u) if u == "spotify:track:rain_car_02")
+        )
+    );
+}

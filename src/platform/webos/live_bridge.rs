@@ -237,6 +237,10 @@ pub struct LiveCatalogSnapshot {
     pub update_status: Option<String>,
     pub audio_cache_bytes: u64,
     pub art_cache_bytes: u64,
+    pub ambient_tracks: Vec<super::ambient::AmbientTrackMeta>,
+    pub ambient_active_uri: Option<String>,
+    pub ambient_volume_pct: u8,
+    pub ambient_downloading: Option<String>,
     pub last_applied_command_seq: u64,
 }
 
@@ -368,6 +372,16 @@ pub enum LiveCommand {
     SetAudioCacheQuotaMb(u64),
     SetLocalFilesFolder(Option<String>),
     RescanLocalFiles,
+    PlayOrSaveAmbient {
+        uri: String,
+        title: String,
+        artist: String,
+    },
+    SelectAmbient {
+        uri: Option<String>,
+    },
+    SetAmbientVolume(u8),
+    DeleteAmbient(String),
     ClearSession,
 }
 
@@ -1356,7 +1370,13 @@ impl WebOsLiveBridge {
         auth: AuthTokenFetcher,
         on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
-        let snapshot = Arc::new(Mutex::new(LiveCatalogSnapshot::default()));
+        let mut init_snap = LiveCatalogSnapshot::default();
+        let amb_lib = super::ambient::AmbientLibrary::open_default();
+        super::ambient::set_volume_pct(amb_lib.volume_pct());
+        init_snap.ambient_tracks = amb_lib.tracks().to_vec();
+        init_snap.ambient_volume_pct = amb_lib.volume_pct();
+        init_snap.ambient_active_uri = super::ambient::active_uri();
+        let snapshot = Arc::new(Mutex::new(init_snap));
         let (cmd_tx, cmd_rx) = mpsc::channel::<LiveCommand>();
         let (cover_tx, cover_rx) = mpsc::channel::<(String, bool)>();
         let decoded_covers = Arc::new(Mutex::new(Vec::new()));
@@ -2736,6 +2756,7 @@ fn run_live_worker(
         );
         match cmd {
             LiveCommand::ClearSession => {
+                super::ambient::stop_playback();
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
@@ -5526,6 +5547,138 @@ fn run_live_worker(
                         &format!("[LOCAL] Rescanned {} local audio tracks", index.len()),
                     );
                 });
+            }
+            LiveCommand::PlayOrSaveAmbient { uri, title, artist } => {
+                let lib = super::ambient::AmbientLibrary::open_default();
+                if let Some(path) = lib.path_for_uri(&uri) {
+                    super::ambient::start_playback(uri.clone(), path);
+                    let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    g.ambient_tracks = lib.tracks().to_vec();
+                    g.ambient_active_uri = Some(uri);
+                    g.ambient_downloading = None;
+                    SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                    if let Some(cb) = on_change.as_ref() {
+                        cb();
+                    }
+                } else if let Some(session) =
+                    local_engine.as_ref().and_then(|e| e.session()).cloned()
+                {
+                    {
+                        let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        g.ambient_downloading = Some(title.clone());
+                        SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if let Some(cb) = on_change.as_ref() {
+                        cb();
+                    }
+                    let snap_bg = Arc::clone(&snapshot);
+                    let on_chg_bg = on_change.clone();
+                    rt.spawn(async move {
+                        log_server::push_log(
+                            "INFO",
+                            &format!("[AMBIENT] Capturing track '{title}' ({uri})..."),
+                        );
+                        match super::ambient::capture_spotify_track_to_ambient(
+                            session,
+                            uri.clone(),
+                            title.clone(),
+                            artist,
+                        )
+                        .await
+                        {
+                            Ok(meta) => {
+                                let lib2 = super::ambient::AmbientLibrary::open_default();
+                                if let Some(path) = lib2.path_for_uri(&meta.uri) {
+                                    super::ambient::start_playback(meta.uri.clone(), path);
+                                }
+                                log_server::push_log(
+                                    "INFO",
+                                    &format!(
+                                        "[AMBIENT] Saved '{}' ({} ms, {} KB) and started looping",
+                                        meta.title,
+                                        meta.duration_ms,
+                                        meta.size_bytes / 1024
+                                    ),
+                                );
+                                let mut g = snap_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                g.ambient_tracks = lib2.tracks().to_vec();
+                                g.ambient_active_uri = Some(meta.uri);
+                                g.ambient_downloading = None;
+                                SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                            }
+                            Err(e) => {
+                                log_server::push_log(
+                                    "WARN",
+                                    &format!("[AMBIENT] Capture failed for '{title}': {e}"),
+                                );
+                                let mut g = snap_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                g.ambient_downloading = None;
+                                SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                        if let Some(cb) = on_chg_bg.as_ref() {
+                            cb();
+                        }
+                    });
+                } else {
+                    log_server::push_log(
+                        "WARN",
+                        "[AMBIENT] Cannot capture track: Spotify playback session is not connected yet",
+                    );
+                }
+            }
+            LiveCommand::SelectAmbient { uri } => {
+                match uri {
+                    Some(u) => {
+                        let lib = super::ambient::AmbientLibrary::open_default();
+                        if let Some(path) = lib.path_for_uri(&u) {
+                            super::ambient::start_playback(u.clone(), path);
+                            let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                            g.ambient_tracks = lib.tracks().to_vec();
+                            g.ambient_active_uri = Some(u);
+                            SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                    None => {
+                        super::ambient::stop_playback();
+                        let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        g.ambient_active_uri = None;
+                        SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                if let Some(cb) = on_change.as_ref() {
+                    cb();
+                }
+            }
+            LiveCommand::SetAmbientVolume(pct) => {
+                let clamped = pct.clamp(5, 100);
+                let mut lib = super::ambient::AmbientLibrary::open_default();
+                lib.set_volume_pct(clamped);
+                super::ambient::set_volume_pct(clamped);
+                {
+                    let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    g.ambient_volume_pct = clamped;
+                    SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                }
+                if let Some(cb) = on_change.as_ref() {
+                    cb();
+                }
+            }
+            LiveCommand::DeleteAmbient(uri) => {
+                if super::ambient::active_uri().as_deref() == Some(uri.as_str()) {
+                    super::ambient::stop_playback();
+                }
+                let mut lib = super::ambient::AmbientLibrary::open_default();
+                let _ = lib.remove_by_uri(&uri);
+                {
+                    let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    g.ambient_tracks = lib.tracks().to_vec();
+                    g.ambient_active_uri = super::ambient::active_uri();
+                    SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
+                }
+                if let Some(cb) = on_change.as_ref() {
+                    cb();
+                }
             }
         }
         if is_mutating_cmd {
