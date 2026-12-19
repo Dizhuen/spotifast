@@ -8,6 +8,7 @@ pub mod crossfade;
 pub mod display;
 pub mod gles_renderer;
 pub mod input;
+pub mod karaoke;
 pub mod lifecycle;
 pub mod live_bridge;
 pub mod local_files;

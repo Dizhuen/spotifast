@@ -126,6 +126,7 @@ jobs:
           cargo test --locked --no-default-features --features webos --lib auth_session
           cargo test --locked --no-default-features --features webos --lib tv_auth
           cargo test --locked --no-default-features --features webos --lib tv_ui
+          cargo test --locked --no-default-features --features webos --lib karaoke
           cargo test --locked --no-default-features --features webos --test webos_auth_integration
 
       - name: Build webOS shell binary for host Mesa GLES 2.0 E2E
