@@ -517,30 +517,31 @@ wait "${PID2}" 2>/dev/null || true
 grep -q "wayland not available" "${WORK_DIR}/t2.logs.txt"
 echo "PASS [Test 2/3]: SDL_Init failure captured and served over HTTP!"
 
-echo "=== [Test 3/3] ARMv7 QEMU native SIGSEGV handler survival ==="
+echo "=== [Test 3/3] ARMv7 QEMU native SIGSEGV crash persistence & clean exit ==="
 HOME_3="${WORK_DIR}/home3"
 mkdir -p "${HOME_3}"
+set +e
 HOME="${HOME_3}" \
 MOCK_SDL_CRASH_IN_CONTEXT=1 \
 SPOTIFAST_LOG_PORT=18789 \
 SPOTIFAST_SDL2_PATH="${WORK_DIR}/libSDL2-mock.so" \
 SPOTIFAST_GLES_PATH="${WORK_DIR}/libGLESv2-mock.so" \
-qemu-arm -cpu cortex-a9 -L "${SYSROOT}" "${BINARY}" > "${WORK_DIR}/t3.stdout" 2> "${WORK_DIR}/t3.stderr" &
-PID3=$!
+timeout 10 qemu-arm -cpu cortex-a9 -L "${SYSROOT}" "${BINARY}" > "${WORK_DIR}/t3.stdout" 2> "${WORK_DIR}/t3.stderr"
+T3_RC=$?
+set -e
 
-if ! wait_for_http 18789 /logs.txt "${WORK_DIR}/t3.logs.txt" "${PID3}"; then
-  echo "FAIL [Test 3]: HTTP log server did not respond after SIGSEGV on :18789" >&2
+if [ "${T3_RC}" -eq 124 ]; then
+  echo "FAIL [Test 3]: Process hung after SIGSEGV instead of exiting cleanly!" >&2
   cat "${WORK_DIR}/t3.stderr" >&2 || true
-  kill -9 "${PID3}" 2>/dev/null || true
   exit 1
 fi
-sleep 0.5
-curl -fsS http://127.0.0.1:18789/logs.txt -o "${WORK_DIR}/t3.logs.txt"
-kill -9 "${PID3}" 2>/dev/null || true
-wait "${PID3}" 2>/dev/null || true
+if [ "${T3_RC}" -eq 0 ]; then
+  echo "FAIL [Test 3]: Expected non-zero exit after SIGSEGV, got 0" >&2
+  exit 1
+fi
 
-grep -q "FATAL SIGNAL SIGSEGV (11)" "${WORK_DIR}/t3.logs.txt"
-grep -q "5:sdl_gl_create_context" "${WORK_DIR}/t3.logs.txt"
-echo "PASS [Test 3/3]: Native ARMv7 SIGSEGV caught at exact checkpoint 5:sdl_gl_create_context while HTTP server stayed alive!"
+grep -q "Caught POSIX signal=11 checkpoint=5" "${WORK_DIR}/t3.stderr"
+grep -q "Caught POSIX signal=11 checkpoint=5" "${HOME_3}/spotifast-last.log"
+echo "PASS [Test 3/3]: Native ARMv7 SIGSEGV recorded at checkpoint=5 to stderr & spotifast-last.log and exited cleanly (rc=${T3_RC})!"
 
 echo "=== ALL 3 ARMv7 QEMU + MALI-400 MP GLES 2.0 RUNTIME TESTS PASSED ==="
