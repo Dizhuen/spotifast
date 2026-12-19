@@ -584,8 +584,8 @@ impl KaraokeProcessor {
         inverse: bool,
     ) {
         // Base-4 digit reversal permutation.
-        for i in 0..FFT_N {
-            let j = digit_rev[i] as usize;
+        for (i, &rev) in digit_rev.iter().enumerate() {
+            let j = rev as usize;
             if i < j {
                 re.swap(i, j);
                 im.swap(i, j);
