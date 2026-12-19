@@ -465,6 +465,13 @@ impl TimelineClock {
             }
         }
 
+        // On an immediate init or track switch snap, hold the freshly snapped anchor on this
+        // frame without integrating the previous track's elapsed `dt` onto the new track.
+        if snapped_on_switch {
+            self.step_visual_accents(dt_vis, cf.phase);
+            return false;
+        }
+
         // 4. Steady-state 60 FPS Phase-Locked Loop (PLL) playback clock.
         if is_playing {
             let expected_ms = (self.engine_pos_ms + f64::from(self.anchor_age_secs) * 1_000.0)
@@ -680,10 +687,10 @@ impl DropletOutlineController {
 
         let track_switched = active_uri.is_some() && self.last_active_uri.as_deref() != active_uri;
         let had_prev_active = self.last_active_uri.is_some();
-        if let Some(u) = active_uri {
-            if self.last_active_uri.as_deref() != Some(u) {
-                self.last_active_uri = Some(u.to_owned());
-            }
+        if let Some(u) = active_uri
+            && self.last_active_uri.as_deref() != Some(u)
+        {
+            self.last_active_uri = Some(u.to_owned());
         }
 
         // First-frame / idle initialization.
@@ -1193,7 +1200,6 @@ fn paint_pill_progress_outline(
         }
 
         let mut mesh = Mesh::default();
-        mesh.texture_id = TextureId::default();
         mesh.vertices.reserve(n * 4);
         mesh.indices.reserve((n - 1) * 18);
 
