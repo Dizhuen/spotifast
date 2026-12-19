@@ -52,7 +52,7 @@ const LIKED_PAGE_PACING: Duration = Duration::from_millis(1400);
 const CONNECT_MAX_URIS: usize = 100;
 const MAX_PLAYLIST_TRACKS_PAGINATED: usize = 200;
 const COVER_MAX_SIDE: u32 = 128;
-const COVER_HQ_MAX_SIDE: u32 = 256;
+const COVER_HQ_MAX_SIDE: u32 = 640;
 
 /// Kind of catalog card displayed on Home / Library / Sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1655,7 +1655,7 @@ fn cover_cache_path(covers_dir: &Path, url: &str, high_res: bool) -> PathBuf {
         let _ = write!(hex, "{b:02x}");
     }
     if high_res {
-        covers_dir.join(format!("{hex}_hq.rgba"))
+        covers_dir.join(format!("{hex}_hq640.rgba"))
     } else {
         covers_dir.join(format!("{hex}.rgba"))
     }
@@ -1688,23 +1688,55 @@ async fn load_or_fetch_cover(
         }
     }
 
-    let resp = http
-        .get(url)
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    // When fetching high-res cover art for the active track, upgrade Spotify 64px/300px CDN
+    // hashes (`ab67616d00004851` / `ab67616d00001e02`) to native 640x640 (`ab67616d0000b273`)
+    // with seamless fallback to the original URL if the CDN does not carry the 640px variant.
+    let upgraded_hq_url = if high_res {
+        if url.contains("i.scdn.co/image/ab67616d00001e02") {
+            Some(url.replacen("ab67616d00001e02", "ab67616d0000b273", 1))
+        } else if url.contains("i.scdn.co/image/ab67616d00004851") {
+            Some(url.replacen("ab67616d00004851", "ab67616d0000b273", 1))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut raw_bytes = None;
+    if let Some(ref hq_url) = upgraded_hq_url
+        && let Ok(resp) = http
+            .get(hq_url)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+        && resp.status().is_success()
+        && let Ok(bytes) = resp.bytes().await
+    {
+        raw_bytes = Some(bytes);
     }
-    let raw = resp.bytes().await.ok()?;
+    let raw = match raw_bytes {
+        Some(b) => b,
+        None => {
+            let resp = http
+                .get(url)
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.bytes().await.ok()?
+        }
+    };
     let max_side = if high_res {
         COVER_HQ_MAX_SIDE
     } else {
         COVER_MAX_SIDE
     };
     let filter = if high_res {
-        FilterType::CatmullRom
+        FilterType::Lanczos3
     } else {
         FilterType::Triangle
     };

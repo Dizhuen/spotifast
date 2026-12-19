@@ -1214,8 +1214,25 @@ impl TvUiState {
         }
         tick_fluid_focus(dt);
 
-        // Track-to-track transition animation trigger & progress (0.0 -> 1.0 over 0.42s).
-        if let Some(ref np) = self.live.now_playing {
+        // Single-source-of-truth 60 FPS speaker-locked timeline + Up-Next droplet & outline update.
+        let playing_now = self
+            .live
+            .now_playing
+            .as_ref()
+            .map(|np| np.is_playing)
+            .unwrap_or(self.is_playing);
+        let mut cf = self.speaker_clock.sample(dt, playing_now);
+        if self.is_live_active() {
+            cf.configured_ms = self.live.crossfade_ms;
+            if !cf.speaker_locked {
+                cf.duration_ms = self.live.crossfade_ms;
+            }
+        }
+        self.step_timeline(dt, cf);
+
+        // Track-to-track transition animation trigger & progress (0.0 -> 1.0 over 0.42s),
+        // driven by `display_now_playing()` so player & lyrics animate at the exact 50/50 midpoint.
+        if let Some(np) = self.display_now_playing().cloned() {
             let cur_uri = np.uri.as_deref();
             if cur_uri.is_some() && cur_uri != self.track_trans_last_uri.as_deref() {
                 if self.track_trans_last_uri.is_some() {
@@ -1237,22 +1254,6 @@ impl TvUiState {
         if self.track_trans_progress < 1.0 {
             self.track_trans_progress = (self.track_trans_progress + dt / 0.42).min(1.0);
         }
-
-        // Single-source-of-truth 60 FPS speaker-locked timeline + Up-Next droplet & outline update.
-        let playing_now = self
-            .live
-            .now_playing
-            .as_ref()
-            .map(|np| np.is_playing)
-            .unwrap_or(self.is_playing);
-        let mut cf = self.speaker_clock.sample(dt, playing_now);
-        if self.is_live_active() {
-            cf.configured_ms = self.live.crossfade_ms;
-            if !cf.speaker_locked {
-                cf.duration_ms = self.live.crossfade_ms;
-            }
-        }
-        self.step_timeline(dt, cf);
         let active_uri_owned = self.live.now_playing.as_ref().and_then(|np| np.uri.clone());
         let up_next_candidate = if self.is_live_active() {
             self.up_next_live_ref().cloned()

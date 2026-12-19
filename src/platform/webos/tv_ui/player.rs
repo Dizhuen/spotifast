@@ -842,6 +842,7 @@ pub(super) fn render_player_sheet(
             palette,
             state,
             track,
+            cover,
             player_tex,
             fs_rect,
             chrome_alpha,
@@ -862,7 +863,7 @@ pub(super) fn render_player_sheet(
                 Vec2::splat(cover_size * out_scale),
             );
             let prev_url = state.track_trans_prev_cover_url.clone();
-            let prev_tex = state.resolve_cover(prev_url.as_deref(), cover);
+            let prev_tex = state.resolve_cover_hq(prev_url.as_deref(), cover);
             paint_rounded_cover_alpha(ui.painter(), out_rect, prev_tex, 20.0, out_alpha);
 
             let in_scale = 0.94 + 0.06 * trans_t;

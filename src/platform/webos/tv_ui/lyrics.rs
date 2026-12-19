@@ -77,8 +77,11 @@ pub(super) fn lyrics_interpolated_pos_ms(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_lyrics_big_cover(
     ui: &mut egui::Ui,
+    state: &mut TvUiState,
+    fallback_cover: &TextureHandle,
     cover_tex: egui::TextureId,
     title: &str,
     subtitle: &str,
@@ -87,54 +90,148 @@ pub(super) fn render_lyrics_big_cover(
 ) {
     let side = column.width();
     let cover = Rect::from_min_size(column.min, Vec2::splat(side));
+    let cover_center = cover.center();
     let radius = 10.0;
-    ui.painter().rect_filled(
-        cover.translate(Vec2::new(0.0, 16.0)).expand(10.0),
-        CornerRadius::same((radius + 8.0) as u8),
-        Color32::from_black_alpha(44),
-    );
-    ui.painter().rect_filled(
-        cover.translate(Vec2::new(0.0, 10.0)).expand(3.0),
-        CornerRadius::same((radius + 2.0) as u8),
-        Color32::from_black_alpha(90),
-    );
-    paint_tv_cover(ui, cover, cover_tex, radius);
+    let trans_t = ease_out_cubic(state.track_trans_progress.clamp(0.0, 1.0));
+
+    if state.track_trans_progress < 0.999 {
+        let out_alpha = 1.0 - trans_t;
+        let out_scale = 1.0 - 0.06 * trans_t;
+        let out_rect = Rect::from_center_size(
+            cover_center + Vec2::new(-28.0 * trans_t, 0.0),
+            Vec2::splat(side * out_scale),
+        );
+        let prev_url = state.track_trans_prev_cover_url.clone();
+        let prev_tex = state.resolve_cover_hq(prev_url.as_deref(), fallback_cover);
+        paint_rounded_cover_alpha(ui.painter(), out_rect, prev_tex, radius, out_alpha);
+
+        let in_scale = 0.94 + 0.06 * trans_t;
+        let in_rect = Rect::from_center_size(
+            cover_center + Vec2::new(28.0 * (1.0 - trans_t), 0.0),
+            Vec2::splat(side * in_scale),
+        );
+        ui.painter().rect_filled(
+            in_rect.translate(Vec2::new(0.0, 16.0)).expand(10.0),
+            CornerRadius::same((radius + 8.0) as u8),
+            Color32::from_black_alpha((44.0 * trans_t) as u8),
+        );
+        ui.painter().rect_filled(
+            in_rect.translate(Vec2::new(0.0, 10.0)).expand(3.0),
+            CornerRadius::same((radius + 2.0) as u8),
+            Color32::from_black_alpha((90.0 * trans_t) as u8),
+        );
+        paint_rounded_cover_alpha(ui.painter(), in_rect, cover_tex, radius, trans_t);
+    } else {
+        ui.painter().rect_filled(
+            cover.translate(Vec2::new(0.0, 16.0)).expand(10.0),
+            CornerRadius::same((radius + 8.0) as u8),
+            Color32::from_black_alpha(44),
+        );
+        ui.painter().rect_filled(
+            cover.translate(Vec2::new(0.0, 10.0)).expand(3.0),
+            CornerRadius::same((radius + 2.0) as u8),
+            Color32::from_black_alpha(90),
+        );
+        paint_tv_cover(ui, cover, cover_tex, radius);
+    }
+
     let words = Rect::from_min_max(Pos2::new(column.left(), cover.bottom() + 18.0), column.max);
-    let mut text = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(words)
-            .layout(egui::Layout::top_down(align)),
-    );
-    text.spacing_mut().item_spacing.y = 4.0;
-    text.add(
-        egui::Label::new(
-            egui::RichText::new(title)
-                .font(theme::semibold(22.0))
-                .color(Color32::WHITE),
-        )
-        .truncate(),
-    );
-    text.add(
-        egui::Label::new(
-            egui::RichText::new(subtitle)
-                .font(theme::regular(14.0))
-                .color(Color32::from_gray(225)),
-        )
-        .truncate(),
-    );
+    if state.track_trans_progress < 0.999 {
+        let out_a = 1.0 - trans_t;
+        if !state.track_trans_prev_title.is_empty() && out_a > 0.02 {
+            let out_words = words.translate(Vec2::new(-18.0 * trans_t, 0.0));
+            let mut out_text = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(out_words)
+                    .layout(egui::Layout::top_down(align)),
+            );
+            out_text.multiply_opacity(out_a);
+            out_text.spacing_mut().item_spacing.y = 4.0;
+            out_text.add(
+                egui::Label::new(
+                    egui::RichText::new(&state.track_trans_prev_title)
+                        .font(theme::semibold(22.0))
+                        .color(Color32::WHITE),
+                )
+                .truncate(),
+            );
+            let prev_artist = state
+                .track_trans_prev_sub
+                .split(" · ")
+                .next()
+                .unwrap_or(&state.track_trans_prev_sub);
+            out_text.add(
+                egui::Label::new(
+                    egui::RichText::new(prev_artist)
+                        .font(theme::regular(14.0))
+                        .color(Color32::from_gray(225)),
+                )
+                .truncate(),
+            );
+        }
+        let in_words = words.translate(Vec2::new(18.0 * (1.0 - trans_t), 0.0));
+        let mut text = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(in_words)
+                .layout(egui::Layout::top_down(align)),
+        );
+        text.multiply_opacity(trans_t);
+        text.spacing_mut().item_spacing.y = 4.0;
+        text.add(
+            egui::Label::new(
+                egui::RichText::new(title)
+                    .font(theme::semibold(22.0))
+                    .color(Color32::WHITE),
+            )
+            .truncate(),
+        );
+        text.add(
+            egui::Label::new(
+                egui::RichText::new(subtitle)
+                    .font(theme::regular(14.0))
+                    .color(Color32::from_gray(225)),
+            )
+            .truncate(),
+        );
+    } else {
+        let mut text = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(words)
+                .layout(egui::Layout::top_down(align)),
+        );
+        text.spacing_mut().item_spacing.y = 4.0;
+        text.add(
+            egui::Label::new(
+                egui::RichText::new(title)
+                    .font(theme::semibold(22.0))
+                    .color(Color32::WHITE),
+            )
+            .truncate(),
+        );
+        text.add(
+            egui::Label::new(
+                egui::RichText::new(subtitle)
+                    .font(theme::regular(14.0))
+                    .color(Color32::from_gray(225)),
+            )
+            .truncate(),
+        );
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_fullscreen_spotifast_lyrics(
     ui: &mut egui::Ui,
     palette: &Palette,
     state: &mut TvUiState,
     track: TvTrackItem,
+    fallback_cover: &TextureHandle,
     cover_tex: egui::TextureId,
     rect: Rect,
     chrome_alpha: f32,
 ) {
     let (track_key, title, artist, dur_ms, is_playing, reported_ms) =
-        if let Some(ref np) = state.live.now_playing {
+        if let Some(np) = state.display_now_playing() {
             (
                 np.uri
                     .clone()
@@ -284,7 +381,16 @@ pub(super) fn render_fullscreen_spotifast_lyrics(
             .min(below.width() * 0.5)
             .clamp(200.0, 560.0);
         let column = Rect::from_center_size(below.center(), Vec2::new(side, side + 90.0));
-        render_lyrics_big_cover(ui, cover_tex, &title, &artist, column, egui::Align::Center);
+        render_lyrics_big_cover(
+            ui,
+            state,
+            fallback_cover,
+            cover_tex,
+            &title,
+            &artist,
+            column,
+            egui::Align::Center,
+        );
         let (heading, detail) = if state.live.lyrics.loading {
             ("Загрузка…".to_string(), String::new())
         } else if state.live.lyrics.instrumental {
@@ -364,13 +470,32 @@ pub(super) fn render_fullscreen_spotifast_lyrics(
         Pos2::new(left, below.center().y - (side + 90.0) / 2.0),
         Vec2::new(side, side + 90.0),
     );
-    render_lyrics_big_cover(ui, cover_tex, &title, &artist, column, egui::Align::Min);
+    render_lyrics_big_cover(
+        ui,
+        state,
+        fallback_cover,
+        cover_tex,
+        &title,
+        &artist,
+        column,
+        egui::Align::Min,
+    );
 
+    let lyrics_trans_t = ease_out_cubic(state.track_trans_progress.clamp(0.0, 1.0));
+    let lyrics_dx = if state.track_trans_progress < 0.999 {
+        18.0 * (1.0 - lyrics_trans_t)
+    } else {
+        0.0
+    };
     let lyrics_rect = Rect::from_min_max(
         Pos2::new(column.right() + gap, below.top()),
         Pos2::new(below.right(), below.bottom()),
-    );
-    let content = ui.new_child(egui::UiBuilder::new().max_rect(lyrics_rect));
+    )
+    .translate(Vec2::new(lyrics_dx, 0.0));
+    let mut content = ui.new_child(egui::UiBuilder::new().max_rect(lyrics_rect));
+    if state.track_trans_progress < 0.999 {
+        content.multiply_opacity(lyrics_trans_t);
+    }
 
     let now_time = content.ctx().input(|i| i.time);
     let pos_ms =
