@@ -1362,7 +1362,9 @@ impl TvUiState {
     /// During the first half of a crossfade (`midpoint_hold`), holds the outgoing Track 1
     /// so cover/title/backdrop switch at the exact 50/50 transition midpoint.
     #[must_use]
-    pub(super) fn display_now_playing(&self) -> Option<&LiveNowPlaying> {
+    pub(super) fn display_now_playing(
+        &self,
+    ) -> Option<&crate::platform::webos::live_bridge::LiveNowPlaying> {
         if let Some(ref hold) = self.timeline.midpoint_hold
             && let Some(ref out_np) = hold.outgoing_np
         {
