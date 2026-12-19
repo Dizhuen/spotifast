@@ -203,7 +203,7 @@ pub(super) fn render_vinyl_player(
         },
     );
 
-    let (raw_title, artist_str, album_str) = if let Some(ref np) = state.live.now_playing {
+    let (raw_title, artist_str, album_str) = if let Some(np) = state.display_now_playing() {
         (np.title.as_str(), np.artist.as_str(), np.album.as_str())
     } else {
         (track.title, track.artist, track.album)

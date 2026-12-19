@@ -82,6 +82,8 @@ pub(super) struct CrossfadeMidpointHold {
     pub(super) half_cf_ms: u32,
     /// Elapsed wall-clock time spent inside `Mixing` (fallback only when `!speaker_locked`).
     pub(super) mix_elapsed_secs: f32,
+    /// Snapshot of outgoing Track 1 metadata held on the player screen until the exact 50/50 midpoint.
+    pub(super) outgoing_np: Option<LiveNowPlaying>,
 }
 
 /// Single-source-of-truth 60 FPS playback timeline engine.
@@ -105,6 +107,8 @@ pub(super) struct TimelineClock {
     pub(super) effective_duration_ms: u32,
     /// Active outgoing Track A hold during the first half of a crossfade.
     pub(super) midpoint_hold: Option<CrossfadeMidpointHold>,
+    /// Latest LiveNowPlaying seen before a track switch (used to populate `midpoint_hold.outgoing_np`).
+    last_np: Option<LiveNowPlaying>,
     /// Last confirmed engine position from `LiveNowPlaying.position_ms`.
     pub(super) engine_pos_ms: f64,
     /// Continuous 60 FPS playback position in raw track milliseconds.
@@ -258,6 +262,7 @@ impl TimelineClock {
         let mut snapped_on_switch = false;
 
         if !self.initialized {
+            self.last_np = np.cloned();
             self.uri = np_uri.map(str::to_owned);
             self.duration_ms = raw_dur_ms;
             self.in_trim_ms = 0;
@@ -307,6 +312,7 @@ impl TimelineClock {
                     },
                     half_cf_ms: (cf_eff_ms / 2).max(1),
                     mix_elapsed_secs: 0.0,
+                    outgoing_np: self.last_np.clone(),
                 });
                 self.display_pos_ms = base_ms;
                 self.in_crossfade_track_b = false;
@@ -334,7 +340,12 @@ impl TimelineClock {
                 snapped_on_switch = true;
             }
         } else {
-            // Same track: keep duration/trim synchronized cleanly.
+            // Same track: keep duration/trim and last_np snapshot synchronized cleanly.
+            if self.midpoint_hold.is_none()
+                && let Some(n) = np
+            {
+                self.last_np = Some(n.clone());
+            }
             self.duration_ms = raw_dur_ms;
             self.out_trim_ms = out_trim_ms.min(raw_dur_ms / 3);
             self.effective_duration_ms =
@@ -430,6 +441,9 @@ impl TimelineClock {
             }
 
             if completed_midpoint {
+                if let Some(n) = np {
+                    self.last_np = Some(n.clone());
+                }
                 // Exact 50/50 handoff: Track A reached 100% -> fades out; Track B starts cleanly at 0:00.
                 self.outgoing_frac = 1.0;
                 self.outgoing_alpha = 1.0;
@@ -766,24 +780,34 @@ impl DropletOutlineController {
                     self.ring_alpha = 0.0;
                 }
 
-                // Always keep displayed Up-Next fresh while Idle.
-                self.displayed = up_next.clone();
-
                 let can_crossfade = cf_ms > 0 && !cf_already_completed;
+                let entering_cf_on_switch = can_crossfade
+                    && cf.phase != CrossfadeUiPhase::Idle
+                    && track_switched
+                    && self.displayed.is_some();
+
+                // Keep displayed Up-Next fresh while Idle, EXCEPT when crossfade Preparing/Mixing
+                // arrives on the exact same frame `active_uri` pre-switched to Track B (preserve Track B!).
+                if !entering_cf_on_switch {
+                    self.displayed = up_next.clone();
+                }
+
                 if can_crossfade && cf.phase == CrossfadeUiPhase::Mixing && self.displayed.is_some()
                 {
-                    // Direct jump into Mixing (e.g. if UI woke up on the first mix frame).
+                    // Audible crossfade just started (t = 0.0, Track 1): glide droplet in right now!
                     self.phase = DropletPhase::CrossfadeSweep;
                     self.ring_progress = cf.progress.clamp(0.0, 1.0);
                     self.ring_alpha = 0.0;
-                    self.hold_alpha = self.hold_alpha.max(0.35);
+                    if self.hold_alpha < 0.05 {
+                        self.slide_y_px = 8.0;
+                    }
                     self.phase_timer = 0.0;
                 } else if can_crossfade
                     && cf.phase == CrossfadeUiPhase::Preparing
                     && self.displayed.is_some()
                 {
-                    // Crossfade is preparing (cushion draining): wake the droplet cleanly
-                    // with ring_progress = 0.0 so it is ready at the exact millisecond mix starts.
+                    // Crossfade is preparing (tail capture / cushion draining): silently lock Track B
+                    // WITHOUT waking `hold_alpha`, so the droplet stays hidden until crossfade starts!
                     self.phase = DropletPhase::Arming;
                     self.ring_progress = 0.0;
                     self.ring_alpha = 0.0;
@@ -806,11 +830,11 @@ impl DropletOutlineController {
                 self.fade_alpha = 1.0;
                 self.completion_pulse = 0.0;
                 self.slide_y_px *= (1.0 - dt * 14.0).max(0.0);
-                // Smoothly wake droplet visibility ahead of the crossfade.
-                self.hold_alpha = (self.hold_alpha + dt * 3.2).min(1.0);
 
                 if cf_ms > 0 {
-                    // Keep ring strictly at 0.0 until audible Mixing begins!
+                    // Stay hidden while idle during Preparing (tail capture & cushion drain):
+                    // droplet must only appear at the exact start of audible Mixing (`cf.progress == 0.0`).
+                    self.hold_alpha = (self.hold_alpha - dt * 2.4).max(0.0);
                     self.ring_progress = 0.0;
                     self.ring_alpha = 0.0;
 
@@ -819,7 +843,9 @@ impl DropletOutlineController {
                             self.phase = DropletPhase::CrossfadeSweep;
                             self.ring_progress = cf.progress.clamp(0.0, 1.0);
                             self.ring_alpha = 0.0;
-                            self.hold_alpha = 1.0;
+                            if self.hold_alpha < 0.05 {
+                                self.slide_y_px = 8.0;
+                            }
                             self.phase_timer = 0.0;
                         }
                         CrossfadeUiPhase::Preparing => {
@@ -836,7 +862,8 @@ impl DropletOutlineController {
                         _ => {}
                     }
                 } else {
-                    // Zero-crossfade 3-second countdown.
+                    // Zero-crossfade 3-second countdown: wake droplet smoothly for the 3s sweep.
+                    self.hold_alpha = (self.hold_alpha + dt * 3.2).min(1.0);
                     if !is_playing {
                         // Pause holds countdown in place cleanly.
                     } else if rem_ms > 3_500 || self.displayed.is_none() {
@@ -852,9 +879,12 @@ impl DropletOutlineController {
 
             DropletPhase::CrossfadeSweep => {
                 self.fade_alpha = 1.0;
-                self.slide_y_px = 0.0;
-                self.hold_alpha = 1.0;
-                self.ring_alpha = (self.ring_alpha + dt * 4.5).min(1.0);
+                self.hold_alpha = (self.hold_alpha + dt * 4.5).min(1.0);
+                self.slide_y_px *= (1.0 - dt * 12.0).max(0.0);
+                if self.slide_y_px.abs() < 0.05 {
+                    self.slide_y_px = 0.0;
+                }
+                self.ring_alpha = (self.ring_alpha + dt * 6.0).min(1.0);
                 self.completion_pulse = 0.0;
 
                 match cf.phase {

@@ -630,9 +630,7 @@ pub(super) fn render_player_sheet(
     // return early, skipping backdrop gradient, album art, lyrics, seekbar, and transport bar.
     if state.visualizer_open {
         let cover_colors = state
-            .live
-            .now_playing
-            .as_ref()
+            .display_now_playing()
             .and_then(|n| n.image_url.as_deref())
             .and_then(|u| state.live_cover_colors.get(u).copied())
             .unwrap_or_else(|| fallback_cover_gradient_from_accent(track.accent_rgb));
@@ -723,9 +721,7 @@ pub(super) fn render_player_sheet(
     }
 
     let np_img = state
-        .live
-        .now_playing
-        .as_ref()
+        .display_now_playing()
         .and_then(|n| n.image_url.clone());
     let player_tex = state.resolve_cover_hq(np_img.as_deref(), cover);
     let target_colors = np_img
@@ -942,7 +938,7 @@ pub(super) fn render_player_sheet(
                 ui.ctx().request_repaint();
             }
 
-            let (p_title, p_sub, p_dur_secs, p_hint) = if let Some(ref np) = state.live.now_playing
+            let (p_title, p_sub, p_dur_secs, p_hint) = if let Some(np) = state.display_now_playing()
             {
                 let sub = if np.album.is_empty() {
                     np.artist.clone()
@@ -1213,7 +1209,7 @@ pub(super) fn render_player_sheet(
 
     // Row 2: Bottom Glassmorphic Options Bar (5 equal-height 42px pill buttons, 36px bottom margin).
     let is_liked_now = if state.is_live_active()
-        && let Some(ref np) = state.live.now_playing
+        && let Some(np) = state.display_now_playing()
         && let Some(ref uri) = np.uri
     {
         state.live.liked_uris.contains(uri)

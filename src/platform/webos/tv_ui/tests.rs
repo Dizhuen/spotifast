@@ -939,7 +939,24 @@ fn droplet_12s_crossfade_exact_half_at_6s_and_complete_at_12s() {
         );
     }
     assert_eq!(ctrl.phase, DropletPhase::Arming);
-    assert!(ctrl.hold_alpha >= 0.99);
+    assert_eq!(
+        ctrl.hold_alpha, 0.0,
+        "droplet must stay hidden during Preparing and only appear at exact crossfade start"
+    );
+    assert_eq!(
+        ctrl.displayed.as_ref().map(|t| t.uri.as_str()),
+        Some("spotify:track:bbbbbbbbbbbbbbbbbbbbbb"),
+        "droplet must stay locked to Track B during Preparing even after active_uri switches"
+    );
+    assert_eq!(
+        clock
+            .midpoint_hold
+            .as_ref()
+            .and_then(|h| h.outgoing_np.as_ref())
+            .and_then(|n| n.uri.as_deref()),
+        Some("spotify:track:aaaaaaaaaaaaaaaaaaaaaa"),
+        "player must keep displaying Track A until exact 50/50 crossfade midpoint"
+    );
 
     // 2. Audible 12s crossfade at 60 FPS (720 frames):
     //    - At t = 6.0s (frame 360): ring_progress == 0.500 (exact half!), Track A hits 100%, Track B starts at 0:00!
@@ -981,6 +998,15 @@ fn droplet_12s_crossfade_exact_half_at_6s_and_complete_at_12s() {
         }
         if frame == 360 {
             checked_midpoint = true;
+            assert!(
+                ctrl.hold_alpha >= 0.99,
+                "droplet must be fully visible during active crossfade"
+            );
+            assert_eq!(
+                ctrl.displayed.as_ref().map(|t| t.uri.as_str()),
+                Some("spotify:track:bbbbbbbbbbbbbbbbbbbbbb"),
+                "droplet must still show Track B through the midpoint"
+            );
             assert!(
                 (ctrl.ring_progress - 0.5).abs() < 0.002,
                 "at 6s midpoint of 12s crossfade, ring must be exact 0.500, got {}",

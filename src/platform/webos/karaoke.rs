@@ -192,25 +192,25 @@ impl KaraokeProcessor {
         for k in 0..FFT_BINS {
             let f = (k as f32) * bin_hz;
             // Psychoacoustic vocal sensitivity envelope:
-            //   < 155 Hz: 0.00 (100% kick, 808, bass guitar preserved)
-            //   155..250 Hz: smooth cosine ramp 0.00 -> 0.88 (chest vocal fundamental)
-            //   250..3600 Hz: 1.00 (core vocal fundamental + F1/F2/F3 formants)
-            //   3600..6500 Hz: smooth taper 1.00 -> 0.60 (sibilance/presence; spares cymbals)
-            //   6500..10200 Hz: smooth taper 0.60 -> 0.00 (preserves hi-hats & studio air)
-            //   > 10200 Hz: 0.00 (100% air & sparkle preserved)
-            let w = if f <= 155.0 {
+            //   < 145 Hz: 0.00 (100% kick, 808, bass guitar preserved)
+            //   145..220 Hz: smooth cosine ramp 0.00 -> 0.95 (low baritone chest vocal)
+            //   220..5000 Hz: 1.00 (full vocal fundamental + F1/F2/F3 formants + presence)
+            //   5000..8500 Hz: smooth taper 1.00 -> 0.70 (vocal sibilance; spares cymbal top)
+            //   8500..11500 Hz: smooth taper 0.70 -> 0.00 (preserves hi-hats & studio air)
+            //   > 11500 Hz: 0.00 (100% air & sparkle preserved)
+            let w = if f <= 145.0 {
                 0.0
-            } else if f < 250.0 {
-                let t = (f - 155.0) / (250.0 - 155.0);
-                0.88 * 0.5 * (1.0 - (PI * t).cos())
-            } else if f <= 3_600.0 {
+            } else if f < 220.0 {
+                let t = (f - 145.0) / (220.0 - 145.0);
+                0.95 * 0.5 * (1.0 - (PI * t).cos())
+            } else if f <= 5_000.0 {
                 1.0
-            } else if f < 6_500.0 {
-                let t = (f - 3_600.0) / (6_500.0 - 3_600.0);
-                1.0 - 0.40 * 0.5 * (1.0 - (PI * t).cos())
-            } else if f < 10_200.0 {
-                let t = (f - 6_500.0) / (10_200.0 - 6_500.0);
-                0.60 * 0.5 * (1.0 + (PI * t).cos())
+            } else if f < 8_500.0 {
+                let t = (f - 5_000.0) / (8_500.0 - 5_000.0);
+                1.0 - 0.30 * 0.5 * (1.0 - (PI * t).cos())
+            } else if f < 11_500.0 {
+                let t = (f - 8_500.0) / (11_500.0 - 8_500.0);
+                0.70 * 0.5 * (1.0 + (PI * t).cos())
             } else {
                 0.0
             };
@@ -404,26 +404,20 @@ impl KaraokeProcessor {
         if vocal_total_e > 1e-6 {
             self.stereo_width_env += (inst_width - self.stereo_width_env) * 0.012;
         }
-        // Mono guard: full depth on normal stereo tracks; gracefully scales back on pure mono
-        // tracks so the backing instrumentation does not vanish into silence.
-        let mono_guard = ((self.stereo_width_env - 0.015) / 0.105).clamp(0.58, 1.0);
+        // Mono guard: full 0.985 Mid cut on any stereo track; only eases slightly (down to 0.82)
+        // on truly pure-mono recordings so they don't collapse into total silence.
+        let mono_guard =
+            (0.82 + 0.18 * (self.stereo_width_env / 0.04).clamp(0.0, 1.0)).clamp(0.82, 1.0);
 
-        // Adaptive Center Vocal Activity Detector (VAD):
-        // Measures how much of the vocal formant band is coherent center tonal energy.
+        // Keep VAD envelope updated for diagnostics, without gating vocal suppression down on
+        // dense stereo mixes (subtracting orthogonal Mid `M` never harms stereo Side `S`!).
         let center_ratio = (vocal_center_e / vocal_total_e).clamp(0.0, 1.0);
-        let vad_target = ((center_ratio - 0.18) / 0.42).clamp(0.28, 1.0);
-        if vad_target > self.vad_env {
-            // Fast ~18 ms attack: catches the very start of every sung syllable.
-            self.vad_env += (vad_target - self.vad_env) * 0.32;
-        } else {
-            // Musical ~180 ms release: lets instrumental solos & breaks breathe at full richness.
-            self.vad_env += (vad_target - self.vad_env) * 0.04;
-        }
+        self.vad_env += (center_ratio - self.vad_env) * 0.15;
 
-        // 5. Second spectral pass: compute per-bin adaptive suppression mask and apply complex
-        //    center subtraction while preserving stereo phase, drums, bass, and studio air.
+        // 5. Second spectral pass: direct orthogonal Mid (`M = 0.5*(L+R)`) suppression in the
+        //    vocal band while preserving 100% of stereo Side (`S = 0.5*(L-R)`), sub-bass (<145 Hz),
+        //    studio air (>11.5 kHz), and broadband percussive snare transients.
         let frame_trans = self.transient_env;
-        let vad_scale = self.vad_env;
 
         for k in 0..FFT_BINS {
             let (l_re, l_im, r_re, r_im) = self.unpack_bin(k);
@@ -437,56 +431,41 @@ impl KaraokeProcessor {
             self.prev_mid_mag[k] = mm;
 
             let (out_l_re, out_l_im, out_r_re, out_r_im) = if fw <= 1e-5 {
-                // Sub-bass (< 155 Hz) and Air (> 10.2 kHz): 100% untouched bit-exact pass-through.
+                // Sub-bass (< 145 Hz) and Air (> 11.5 kHz): 100% untouched bit-exact pass-through.
                 self.mask_smooth[k] = 0.0;
                 (l_re, l_im, r_re, r_im)
             } else {
-                let pl = l_re * l_re + l_im * l_im;
-                let pr = r_re * r_re + r_im * r_im;
-                let cross = (l_re * r_re + l_im * r_im).max(0.0);
-                let center = (2.0 * cross) / (pl + pr + 1e-12);
-
-                // Sharp spatial focus: ignore anything clearly panned off-center (center <= 0.42),
-                // smoothly ramp to 1.0 for dead-center phase-coherent sources.
-                let t_sp = ((center - 0.42) / 0.58).clamp(0.0, 1.0);
-                let spatial_focus = t_sp * t_sp * (3.0 - 2.0 * t_sp);
-
                 // Local 7-bin frequency-neighbor average via O(1) prefix sum lookup.
                 let lo = k.saturating_sub(3);
                 let hi = (k + 4).min(FFT_BINS);
                 let local_avg = (self.prefix_mag[hi] - self.prefix_mag[lo]) / ((hi - lo) as f32);
 
-                // Tonality: > 0.55 for narrow vocal harmonic peaks; <= 0.50 for broadband snare/noise.
+                // Tonality: > 0.55 for narrow vocal harmonic peaks; <= 0.48 for broadband snare/noise.
                 let tonality = mm / (mm + local_avg + 1e-9);
                 // Instantaneous percussive spike above the sustained harmonic envelope.
                 let spike = (mm - prev_harm).max(0.0) / (mm + 1e-9);
 
-                // Protect broadband percussive transients (snare, clap, kick beater) without
-                // letting sustained tonal vocals slip through.
-                let flatness = (1.18 - tonality).clamp(0.0, 1.0);
+                // Surgical HPSS protection: ONLY protect broadband non-tonal impulsive drum hits
+                // (snare/clap), capped at 0.38 so sustained vocals are never spared.
+                let broadband = ((0.54 - tonality) / 0.22).clamp(0.0, 1.0);
                 let perc_protect =
-                    (spike * flatness * 1.65 + frame_trans * flatness * 0.85).clamp(0.0, 0.82);
+                    ((spike * 0.55 + frame_trans * 0.45) * broadband).clamp(0.0, 0.38);
 
-                // Tonal harmonics in the vocal band get priority even on narrower mixes.
-                let tonal_boost = if tonality > 0.54 { 1.0 } else { mono_guard };
-                let raw_alpha =
-                    (fw * spatial_focus * (1.0 - perc_protect) * vad_scale * tonal_boost * 0.96)
-                        .clamp(0.0, 0.96);
+                // Direct orthogonal Mid cut: `L - alpha*M = (1-alpha)*M + S`, `R - alpha*M = (1-alpha)*M - S`.
+                // Stereo instruments (`S`) remain 100% intact even at alpha = 0.985!
+                let raw_alpha = (fw * (1.0 - perc_protect) * mono_guard * 0.985).clamp(0.0, 0.985);
 
-                // Wiener-style asymmetric mask smoothing: fast attack (~7 ms), smooth release (~30 ms)
-                // to completely eliminate watery "musical noise" artifacts.
+                // Fast attack (~5 ms), smooth release (~25 ms) eliminates musical noise while
+                // catching every sung consonant cleanly.
                 let prev_m = self.mask_smooth[k];
-                let coeff = if raw_alpha > prev_m { 0.58 } else { 0.18 };
+                let coeff = if raw_alpha > prev_m { 0.72 } else { 0.22 };
                 let alpha = prev_m + (raw_alpha - prev_m) * coeff;
                 self.mask_smooth[k] = if alpha < 1e-6 { 0.0 } else { alpha };
 
-                // Exact complex center projection subtraction:
-                // removes the shared center component while preserving exact stereo image & phase.
                 let m_re = 0.5 * (l_re + r_re);
                 let m_im = 0.5 * (l_im + r_im);
-                let sub_scale = alpha * center;
-                let sub_re = m_re * sub_scale;
-                let sub_im = m_im * sub_scale;
+                let sub_re = m_re * alpha;
+                let sub_im = m_im * alpha;
                 (l_re - sub_re, l_im - sub_im, r_re - sub_re, r_im - sub_im)
             };
 
@@ -524,17 +503,16 @@ impl KaraokeProcessor {
         self.ola_l[FFT_N - HOP..].fill(0.0);
         self.ola_r[FFT_N - HOP..].fill(0.0);
 
-        // 8. Adaptive RMS loudness makeup gain (AGC, capped at +4.0 dB = 1.58x).
-        //    Prevents perceived volume drop when center vocals are removed.
+        // 8. Gentle RMS loudness makeup gain (AGC, capped at +2.2 dB = 1.29x).
+        //    Restores backing fullness without lifting residual vocal bleed back up.
         let wet_rms = (wet_energy / (2.0 * HOP as f32)).sqrt();
         self.dry_rms_env += (dry_rms - self.dry_rms_env) * 0.035;
         self.wet_rms_env += (wet_rms - self.wet_rms_env) * 0.035;
         self.prev_makeup_gain = self.makeup_gain;
         let target_gain = if self.dry_rms_env > 0.004 && self.wet_rms_env > 1e-5 {
-            // Recover ~70% of the RMS drop, capped safely at +4.0 dB (downstream LimiterF32 guards peaks).
             let ratio = self.dry_rms_env / self.wet_rms_env;
-            let blended = 1.0 + (ratio - 1.0) * 0.70;
-            blended.clamp(1.0, 1.58)
+            let blended = 1.0 + (ratio - 1.0) * 0.40;
+            blended.clamp(1.0, 1.29)
         } else {
             1.0
         };
@@ -779,8 +757,25 @@ mod tests {
         let proc_back_rms = rms_stereo(&backing_proc[start..]);
         let back_ratio = proc_back_rms / orig_back_rms;
         assert!(
-            back_ratio > 0.85 && back_ratio < 1.35,
+            back_ratio > 0.72 && back_ratio < 1.35,
             "backing track should remain full & unmuffled (ratio={back_ratio:.3})"
+        );
+
+        // Verify REAL mixed-stereo vocal suppression: correlate processed Mid with the exact
+        // center vocal waveform inside `mixed` (with simultaneous stereo guitars/synths & bass).
+        let mut orig_v_e = 0.0f32;
+        let mut proj_dot = 0.0f32;
+        for f in (frames / 2)..frames {
+            let v = vocal_only[f * 2];
+            let proc_m = 0.5 * (mixed[f * 2] + mixed[f * 2 + 1]);
+            orig_v_e += v * v;
+            proj_dot += proc_m * v;
+        }
+        let residual_gain = (proj_dot / orig_v_e.max(1e-12)).abs();
+        let mixed_vocal_att_db = 20.0 * residual_gain.max(1e-6).log10();
+        assert!(
+            mixed_vocal_att_db < -18.0,
+            "center vocal inside dense stereo mix must be suppressed by > 18 dB, got {mixed_vocal_att_db:.2} dB"
         );
 
         // Also test pure center vocal attenuation in a stereo context.

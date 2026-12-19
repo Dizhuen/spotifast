@@ -1358,6 +1358,19 @@ impl TvUiState {
         SAMPLE_TRACKS[self.current_track_idx % SAMPLE_TRACKS.len()]
     }
 
+    /// Returns the track metadata currently displayed on the player screen.
+    /// During the first half of a crossfade (`midpoint_hold`), holds the outgoing Track 1
+    /// so cover/title/backdrop switch at the exact 50/50 transition midpoint.
+    #[must_use]
+    pub(super) fn display_now_playing(&self) -> Option<&LiveNowPlaying> {
+        if let Some(ref hold) = self.timeline.midpoint_hold
+            && let Some(ref out_np) = hold.outgoing_np
+        {
+            return Some(out_np);
+        }
+        self.live.now_playing.as_ref()
+    }
+
     #[must_use]
     pub fn is_live_active(&self) -> bool {
         self.live.signed_in || self.auth_snapshot.is_signed_in()
