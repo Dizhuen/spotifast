@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use egui::epaint::{Mesh, Shape, TextureId, Vertex};
+use egui::epaint::{Mesh, Shape, Vertex};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use super::*;
@@ -368,6 +368,13 @@ impl TimelineClock {
             return clear_scrub;
         }
 
+        // On an immediate init or track switch snap, hold the freshly snapped anchor on this
+        // frame without integrating the previous track's elapsed `dt` onto the new track.
+        if snapped_on_switch {
+            self.step_visual_accents(dt_vis, cf.phase);
+            return false;
+        }
+
         // Track engine anchor updates cleanly.
         let engine_updated = (base_ms - self.engine_pos_ms).abs() >= 0.5;
         if engine_updated {
@@ -463,13 +470,6 @@ impl TimelineClock {
                 // Crossfade completed (or cancelled): seamlessly hand off to the 60 FPS PLL clock.
                 self.in_crossfade_track_b = false;
             }
-        }
-
-        // On an immediate init or track switch snap, hold the freshly snapped anchor on this
-        // frame without integrating the previous track's elapsed `dt` onto the new track.
-        if snapped_on_switch {
-            self.step_visual_accents(dt_vis, cf.phase);
-            return false;
         }
 
         // 4. Steady-state 60 FPS Phase-Locked Loop (PLL) playback clock.
