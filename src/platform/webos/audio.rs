@@ -204,37 +204,6 @@ pub fn sleep_fade_gain() -> f32 {
     (SLEEP_FADE_GAIN_FIXED.load(Ordering::Acquire) as f32 / GAIN_SCALE as f32).clamp(0.0, 1.0)
 }
 
-/// Active hardware output sample rate negotiated with SDL2 (default 48 kHz on LG webOS 3.5).
-static OUTPUT_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
-/// Tracks whether the main Spotify audio stream is currently paused/stopped.
-static MAIN_AUDIO_PAUSED: AtomicBool = AtomicBool::new(true);
-/// Lightweight handle to the currently open SDL2 device's pause callback so the
-/// ambient layer can keep SDL2 running when main music is paused (and pause it
-/// back to 0% CPU once both music and ambient stop).
-static ACTIVE_SDL_PAUSE: Mutex<Option<(u32, SdlPauseAudioDeviceFn)>> = Mutex::new(None);
-
-/// Returns the active SDL2 hardware output sample rate in Hz.
-#[inline]
-pub fn output_sample_rate() -> u32 {
-    OUTPUT_SAMPLE_RATE.load(Ordering::Acquire).max(8_000)
-}
-
-/// Notifies the SDL2 audio device when background ambient playback starts or stops.
-pub fn notify_ambient_playback_changed(ambient_playing: bool) {
-    let guard = ACTIVE_SDL_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((dev_id, pause_fn)) = *guard {
-        if ambient_playing {
-            unsafe {
-                pause_fn(dev_id, 0);
-            }
-        } else if MAIN_AUDIO_PAUSED.load(Ordering::Acquire) {
-            unsafe {
-                pause_fn(dev_id, 1);
-            }
-        }
-    }
-}
-
 /// Sets the smooth track transition fade-in duration in milliseconds (`0..=4000`).
 pub fn set_track_transition_fade_ms(ms: u32) {
     TRACK_TRANSITION_FADE_MS.store(ms.min(4_000), Ordering::Release);
@@ -1836,7 +1805,6 @@ pub unsafe fn fill_sdl_audio_stream(
     if (stream as usize).is_multiple_of(std::mem::align_of::<i16>()) {
         let out = unsafe { std::slice::from_raw_parts_mut(stream.cast::<i16>(), sample_count) };
         ring.drain_into_with_rt(out, rt);
-        super::ambient::mix_into_i16(out);
         if is_visualizer_active() {
             shared_audio_tap_ref().push_stereo_i16(out);
         }
@@ -1854,7 +1822,6 @@ pub unsafe fn fill_sdl_audio_stream(
         while remaining > 0 {
             let chunk_samples = remaining.min(aligned_buf.len());
             ring.drain_into_with_rt(&mut aligned_buf[..chunk_samples], rt);
-            super::ambient::mix_into_i16(&mut aligned_buf[..chunk_samples]);
             if is_visualizer_active() {
                 shared_audio_tap_ref().push_stereo_i16(&aligned_buf[..chunk_samples]);
             }
@@ -1934,12 +1901,6 @@ impl Drop for SdlAudioHandle {
     /// intentionally never called mid-process because `libSDL2` is shared with
     /// the active Wayland/GLES2 window on LG webOS 3.5.
     fn drop(&mut self) {
-        {
-            let mut g = ACTIVE_SDL_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
-            if g.map(|(id, _)| id) == Some(self.dev_id) {
-                *g = None;
-            }
-        }
         unsafe {
             (self.pause_fn)(self.dev_id, 1);
             (*self.ctx_ptr).shutting_down.store(true, Ordering::SeqCst);
@@ -2233,14 +2194,8 @@ impl WebOsAudioOutput {
                     }
                 };
 
-                OUTPUT_SAMPLE_RATE.store(negotiated.sample_rate, Ordering::Release);
-                {
-                    let mut g = ACTIVE_SDL_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
-                    *g = Some((dev_id, pause_fn));
-                }
-                // Keep device running if ambient rain is already active; otherwise start paused.
-                let start_paused = c_int::from(!super::ambient::is_playing());
-                pause_fn(dev_id, start_paused);
+                // Ensure the device starts paused (0% CPU until playback starts).
+                pause_fn(dev_id, 1);
 
                 return Ok(SdlAudioHandle {
                     lib,
@@ -2309,10 +2264,8 @@ impl WebOsAudioOutput {
                     self.resampler = Some(resampler);
                 }
                 let paused = self.is_paused();
-                MAIN_AUDIO_PAUSED.store(paused, Ordering::Release);
-                let sdl_paused = paused && !super::ambient::is_playing();
                 unsafe {
-                    (handle.pause_fn)(handle.dev_id, c_int::from(sdl_paused));
+                    (handle.pause_fn)(handle.dev_id, c_int::from(paused));
                 }
                 self.sdl = Some(handle);
                 self.last_error = None;
@@ -2418,14 +2371,12 @@ impl WebOsAudioOutput {
 
     /// Applies pause/resume to the SDL2 audio device and notifies backpressure waiters.
     pub fn set_paused(&self, paused: bool) {
-        MAIN_AUDIO_PAUSED.store(paused, Ordering::Release);
         let prev = self.paused.swap(paused, Ordering::AcqRel);
         if prev != paused
             && let Some(sdl) = &self.sdl
         {
-            let sdl_paused = paused && !super::ambient::is_playing();
             unsafe {
-                (sdl.pause_fn)(sdl.dev_id, c_int::from(sdl_paused));
+                (sdl.pause_fn)(sdl.dev_id, c_int::from(paused));
             }
         }
         self.backpressure.notify_all();
@@ -2586,13 +2537,11 @@ impl WebOsAudioOutput {
     pub fn stop_and_flush(&self) {
         self.rt.transport_fade.ramp_to(0.0, STOP_FADE_MS);
         self.wait_for_rt_fade_out_if_live();
-        MAIN_AUDIO_PAUSED.store(true, Ordering::Release);
         self.paused.store(true, Ordering::Release);
         self.stalled.store(false, Ordering::Release);
         if let Some(sdl) = &self.sdl {
-            let sdl_paused = !super::ambient::is_playing();
             unsafe {
-                (sdl.pause_fn)(sdl.dev_id, c_int::from(sdl_paused));
+                (sdl.pause_fn)(sdl.dev_id, 1);
             }
         }
         let _ = self.ring.request_flush();

@@ -305,10 +305,6 @@ fn summarize_live_command(cmd: &LiveCommand) -> Option<String> {
         LiveCommand::SetAudioCacheQuotaMb(mb) => format!("SetAudioCacheQuotaMb({mb}MB)"),
         LiveCommand::SetLocalFilesFolder(dir) => format!("SetLocalFilesFolder({dir:?})"),
         LiveCommand::RescanLocalFiles => "RescanLocalFiles".to_string(),
-        LiveCommand::PlayOrSaveAmbient { title, .. } => format!("PlayOrSaveAmbient('{title}')"),
-        LiveCommand::SelectAmbient { uri } => format!("SelectAmbient({uri:?})"),
-        LiveCommand::SetAmbientVolume(pct) => format!("SetAmbientVolume({pct}%)"),
-        LiveCommand::DeleteAmbient(uri) => format!("DeleteAmbient({uri})"),
         LiveCommand::ClearSession => "ClearSession".to_string(),
     };
     Some(summary)
@@ -632,7 +628,11 @@ fn run_webos_inner(
     let mut pacer = FramePacer::from_env(vsync_enabled);
     let mut telemetry = RuntimeTelemetry::new(pacer.target_fps(), vsync_enabled);
 
-    let lan_url = log_server::listen_url();
+    let lan_url = format!(
+        "http://{}:{}/",
+        log_server::detect_lan_ip(),
+        log_server::LOG_SERVER_PORT
+    );
     log_server::set_checkpoint(10);
     log_server::set_status("running");
 

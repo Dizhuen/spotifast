@@ -482,7 +482,7 @@ pub(super) fn render_sleep_mode_panel(
             let mins = (state.sleep_remaining_secs / 60.0).ceil() as u32;
             format!("Активен · осталось ~{mins} мин")
         } else {
-            "Активен · без ограничения (∞)".to_string()
+            "Активен · без таймера".to_string()
         }
     } else {
         "↑↓ выбор · ←→ значение · OK применить".to_string()
@@ -500,7 +500,7 @@ pub(super) fn render_sleep_mode_panel(
     );
 
     let timer_label = if state.sleep_settings.timer_minutes == 0 {
-        "Без таймера (∞)".to_string()
+        "Выкл".to_string()
     } else {
         format!("{} мин", state.sleep_settings.timer_minutes)
     };
@@ -509,9 +509,7 @@ pub(super) fn render_sleep_mode_panel(
     } else {
         "Выкл"
     };
-    let power_label = if state.sleep_settings.timer_minutes == 0 {
-        "Неприменимо (∞)"
-    } else if state.sleep_settings.power_off_tv {
+    let power_label = if state.sleep_settings.power_off_tv {
         "Вкл"
     } else {
         "Выкл"
@@ -531,52 +529,16 @@ pub(super) fn render_sleep_mode_panel(
     };
     let primary_title = if state.sleep_active {
         "Остановить режим сна"
-    } else if state.sleep_settings.timer_minutes == 0 {
-        "Включить режим сна (∞)"
     } else {
         "Включить режим сна"
     };
     let primary_val = if state.sleep_active {
-        if state.sleep_settings.timer_minutes == 0 {
-            "Активен (∞)"
-        } else {
-            "Активен"
-        }
+        "Активен"
     } else {
         "Старт"
     };
 
-    let ambient_val = if let Some(ref dl) = state.live.ambient_downloading {
-        format!("Загрузка: {}…", truncate_chars(dl, 20))
-    } else if let Some(ref active_uri) = state.live.ambient_active_uri {
-        if let Some((idx, tr)) = state
-            .live
-            .ambient_tracks
-            .iter()
-            .enumerate()
-            .find(|(_, t)| &t.uri == active_uri)
-        {
-            format!(
-                "{} ({}/{})",
-                truncate_chars(&tr.title, 22),
-                idx + 1,
-                state.live.ambient_tracks.len()
-            )
-        } else {
-            "Активен".to_string()
-        }
-    } else if state.live.ambient_tracks.is_empty() {
-        "Меню трека → Играть фоном".to_string()
-    } else {
-        format!("Выкл (сохранено: {})", state.live.ambient_tracks.len())
-    };
-    let amb_vol = if state.live.ambient_volume_pct == 0 {
-        crate::platform::webos::ambient::DEFAULT_AMBIENT_VOLUME_PCT
-    } else {
-        state.live.ambient_volume_pct
-    };
-
-    let mut rows: Vec<(&str, String)> = vec![
+    let rows: [(&str, String); 6] = [
         (primary_title, primary_val.to_string()),
         ("Таймер сна", timer_label),
         (
@@ -586,21 +548,13 @@ pub(super) fn render_sleep_mode_panel(
         ("Выключить телевизор по таймеру", power_label.to_string()),
         ("Ограничение пиковой громкости", peak_label),
         ("Прослушать пиковую громкость", preview_label),
-        ("Фоновый звук", ambient_val),
-        ("Громкость фона", format!("{amb_vol}%")),
     ];
-    if state.live.ambient_active_uri.is_some() {
-        rows.push(("Удалить текущий фоновый трек", "Нажмите OK".to_string()));
-    }
 
-    let row_gap = 5.0;
-    let count_f = rows.len() as f32;
-    let avail_h = (inner.height() - 38.0 - row_gap * (count_f - 1.0)).max(180.0);
-    let row_h = (avail_h / count_f).clamp(32.0, 44.0);
-    let top_y = inner.top() + 36.0;
+    let row_h = ((inner.height() - 46.0) / 6.0).clamp(38.0, 52.0);
+    let top_y = inner.top() + 38.0;
     for (idx, (label, val)) in rows.iter().enumerate() {
         let r = Rect::from_min_size(
-            Pos2::new(inner.left(), top_y + idx as f32 * (row_h + row_gap)),
+            Pos2::new(inner.left(), top_y + idx as f32 * (row_h + 6.0)),
             Vec2::new(inner.width(), row_h),
         );
         let is_sel = focused_panel && state.sleep_focus_idx == idx;
@@ -640,10 +594,7 @@ pub(super) fn render_sleep_mode_panel(
         );
         let val_color = if idx == 0 && is_sel && !state.sleep_active {
             Color32::from_rgb(0x0A, 0x14, 0x0E)
-        } else if (idx == 5 && state.sleep_peak_preview_secs > 0.0)
-            || (idx == 6 && state.live.ambient_active_uri.is_some())
-            || is_sel
-        {
+        } else if (idx == 5 && state.sleep_peak_preview_secs > 0.0) || is_sel {
             TV_FOCUS_GREEN
         } else {
             palette.secondary
@@ -1317,7 +1268,7 @@ pub(super) fn render_player_sheet(
             TvFocusId::PlayerSleep,
             Icon::Moon,
             "Сон",
-            state.sleep_open || state.sleep_active || state.live.ambient_active_uri.is_some(),
+            state.sleep_open || state.sleep_active,
         ),
         (TvFocusId::PlayerClose, Icon::ChevronDown, "Свернуть", false),
     ];

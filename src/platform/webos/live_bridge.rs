@@ -237,10 +237,6 @@ pub struct LiveCatalogSnapshot {
     pub update_status: Option<String>,
     pub audio_cache_bytes: u64,
     pub art_cache_bytes: u64,
-    pub ambient_tracks: Vec<super::ambient::AmbientTrackMeta>,
-    pub ambient_active_uri: Option<String>,
-    pub ambient_volume_pct: u8,
-    pub ambient_downloading: Option<String>,
     pub last_applied_command_seq: u64,
 }
 
@@ -372,16 +368,6 @@ pub enum LiveCommand {
     SetAudioCacheQuotaMb(u64),
     SetLocalFilesFolder(Option<String>),
     RescanLocalFiles,
-    PlayOrSaveAmbient {
-        uri: String,
-        title: String,
-        artist: String,
-    },
-    SelectAmbient {
-        uri: Option<String>,
-    },
-    SetAmbientVolume(u8),
-    DeleteAmbient(String),
     ClearSession,
 }
 
@@ -1226,40 +1212,9 @@ pub fn shuffle_tracks_vec(
     out
 }
 
-fn try_luna_call(uri: &str, payload: &str) -> bool {
-    for bin in ["luna-send", "luna-send-pub"] {
-        match std::process::Command::new(bin)
-            .args(["-n", "1", uri, payload])
-            .output()
-        {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let ok = out.status.success() && stdout.contains(r#""returnValue":true"#);
-                log_server::push_log(
-                    "INFO",
-                    &format!(
-                        "[SLEEP] {bin} {uri} {payload} -> ok={ok} resp={}",
-                        stdout.trim()
-                    ),
-                );
-                if ok {
-                    return true;
-                }
-            }
-            Err(e) => {
-                log_server::push_log("WARN", &format!("[SLEEP] {bin} {uri} failed: {e}"));
-            }
-        }
-    }
-    false
-}
-
-/// Multi-layer LG webOS 3.5 physical screen backlight control (non-blocking):
-/// 1. `luna-send` / `luna-send-pub` -> `com.webos.service.tvpower/power/turnOffScreen`
-///    with webOS 3.5 `{"standbyMode":"active"}` (and `{}` fallback).
-/// 2. webOS 3.5 `com.webos.service.settings/setSystemSettings` (`energySaving: "screen_off"`,
-///    `energySavingModified: "true"`) + webOS 4+ `settingsservice` fallback.
-/// 3. Local LG SSAP WebSocket (`ws://127.0.0.1:3000`, works on non-rooted TVs after one-time pairing).
+/// Best-effort LG webOS 3.5 screen power control via `luna-send` (non-blocking).
+/// Tries `tvpower/power/turnOffScreen` first and falls back to
+/// `settingsservice/setSystemSettings` (`energySaving: "screen_off"`), logging the result.
 pub fn webos_turn_screen(on: bool) {
     let _ = thread::Builder::new()
         .name("webos-luna-screen".to_string())
@@ -1269,34 +1224,41 @@ pub fn webos_turn_screen(on: bool) {
             } else {
                 "luna://com.webos.service.tvpower/power/turnOffScreen"
             };
-            if try_luna_call(primary_uri, r#"{"standbyMode":"active"}"#)
-                || try_luna_call(primary_uri, "{}")
-            {
-                return;
-            }
-            let energy_payload = if on {
-                r#"{"category":"picture","settings":{"energySaving":"off","energySavingModified":"true"}}"#
-            } else {
-                r#"{"category":"picture","settings":{"energySaving":"screen_off","energySavingModified":"true"}}"#
+            let primary_out = std::process::Command::new("luna-send")
+                .args(["-n", "1", primary_uri, "{}"])
+                .output();
+            let primary_ok = match &primary_out {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let ok = out.status.success() && stdout.contains(r#""returnValue":true"#);
+                    log_server::push_log(
+                        "INFO",
+                        &format!("[SLEEP] {primary_uri} -> ok={ok} resp={}", stdout.trim()),
+                    );
+                    ok
+                }
+                Err(e) => {
+                    log_server::push_log("WARN", &format!("[SLEEP] {primary_uri} failed: {e}"));
+                    false
+                }
             };
-            if try_luna_call(
-                "luna://com.webos.service.settings/setSystemSettings",
-                energy_payload,
-            ) || try_luna_call(
-                "luna://com.webos.settingsservice/setSystemSettings",
-                energy_payload,
-            ) {
-                return;
-            }
-            match super::power::ssap_turn_screen(on) {
-                Ok(resp) => log_server::push_log(
-                    "INFO",
-                    &format!("[SLEEP] SSAP turn_screen(on={on}) -> {resp}"),
-                ),
-                Err(e) => log_server::push_log(
-                    "WARN",
-                    &format!("[SLEEP] SSAP turn_screen(on={on}) failed: {e}"),
-                ),
+            if !on && !primary_ok {
+                let fallback_uri = "luna://com.webos.settingsservice/setSystemSettings";
+                let fallback_payload =
+                    r#"{"category":"picture","settings":{"energySaving":"screen_off"}}"#;
+                if let Ok(out) = std::process::Command::new("luna-send")
+                    .args(["-n", "1", fallback_uri, fallback_payload])
+                    .output()
+                {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    log_server::push_log(
+                        "INFO",
+                        &format!(
+                            "[SLEEP] fallback energySaving=screen_off -> {}",
+                            stdout.trim()
+                        ),
+                    );
+                }
             }
         });
 }
@@ -1341,20 +1303,6 @@ pub fn webos_power_off_tv() {
                     }
                     Err(e) => {
                         log_server::push_log("WARN", &format!("[SLEEP] {uri} failed: {e}"));
-                    }
-                }
-            }
-            if !powered_off {
-                match super::power::ssap_power_off_tv() {
-                    Ok(resp) => {
-                        log_server::push_log("INFO", &format!("[SLEEP] SSAP power_off -> {resp}"));
-                        powered_off = true;
-                    }
-                    Err(e) => {
-                        log_server::push_log(
-                            "WARN",
-                            &format!("[SLEEP] SSAP power_off failed: {e}"),
-                        );
                     }
                 }
             }
@@ -1408,13 +1356,7 @@ impl WebOsLiveBridge {
         auth: AuthTokenFetcher,
         on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
-        let mut init_snap = LiveCatalogSnapshot::default();
-        let amb_lib = super::ambient::AmbientLibrary::open_default();
-        super::ambient::set_volume_pct(amb_lib.volume_pct());
-        init_snap.ambient_tracks = amb_lib.tracks().to_vec();
-        init_snap.ambient_volume_pct = amb_lib.volume_pct();
-        init_snap.ambient_active_uri = super::ambient::active_uri();
-        let snapshot = Arc::new(Mutex::new(init_snap));
+        let snapshot = Arc::new(Mutex::new(LiveCatalogSnapshot::default()));
         let (cmd_tx, cmd_rx) = mpsc::channel::<LiveCommand>();
         let (cover_tx, cover_rx) = mpsc::channel::<(String, bool)>();
         let decoded_covers = Arc::new(Mutex::new(Vec::new()));
@@ -2794,7 +2736,6 @@ fn run_live_worker(
         );
         match cmd {
             LiveCommand::ClearSession => {
-                super::ambient::stop_playback();
                 super::audio::cancel_crossfade();
                 crossfade_capture_state = None;
                 crossfade_handoff_pending = None;
@@ -5585,138 +5526,6 @@ fn run_live_worker(
                         &format!("[LOCAL] Rescanned {} local audio tracks", index.len()),
                     );
                 });
-            }
-            LiveCommand::PlayOrSaveAmbient { uri, title, artist } => {
-                let lib = super::ambient::AmbientLibrary::open_default();
-                if let Some(path) = lib.path_for_uri(&uri) {
-                    super::ambient::start_playback(uri.clone(), path);
-                    let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                    g.ambient_tracks = lib.tracks().to_vec();
-                    g.ambient_active_uri = Some(uri);
-                    g.ambient_downloading = None;
-                    SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
-                    if let Some(cb) = on_change.as_ref() {
-                        cb();
-                    }
-                } else if let Some(session) =
-                    local_engine.as_ref().and_then(|e| e.session()).cloned()
-                {
-                    {
-                        let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                        g.ambient_downloading = Some(title.clone());
-                        SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
-                    }
-                    if let Some(cb) = on_change.as_ref() {
-                        cb();
-                    }
-                    let snap_bg = Arc::clone(&snapshot);
-                    let on_chg_bg = on_change.clone();
-                    rt.spawn(async move {
-                        log_server::push_log(
-                            "INFO",
-                            &format!("[AMBIENT] Capturing track '{title}' ({uri})..."),
-                        );
-                        match super::ambient::capture_spotify_track_to_ambient(
-                            session,
-                            uri.clone(),
-                            title.clone(),
-                            artist,
-                        )
-                        .await
-                        {
-                            Ok(meta) => {
-                                let lib2 = super::ambient::AmbientLibrary::open_default();
-                                if let Some(path) = lib2.path_for_uri(&meta.uri) {
-                                    super::ambient::start_playback(meta.uri.clone(), path);
-                                }
-                                log_server::push_log(
-                                    "INFO",
-                                    &format!(
-                                        "[AMBIENT] Saved '{}' ({} ms, {} KB) and started looping",
-                                        meta.title,
-                                        meta.duration_ms,
-                                        meta.size_bytes / 1024
-                                    ),
-                                );
-                                let mut g = snap_bg.lock().unwrap_or_else(|e| e.into_inner());
-                                g.ambient_tracks = lib2.tracks().to_vec();
-                                g.ambient_active_uri = Some(meta.uri);
-                                g.ambient_downloading = None;
-                                SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
-                            }
-                            Err(e) => {
-                                log_server::push_log(
-                                    "WARN",
-                                    &format!("[AMBIENT] Capture failed for '{title}': {e}"),
-                                );
-                                let mut g = snap_bg.lock().unwrap_or_else(|e| e.into_inner());
-                                g.ambient_downloading = None;
-                                SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
-                            }
-                        }
-                        if let Some(cb) = on_chg_bg.as_ref() {
-                            cb();
-                        }
-                    });
-                } else {
-                    log_server::push_log(
-                        "WARN",
-                        "[AMBIENT] Cannot capture track: Spotify playback session is not connected yet",
-                    );
-                }
-            }
-            LiveCommand::SelectAmbient { uri } => {
-                match uri {
-                    Some(u) => {
-                        let lib = super::ambient::AmbientLibrary::open_default();
-                        if let Some(path) = lib.path_for_uri(&u) {
-                            super::ambient::start_playback(u.clone(), path);
-                            let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                            g.ambient_tracks = lib.tracks().to_vec();
-                            g.ambient_active_uri = Some(u);
-                            SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    None => {
-                        super::ambient::stop_playback();
-                        let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                        g.ambient_active_uri = None;
-                        SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
-                    }
-                }
-                if let Some(cb) = on_change.as_ref() {
-                    cb();
-                }
-            }
-            LiveCommand::SetAmbientVolume(pct) => {
-                let clamped = pct.clamp(5, 100);
-                let mut lib = super::ambient::AmbientLibrary::open_default();
-                lib.set_volume_pct(clamped);
-                super::ambient::set_volume_pct(clamped);
-                {
-                    let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                    g.ambient_volume_pct = clamped;
-                    SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
-                }
-                if let Some(cb) = on_change.as_ref() {
-                    cb();
-                }
-            }
-            LiveCommand::DeleteAmbient(uri) => {
-                if super::ambient::active_uri().as_deref() == Some(uri.as_str()) {
-                    super::ambient::stop_playback();
-                }
-                let mut lib = super::ambient::AmbientLibrary::open_default();
-                let _ = lib.remove_by_uri(&uri);
-                {
-                    let mut g = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                    g.ambient_tracks = lib.tracks().to_vec();
-                    g.ambient_active_uri = super::ambient::active_uri();
-                    SNAPSHOT_VERSION.fetch_add(1, Ordering::AcqRel);
-                }
-                if let Some(cb) = on_change.as_ref() {
-                    cb();
-                }
             }
         }
         if is_mutating_cmd {

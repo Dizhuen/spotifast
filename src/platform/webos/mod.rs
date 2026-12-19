@@ -1,6 +1,5 @@
 //! LG webOS 3.5 platform implementation.
 
-pub mod ambient;
 pub mod assets;
 pub mod audio;
 pub mod auth_session;

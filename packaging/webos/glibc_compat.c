@@ -505,43 +505,6 @@ ssize_t getrandom(void *buf, size_t buflen, unsigned int flags) {
 }
 
 #ifdef WEBOS_WRAP_SYSCALL
-#if defined(__arm__) && defined(WEBOS_SYS_getrandom)
-/*
- * Zero-UB ARMv7 AAPCS trampoline for `-Wl,--wrap=syscall`:
- * - Avoids variadic `va_arg` over-reads on syscalls with < 6 arguments
- *   (which is C Undefined Behavior and reads past the caller's stack frame).
- * - If `r0 == 384` (`SYS_getrandom`), shifts `(r1, r2, r3)` -> `(r0, r1, r2)`
- *   and tail-branches to `getrandom(buf, buflen, flags)` (always 3 register args).
- * - For every other syscall, tail-branches directly to `__real_syscall` with
- *   `r0..r3`, `sp`, and `lr` completely untouched.
- */
-typedef char webos_sys_getrandom_must_be_384[(WEBOS_SYS_getrandom == 384) ? 1 : -1];
-__asm__(
-    ".text\n"
-    ".syntax unified\n"
-    ".align 2\n"
-    ".globl __wrap_syscall\n"
-    ".type __wrap_syscall, %function\n"
-#if defined(__thumb__)
-    ".thumb\n"
-    ".thumb_func\n"
-#else
-    ".arm\n"
-#endif
-    "__wrap_syscall:\n"
-    "    movw ip, #384\n"
-    "    cmp r0, ip\n"
-    "    beq 1f\n"
-    "    b __real_syscall(PLT)\n"
-    "1:\n"
-    "    mov r0, r1\n"
-    "    mov r1, r2\n"
-    "    mov r2, r3\n"
-    "    b getrandom(PLT)\n"
-    ".size __wrap_syscall, .-__wrap_syscall\n"
-    ".previous\n"
-);
-#else
 long __wrap_syscall(long number, ...) {
     va_list ap;
     va_start(ap, number);
@@ -563,7 +526,6 @@ long __wrap_syscall(long number, ...) {
     va_end(ap);
     return __real_syscall(number, a1, a2, a3, a4, a5, a6);
 }
-#endif
 #endif
 
 int sendmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {

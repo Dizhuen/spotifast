@@ -27,23 +27,6 @@ fn server_port() -> u16 {
         .unwrap_or(LOG_SERVER_PORT)
 }
 
-fn lan_exposure_enabled() -> bool {
-    std::env::var("SPOTIFAST_LOG_LAN")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-/// Returns the active HTTP diagnostic URL (`127.0.0.1` by default, or LAN IP
-/// when `SPOTIFAST_LOG_LAN=1` is explicitly enabled).
-pub fn listen_url() -> String {
-    let port = server_port();
-    if lan_exposure_enabled() {
-        format!("http://{}:{port}/", detect_lan_ip())
-    } else {
-        format!("http://127.0.0.1:{port}/")
-    }
-}
-
 const MAX_LOG_LINES: usize = 4000;
 const DISK_LOG_CHANNEL_CAP: usize = 512;
 const DISK_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -65,10 +48,6 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static LOGGER: WebOsRingLogger = WebOsRingLogger;
 static CRASH_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static LAST_STEP_ID: AtomicUsize = AtomicUsize::new(0);
-/// Pre-computed NUL-terminated path to `$HOME/spotifast-last.log` so the
-/// async-signal-safe crash handler can append the fatal signal and checkpoint
-/// via raw `open`/`write`/`close` without heap allocation or locks.
-static CRASH_LOG_PATH_CSTR: OnceLock<std::ffi::CString> = OnceLock::new();
 
 /// Numeric checkpoints recorded with `Ordering::SeqCst` so an async-signal-safe
 /// crash handler can report the exact step that triggered `SIGSEGV`/`SIGABRT`.
@@ -314,71 +293,21 @@ impl log::Log for WebOsRingLogger {
     fn flush(&self) {}
 }
 
-#[inline]
-fn format_u64_ascii(mut val: u64, buf: &mut [u8; 20]) -> &[u8] {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (val % 10) as u8;
-        val /= 10;
-        if val == 0 {
-            break;
-        }
-    }
-    &buf[i..]
-}
-
-#[inline]
-unsafe fn write_crash_record(fd: libc::c_int, sig: libc::c_int, step_idx: usize) {
-    let mut num_buf = [0u8; 20];
-    let p1 = b"\n[FATAL] Caught POSIX signal=";
-    let p2 = b" checkpoint=";
-    let p3 = b" - terminating cleanly so webOS reclaims memory\n";
-    let sig_bytes = format_u64_ascii(sig.max(0) as u64, &mut num_buf);
-    unsafe {
-        let _ = libc::write(fd, p1.as_ptr().cast(), p1.len());
-        let _ = libc::write(fd, sig_bytes.as_ptr().cast(), sig_bytes.len());
-        let _ = libc::write(fd, p2.as_ptr().cast(), p2.len());
-    }
-    let step_bytes = format_u64_ascii(step_idx as u64, &mut num_buf);
-    unsafe {
-        let _ = libc::write(fd, step_bytes.as_ptr().cast(), step_bytes.len());
-        let _ = libc::write(fd, p3.as_ptr().cast(), p3.len());
-    }
-}
-
-/// Async-signal-safe crash handler: persists the fatal signal number and last
-/// startup checkpoint to stderr and `$HOME/spotifast-last.log`, then re-raises
-/// the default signal so the process exits promptly and returns all RAM/VRAM
-/// to webOS (instead of hanging forever in `sleep`).
+/// Async-signal-safe crash handler: records the fatal signal atomically and pauses
+/// the crashing thread so the background HTTP log server remains reachable at `:8787`.
 extern "C" fn crash_signal_handler(sig: libc::c_int) {
     CRASH_SIGNAL.store(sig, Ordering::SeqCst);
-    let step_idx = LAST_STEP_ID.load(Ordering::SeqCst);
+    let msg = b"\n[FATAL] Caught fatal POSIX signal - keeping HTTP log server alive on :8787\n";
     unsafe {
-        write_crash_record(libc::STDERR_FILENO, sig, step_idx);
-        if let Some(path_c) = CRASH_LOG_PATH_CSTR.get() {
-            let fd = libc::open(
-                path_c.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
-                0o644,
-            );
-            if fd >= 0 {
-                write_crash_record(fd, sig, step_idx);
-                let _ = libc::close(fd);
-            }
+        let _ = libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
+        // Keep the faulting thread paused so the HTTP server thread continues serving logs.
+        loop {
+            libc::sleep(60);
         }
-        // Restore default disposition and re-raise so the OS terminates the
-        // process cleanly and reclaims all RAM/VRAM/audio handles immediately.
-        let _ = libc::signal(sig, libc::SIG_DFL);
-        let _ = libc::raise(sig);
-        libc::_exit(128 + (sig & 0x7f));
     }
 }
 
 fn install_signal_handlers() {
-    if let Ok(cstr) = std::ffi::CString::new(crash_log_path().to_string_lossy().as_bytes()) {
-        let _ = CRASH_LOG_PATH_CSTR.set(cstr);
-    }
     unsafe {
         for sig in [
             libc::SIGSEGV,
@@ -390,7 +319,7 @@ fn install_signal_handlers() {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = crash_signal_handler as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut sa.sa_mask);
-            sa.sa_flags = libc::SA_RESETHAND;
+            sa.sa_flags = 0;
             let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
     }
@@ -447,18 +376,12 @@ pub fn start() {
     );
 
     let port = server_port();
-    let lan_enabled = lan_exposure_enabled();
-    let bind_addr = if lan_enabled {
-        format!("0.0.0.0:{port}")
-    } else {
-        format!("127.0.0.1:{port}")
-    };
+    let bind_addr = format!("0.0.0.0:{port}");
     push_log(
         "INFO",
         &format!(
-            "Spotifast webOS diagnostic log server starting on {bind_addr} (url: {}, SPOTIFAST_LOG_LAN={})",
-            listen_url(),
-            if lan_enabled { "1" } else { "0" }
+            "Spotifast webOS diagnostic log server starting on {bind_addr} (LAN: http://{}:{port}/)",
+            detect_lan_ip()
         ),
     );
     log_runtime_env();
