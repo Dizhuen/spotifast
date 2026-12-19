@@ -25,7 +25,7 @@
 //!    concentrating surgical removal in the vocal formant & sibilance bands (`250–6500 Hz`).
 //! 6. **Wiener Mask Smoothing + Adaptive RMS Loudness Makeup (AGC)**:
 //!    Smooths per-bin gains across frames to eliminate watery "musical noise", and smoothly
-//!    restores perceived backing-track loudness (up to +4.0 dB) so Karaoke mode stays full,
+//!    restores perceived backing-track loudness (up to +1.0 dB) so Karaoke mode stays full,
 //!    punchy, and click-free.
 
 use std::f32::consts::PI;
@@ -35,6 +35,7 @@ const FFT_N: usize = 1024;
 const FFT_HALF: usize = FFT_N / 2;
 const FFT_BINS: usize = FFT_HALF + 1;
 const HOP: usize = FFT_N / 4; // 256 samples (75% overlap, exact COLA for sqrt-Hann)
+const STFT_LATENCY: usize = FFT_N - HOP; // 768 samples (~17.4 ms at 44.1 kHz)
 const CHANNELS: usize = 2;
 
 static KARAOKE_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -81,16 +82,23 @@ pub(crate) struct KaraokeProcessor {
     out_r: Box<[f32; HOP]>,
     out_pos: usize,
 
+    // Phase-aligned dry delay line (768 samples = 6 KB, L1-cache resident) so toggling
+    // Karaoke ON/OFF blends dry and wet in exact sample alignment with zero comb filtering.
+    dry_delay_l: Box<[f32; STFT_LATENCY]>,
+    dry_delay_r: Box<[f32; STFT_LATENCY]>,
+    dry_delay_pos: usize,
+
     // FFT scratch buffers (zero allocation per hop).
     fft_re: Box<[f32; FFT_N]>,
     fft_im: Box<[f32; FFT_N]>,
     mid_mag: Box<[f32; FFT_BINS]>,
     prefix_mag: Box<[f32; FFT_BINS + 1]>,
 
-    // Per-bin temporal states for HPSS & Wiener mask smoothing.
+    // Per-bin temporal states for HPSS, Stage A Mid mask, and Stage B residual gain smoothing.
     prev_mid_mag: Box<[f32; FFT_BINS]>,
     harm_env: Box<[f32; FFT_BINS]>,
     mask_smooth: Box<[f32; FFT_BINS]>,
+    res_gain_smooth: Box<[f32; FFT_BINS]>,
 
     // Frame-level adaptive envelopes (VAD, transients, mono guard, RMS makeup AGC).
     vad_env: f32,
@@ -160,6 +168,9 @@ impl KaraokeProcessor {
             out_l: Box::new([0.0; HOP]),
             out_r: Box::new([0.0; HOP]),
             out_pos: 0,
+            dry_delay_l: Box::new([0.0; STFT_LATENCY]),
+            dry_delay_r: Box::new([0.0; STFT_LATENCY]),
+            dry_delay_pos: 0,
             fft_re: Box::new([0.0; FFT_N]),
             fft_im: Box::new([0.0; FFT_N]),
             mid_mag: Box::new([0.0; FFT_BINS]),
@@ -167,6 +178,7 @@ impl KaraokeProcessor {
             prev_mid_mag: Box::new([0.0; FFT_BINS]),
             harm_env: Box::new([0.0; FFT_BINS]),
             mask_smooth: Box::new([0.0; FFT_BINS]),
+            res_gain_smooth: Box::new([1.0; FFT_BINS]),
             vad_env: 0.35,
             transient_env: 0.0,
             stereo_width_env: 0.28,
@@ -235,9 +247,13 @@ impl KaraokeProcessor {
         self.out_l.fill(0.0);
         self.out_r.fill(0.0);
         self.out_pos = 0;
+        self.dry_delay_l.fill(0.0);
+        self.dry_delay_r.fill(0.0);
+        self.dry_delay_pos = 0;
         self.prev_mid_mag.fill(0.0);
         self.harm_env.fill(0.0);
         self.mask_smooth.fill(0.0);
+        self.res_gain_smooth.fill(1.0);
         self.primed_samples = 0;
         self.vad_env = 0.35;
         self.transient_env = 0.0;
@@ -277,8 +293,18 @@ impl KaraokeProcessor {
             let dry_l = frame[0];
             let dry_r = frame[1];
 
+            // Ring delay line matching exact STFT latency (768 samples) for comb-free blending.
+            let delayed_l = self.dry_delay_l[self.dry_delay_pos];
+            let delayed_r = self.dry_delay_r[self.dry_delay_pos];
+            self.dry_delay_l[self.dry_delay_pos] = dry_l;
+            self.dry_delay_r[self.dry_delay_pos] = dry_r;
+            self.dry_delay_pos += 1;
+            if self.dry_delay_pos == STFT_LATENCY {
+                self.dry_delay_pos = 0;
+            }
+
             // Push incoming stereo frame into the tail of the 1024-sample STFT window.
-            let write_idx = (FFT_N - HOP) + self.in_fill;
+            let write_idx = STFT_LATENCY + self.in_fill;
             self.in_l[write_idx] = dry_l;
             self.in_r[write_idx] = dry_r;
             self.in_fill += 1;
@@ -300,7 +326,7 @@ impl KaraokeProcessor {
             }
 
             // Wait for the initial STFT latency (768 samples = ~17 ms) to prime before ramping wet in.
-            if self.primed_samples < FFT_N - HOP {
+            if self.primed_samples < STFT_LATENCY {
                 self.primed_samples += 1;
                 if target > 0.0 {
                     // Stay dry while priming so toggling ON never dips to silence.
@@ -316,10 +342,10 @@ impl KaraokeProcessor {
                 mix -= step;
             }
 
-            // Smooth raised-cosine crossfade between dry and wet for click-free toggling.
+            // Smooth raised-cosine crossfade between phase-aligned dry and wet.
             let blend = 0.5 - 0.5 * (PI * mix).cos();
-            frame[0] = dry_l + (wet_l - dry_l) * blend;
-            frame[1] = dry_r + (wet_r - dry_r) * blend;
+            frame[0] = delayed_l + (wet_l - delayed_l) * blend;
+            frame[1] = delayed_r + (wet_r - delayed_r) * blend;
         }
 
         self.mix = mix;
@@ -404,10 +430,10 @@ impl KaraokeProcessor {
         if vocal_total_e > 1e-6 {
             self.stereo_width_env += (inst_width - self.stereo_width_env) * 0.012;
         }
-        // Mono guard: full 1.00 Mid cut on any stereo track; only gently eases to 0.94 on
-        // truly 100% pure-mono recordings (`stereo_width_env < 0.01`).
-        let mono_guard =
-            (0.94 + 0.06 * (self.stereo_width_env / 0.015).clamp(0.0, 1.0)).clamp(0.94, 1.0);
+        // Mono guard: full 1.00 Mid cut on any stereo track (`stereo_width_env >= 0.04`),
+        // smoothly scaling down to 0.25 on genuinely pure-mono recordings so they never collapse.
+        let mono_t = (self.stereo_width_env / 0.04).clamp(0.0, 1.0);
+        let mono_guard = 0.25 + 0.75 * mono_t * mono_t * (3.0 - 2.0 * mono_t);
 
         let center_ratio = (vocal_center_e / vocal_total_e).clamp(0.0, 1.0);
         self.vad_env += (center_ratio - self.vad_env) * 0.20;
@@ -434,6 +460,7 @@ impl KaraokeProcessor {
             let (out_l_re, out_l_im, out_r_re, out_r_im) = if fw <= 1e-5 {
                 // Sub-bass (< 140 Hz) and Air (> 11.5 kHz): 100% untouched bit-exact pass-through.
                 self.mask_smooth[k] = 0.0;
+                self.res_gain_smooth[k] = 1.0;
                 (l_re, l_im, r_re, r_im)
             } else {
                 let lo = k.saturating_sub(3);
@@ -472,16 +499,23 @@ impl KaraokeProcessor {
                 let coh = (2.0 * cross) / (pl + pr + 1e-12);
                 let t_cone = ((coh - 0.45) / 0.42).clamp(0.0, 1.0);
                 let cone = t_cone * t_cone * (3.0 - 2.0 * t_cone);
-                let mut res_gain = (1.0 - 0.88 * cone * fw * (1.0 - perc_protect)).clamp(0.08, 1.0);
+                let mut raw_res_gain =
+                    (1.0 - 0.88 * cone * fw * (1.0 - perc_protect) * mono_guard).clamp(0.08, 1.0);
 
-                // Extra vocal-formant harmonic reverb suppression during active vocal frames.
-                if active_vocal_frame
-                    && k >= self.vocal_bin_lo
-                    && k <= self.vocal_bin_hi
-                    && tonality > 0.56
-                {
-                    res_gain *= 0.58;
+                // Extra vocal-formant harmonic reverb suppression during active vocal frames
+                // using a smooth tonality ramp (0.48..0.64) instead of a hard step.
+                if active_vocal_frame && k >= self.vocal_bin_lo && k <= self.vocal_bin_hi {
+                    let t_ton = ((tonality - 0.48) / 0.16).clamp(0.0, 1.0);
+                    let ton_smooth = t_ton * t_ton * (3.0 - 2.0 * t_ton);
+                    raw_res_gain *= 1.0 - 0.42 * ton_smooth * mono_guard;
                 }
+
+                // Per-bin temporal smoothing (fast attack, smooth release) eliminates watery
+                // bin-to-bin musical noise without weakening stereo vocal suppression.
+                let prev_rg = self.res_gain_smooth[k];
+                let rg_coeff = if raw_res_gain < prev_rg { 0.72 } else { 0.22 };
+                let res_gain = prev_rg + (raw_res_gain - prev_rg) * rg_coeff;
+                self.res_gain_smooth[k] = res_gain;
 
                 (
                     res_l_re * res_gain,
@@ -898,5 +932,28 @@ mod tests {
         kp.process_f32_with_enabled(&mut buf, sr, true);
         kp.process_f32_with_enabled(&mut buf, sr, false);
         assert!(buf.iter().all(|x| x.is_finite() && x.abs() <= 2.0));
+    }
+
+    #[test]
+    fn pure_mono_recording_does_not_collapse_into_silence() {
+        let sr = 44_100u32;
+        let frames = sr as usize * 3; // 3 seconds so stereo_width_env settles to 0.0
+        let mut mono = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let s = 0.35 * (2.0 * PI * 440.0 * t).sin() + 0.20 * (2.0 * PI * 1000.0 * t).sin();
+            mono[i * 2] = s;
+            mono[i * 2 + 1] = s;
+        }
+        let orig_rms = rms_stereo(&mono[(frames * 2 / 3) * 2..]);
+        let mut proc_buf = mono.clone();
+        let mut kp = KaraokeProcessor::new(sr);
+        kp.process_f32_with_enabled(&mut proc_buf, sr, true);
+        let proc_rms = rms_stereo(&proc_buf[(frames * 2 / 3) * 2..]);
+        let ratio = proc_rms / orig_rms;
+        assert!(
+            ratio > 0.35,
+            "pure mono track should be protected by mono_guard (ratio={ratio:.3})"
+        );
     }
 }

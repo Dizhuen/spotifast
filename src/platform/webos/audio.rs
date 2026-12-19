@@ -1556,6 +1556,35 @@ pub fn f32_to_s16(sample: f32) -> i16 {
     (clamped * 32767.0) as i16
 }
 
+/// Converts a normalized `f32` sample to `i16` (`s16le`) using zero-allocation 1-LSB
+/// Triangular PDF (TPDF) dithering and nearest-integer rounding.
+///
+/// Digital silence (`|sample| <= 1e-7`) bypasses dither ("auto-black") so silent passages
+/// remain bit-exact zero.
+#[inline]
+pub fn f32_to_s16_tpdf(sample: f32, prng_state: &mut u32) -> i16 {
+    if sample.abs() <= 1e-7 {
+        return 0;
+    }
+    let mut x = if *prng_state == 0 {
+        0x6D2B_79F5
+    } else {
+        *prng_state
+    };
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    let r1 = (x >> 8) as f32 * (1.0 / 16_777_216.0);
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    let r2 = (x >> 8) as f32 * (1.0 / 16_777_216.0);
+    *prng_state = x;
+    let dither = r1 - r2;
+    let scaled = (sample.clamp(-1.0, 1.0) * 32767.0 + dither).round();
+    scaled.clamp(-32768.0, 32767.0) as i16
+}
+
 /// Parses `SPOTIFAST_WEBOS_AUDIO_SAMPLES` into a power-of-two quantum in `[512, 2048]`.
 pub fn parse_quantum_samples(raw: Option<&str>) -> u16 {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1787,6 +1816,9 @@ pub unsafe fn fill_sdl_audio_stream(
         while remaining > 0 {
             let chunk_samples = remaining.min(aligned_buf.len());
             ring.drain_into_with_rt(&mut aligned_buf[..chunk_samples], rt);
+            if is_visualizer_active() {
+                shared_audio_tap_ref().push_stereo_i16(&aligned_buf[..chunk_samples]);
+            }
             let chunk_bytes = chunk_samples * std::mem::size_of::<i16>();
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -2775,6 +2807,8 @@ pub struct WebOsAudioSink {
     auto_eq: super::auto_eq::AutoEqEngine,
     karaoke: KaraokeProcessor,
     limiter: LimiterF32,
+    limiter_rate: u32,
+    dither_state: u32,
     sleep_peak_env: f32,
     sleep_peak_rate: u32,
     sleep_peak_attack: f32,
@@ -2794,13 +2828,16 @@ impl WebOsAudioSink {
 
     pub fn with_output(output: WebOsAudioOutput, eq: SharedEq) -> Self {
         let source_rate = output.source_sample_rate();
+        let out_rate = output.output_sample_rate();
         Self {
             output,
             eq: EqProcessor::at_rate(Arc::clone(&eq), source_rate),
             auto_eq: super::auto_eq::AutoEqEngine::new(source_rate),
             eq_shared: eq,
             karaoke: KaraokeProcessor::new(source_rate),
-            limiter: LimiterF32::new(source_rate as f32),
+            limiter: LimiterF32::new(out_rate as f32),
+            limiter_rate: out_rate,
+            dither_state: 0x6D2B_79F5,
             sleep_peak_env: 0.0,
             sleep_peak_rate: 0,
             sleep_peak_attack: 0.0,
@@ -2893,7 +2930,6 @@ impl WebOsAudioSink {
         }
         self.eq = EqProcessor::at_rate(Arc::clone(&self.eq_shared), hz);
         self.auto_eq.set_sample_rate(hz);
-        self.limiter = LimiterF32::new(hz as f32);
         true
     }
 
@@ -2929,6 +2965,7 @@ impl WebOsAudioSink {
     pub fn flush_for_seek(&mut self) -> u64 {
         let flush_gen = self.output.request_flush();
         self.eq.reset();
+        self.karaoke.reset_filter();
         self.limiter.reset();
         self.reset_resampler();
         if let Some(tap) = self.output.tap() {
@@ -3208,10 +3245,12 @@ impl Sink for WebOsAudioSink {
                 .extend(samples.iter().map(|&s| s as f32));
         }
 
-        // Per-track DSP: EQ -> Limiter(full_scale = 1.0) -> Resampler -> Crossfade -> Volume/Sleep.
-        // Keeping Limiter at 1.0 and applying Volume/Sleep AFTER Crossfade guarantees:
+        // Per-track DSP: Auto-EQ -> EQ -> Karaoke -> Resampler -> Limiter(full_scale = 1.0)
+        // -> Crossfade -> Volume/Sleep -> TPDF s16.
+        // Running Limiter AFTER Resampler catches 44.1 -> 48 kHz inter-sample peaks before
+        // quantization, and applying Volume/Sleep AFTER Crossfade guarantees:
         // 1. Live volume & sleep-fade changes affect BOTH tracks seamlessly during a 1–12 s fade.
-        // 2. Pre-volume tail storage never clips in symmetric i16.
+        // 2. Auto-EQ, Karaoke, and pre-volume tail storage see full-scale signal at any volume.
         // 3. Sleep peak ceiling applies cleanly to the combined mixed output.
         self.auto_eq.process_stereo_f32(&self.output.scratch_in_f32);
         let auto_active = self.auto_eq.is_active();
@@ -3226,8 +3265,6 @@ impl Sink for WebOsAudioSink {
         let in_rate = self.output.source_sample_rate();
         self.karaoke
             .process_f32(&mut self.output.scratch_in_f32, in_rate);
-        self.limiter
-            .process_f32(&mut self.output.scratch_in_f32, 1.0);
 
         self.output.scratch_f32.clear();
         if let Some(resampler) = &mut self.output.resampler {
@@ -3237,6 +3274,11 @@ impl Sink for WebOsAudioSink {
                 .scratch_f32
                 .extend_from_slice(&self.output.scratch_in_f32);
         }
+        if self.limiter_rate != out_rate {
+            self.limiter_rate = out_rate;
+            self.limiter = LimiterF32::new(out_rate as f32);
+        }
+        self.limiter.process_f32(&mut self.output.scratch_f32, 1.0);
 
         // Capture branch (active only during the net cushion + tail capture window).
         if self.crossfade.is_capturing() {
@@ -3282,12 +3324,20 @@ impl Sink for WebOsAudioSink {
                                 .as_chunks::<WEBOS_CHANNELS>()
                                 .0
                                 .iter()
-                                .map(|frame| f32_to_s16((frame[0] + frame[1]) * 0.5)),
+                                .map(|frame| {
+                                    f32_to_s16_tpdf(
+                                        (frame[0] + frame[1]) * 0.5,
+                                        &mut self.dither_state,
+                                    )
+                                }),
                         );
                     } else {
-                        self.output
-                            .scratch_i16
-                            .extend(cushion_buf[..cushion_len].iter().copied().map(f32_to_s16));
+                        self.output.scratch_i16.extend(
+                            cushion_buf[..cushion_len]
+                                .iter()
+                                .copied()
+                                .map(|s| f32_to_s16_tpdf(s, &mut self.dither_state)),
+                        );
                     }
                     self.output.scratch_f32 = cushion_buf;
                     if !self.output.scratch_i16.is_empty() {
@@ -3364,12 +3414,18 @@ impl Sink for WebOsAudioSink {
                     .as_chunks::<WEBOS_CHANNELS>()
                     .0
                     .iter()
-                    .map(|frame| f32_to_s16((frame[0] + frame[1]) * 0.5)),
+                    .map(|frame| {
+                        f32_to_s16_tpdf((frame[0] + frame[1]) * 0.5, &mut self.dither_state)
+                    }),
             );
         } else {
-            self.output
-                .scratch_i16
-                .extend(self.output.scratch_f32.iter().copied().map(f32_to_s16));
+            self.output.scratch_i16.extend(
+                self.output
+                    .scratch_f32
+                    .iter()
+                    .copied()
+                    .map(|s| f32_to_s16_tpdf(s, &mut self.dither_state)),
+            );
         }
 
         let flushed = self.output.wait_for_backpressure(start_flush_gen);

@@ -1744,7 +1744,7 @@ impl Sink for EngineAudioSink {
         self.inner.stop()
     }
 
-    fn write(&mut self, mut packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+    fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
         if self.bridge.waiting_for_track() {
             // Discard trailing packets from the interrupted decoder while pacing
             // one packet so it cannot race to EndOfTrack before the new load.
@@ -1767,13 +1767,7 @@ impl Sink for EngineAudioSink {
         }
         self.apply_pending_signals();
         let gain = self.bridge.output_attenuation();
-        if (gain - 1.0).abs() > f64::EPSILON
-            && let AudioPacket::Samples(ref mut samples) = packet
-        {
-            for sample in samples.iter_mut() {
-                *sample *= gain;
-            }
-        }
+        self.inner.set_volume(gain as f32);
         self.inner.write(packet, converter)
     }
 }
