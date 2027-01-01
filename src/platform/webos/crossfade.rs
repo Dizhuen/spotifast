@@ -15,8 +15,11 @@
 //!   and capped leading digital-silence skipping on the incoming track.
 
 use std::f32::consts::{FRAC_PI_2, PI};
+use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+
+use crate::platform::webos::audio::{AudioRuntimeBus, default_audio_bus};
 
 /// Default crossfade duration in milliseconds (3 seconds).
 pub const DEFAULT_CROSSFADE_MS: u32 = 3_000;
@@ -278,108 +281,135 @@ pub fn f32_to_s16_symmetric(sample: f32) -> i16 {
 ///
 /// Hot-path guarantee: when no crossfade is active, `phase() == PHASE_IDLE` is checked with a
 /// single `Relaxed` atomic load (zero RMWs, zero memory barriers).
-const PHASE_IDLE: u8 = 0;
+pub(crate) const PHASE_IDLE: u8 = 0;
 const PHASE_CAPTURING: u8 = 1;
 const PHASE_TAIL_READY: u8 = 2;
 const PHASE_HANDOFF_ARMED: u8 = 3;
 const PHASE_MIXING: u8 = 4;
 
-static CROSSFADE_MS: AtomicU32 = AtomicU32::new(DEFAULT_CROSSFADE_MS);
-static CROSSFADE_CURVE: AtomicU8 = AtomicU8::new(CrossfadeCurve::EqualPower as u8);
-static CROSSFADE_SMART_SILENCE: AtomicBool = AtomicBool::new(true);
-
-static CROSSFADE_PHASE: AtomicU8 = AtomicU8::new(PHASE_IDLE);
-/// Single monotonic sequence counter ordering `begin_crossfade_capture` vs `cancel_crossfade`
-/// so a stale cancel from earlier playback can NEVER swallow a subsequent capture.
-static CROSSFADE_SEQ: AtomicU64 = AtomicU64::new(0);
-static CROSSFADE_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
-static CROSSFADE_CANCEL_SEQ: AtomicU64 = AtomicU64::new(0);
-static CROSSFADE_PROGRESS_PER_MILLE: AtomicU32 = AtomicU32::new(0);
-static CROSSFADE_TAIL_CAPTURED_SAMPLES: AtomicU32 = AtomicU32::new(0);
-static CROSSFADE_TAIL_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
-/// Exact SPSC ring frame where the first mixed packet entered the speaker buffer (`0` = none).
-static MIX_START_SPEAKER_FRAME: AtomicU64 = AtomicU64::new(0);
-/// Exact post-Smart-Silence mixed frame count pushed into the speaker buffer.
-static MIX_TOTAL_SPEAKER_FRAMES: AtomicU64 = AtomicU64::new(0);
-/// Negotiated output sample rate for the active speaker mix window.
-static MIX_SPEAKER_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
-/// Monotonic generation ID incremented each time a new speaker mix window is latched.
-static MIX_GENERATION: AtomicU64 = AtomicU64::new(0);
-
 /// Sets the crossfade duration in milliseconds (`0..=12_000`; `0` disables crossfade).
+pub fn set_crossfade_ms_on(bus: &AudioRuntimeBus, ms: u32) {
+    bus.crossfade_ms
+        .store(ms.min(MAX_CROSSFADE_MS), Ordering::Release);
+}
+
 pub fn set_crossfade_ms(ms: u32) {
-    CROSSFADE_MS.store(ms.min(MAX_CROSSFADE_MS), Ordering::Release);
+    set_crossfade_ms_on(default_audio_bus(), ms)
 }
 
 /// Returns the configured crossfade duration in milliseconds.
 #[inline]
+pub fn crossfade_ms_on(bus: &AudioRuntimeBus) -> u32 {
+    bus.crossfade_ms.load(Ordering::Acquire)
+}
+
 pub fn crossfade_ms() -> u32 {
-    CROSSFADE_MS.load(Ordering::Acquire)
+    crossfade_ms_on(default_audio_bus())
 }
 
 /// Sets the active crossfade gain curve.
+pub fn set_crossfade_curve_on(bus: &AudioRuntimeBus, curve: CrossfadeCurve) {
+    bus.crossfade_curve.store(curve.as_u8(), Ordering::Release);
+}
+
 pub fn set_crossfade_curve(curve: CrossfadeCurve) {
-    CROSSFADE_CURVE.store(curve.as_u8(), Ordering::Release);
+    set_crossfade_curve_on(default_audio_bus(), curve)
 }
 
 /// Returns the active crossfade gain curve.
 #[inline]
+pub fn crossfade_curve_on(bus: &AudioRuntimeBus) -> CrossfadeCurve {
+    CrossfadeCurve::from_u8(bus.crossfade_curve.load(Ordering::Acquire))
+}
+
 pub fn crossfade_curve() -> CrossfadeCurve {
-    CrossfadeCurve::from_u8(CROSSFADE_CURVE.load(Ordering::Acquire))
+    crossfade_curve_on(default_audio_bus())
 }
 
 /// Enables or disables Smart Silence (trailing dead-air trim + capped leading silence skip).
+pub fn set_crossfade_smart_silence_on(bus: &AudioRuntimeBus, enabled: bool) {
+    bus.crossfade_smart_silence
+        .store(enabled, Ordering::Release);
+}
+
 pub fn set_crossfade_smart_silence(enabled: bool) {
-    CROSSFADE_SMART_SILENCE.store(enabled, Ordering::Release);
+    set_crossfade_smart_silence_on(default_audio_bus(), enabled)
 }
 
 /// Returns whether Smart Silence trimming/skipping is enabled.
 #[inline]
+pub fn crossfade_smart_silence_on(bus: &AudioRuntimeBus) -> bool {
+    bus.crossfade_smart_silence.load(Ordering::Acquire)
+}
+
 pub fn crossfade_smart_silence() -> bool {
-    CROSSFADE_SMART_SILENCE.load(Ordering::Acquire)
+    crossfade_smart_silence_on(default_audio_bus())
 }
 
 /// Signals the audio sink to start capturing the outgoing track's tail.
+pub fn begin_crossfade_capture_on(bus: &AudioRuntimeBus) {
+    bus.mix_start_speaker_frame.store(0, Ordering::Release);
+    bus.mix_total_speaker_frames.store(0, Ordering::Release);
+    bus.crossfade_tail_captured_samples
+        .store(0, Ordering::Release);
+    bus.crossfade_progress_per_mille.store(0, Ordering::Release);
+    let seq = bus.crossfade_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    bus.crossfade_capture_seq.store(seq, Ordering::Release);
+    bus.crossfade_phase
+        .store(PHASE_CAPTURING, Ordering::Release);
+}
+
 pub fn begin_crossfade_capture() {
-    MIX_START_SPEAKER_FRAME.store(0, Ordering::Release);
-    MIX_TOTAL_SPEAKER_FRAMES.store(0, Ordering::Release);
-    CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
-    CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
-    let seq = CROSSFADE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-    CROSSFADE_CAPTURE_SEQ.store(seq, Ordering::Release);
-    CROSSFADE_PHASE.store(PHASE_CAPTURING, Ordering::Release);
+    begin_crossfade_capture_on(default_audio_bus())
 }
 
 /// Returns `true` once the outgoing crossfade tail has finished capturing.
 #[inline]
+pub fn is_crossfade_tail_ready_on(bus: &AudioRuntimeBus) -> bool {
+    bus.crossfade_phase.load(Ordering::Acquire) == PHASE_TAIL_READY
+}
+
 pub fn is_crossfade_tail_ready() -> bool {
-    CROSSFADE_PHASE.load(Ordering::Acquire) == PHASE_TAIL_READY
+    is_crossfade_tail_ready_on(default_audio_bus())
 }
 
 /// Returns `true` if at least `MIN_CAPTURED_TAIL_MS` (~250 ms) of outgoing audio has been
 /// captured at the actual output sample rate.
 #[inline]
-pub fn has_captured_crossfade_tail() -> bool {
-    let rate = CROSSFADE_TAIL_SAMPLE_RATE
+pub fn has_captured_crossfade_tail_on(bus: &AudioRuntimeBus) -> bool {
+    let rate = bus
+        .crossfade_tail_sample_rate
         .load(Ordering::Acquire)
         .max(8_000) as u64;
     let min_samples = ((rate * MIN_CAPTURED_TAIL_MS as u64) / 1_000) * 2;
-    (CROSSFADE_TAIL_CAPTURED_SAMPLES.load(Ordering::Acquire) as u64) >= min_samples
+    (bus.crossfade_tail_captured_samples.load(Ordering::Acquire) as u64) >= min_samples
+}
+
+pub fn has_captured_crossfade_tail() -> bool {
+    has_captured_crossfade_tail_on(default_audio_bus())
 }
 
 /// Returns `true` while the sink is capturing, holding a captured tail, or armed for handoff.
 #[inline]
-pub fn is_crossfade_capturing_or_ready() -> bool {
+pub fn is_crossfade_capturing_or_ready_on(bus: &AudioRuntimeBus) -> bool {
     matches!(
-        CROSSFADE_PHASE.load(Ordering::Acquire),
+        bus.crossfade_phase.load(Ordering::Acquire),
         PHASE_CAPTURING | PHASE_TAIL_READY | PHASE_HANDOFF_ARMED
     )
 }
 
+pub fn is_crossfade_capturing_or_ready() -> bool {
+    is_crossfade_capturing_or_ready_on(default_audio_bus())
+}
+
 /// Returns `true` while crossfade mixing is actively blending outgoing and incoming tracks.
 #[inline]
+pub fn is_crossfade_active_on(bus: &AudioRuntimeBus) -> bool {
+    bus.crossfade_phase.load(Ordering::Acquire) == PHASE_MIXING
+}
+
 pub fn is_crossfade_active() -> bool {
-    CROSSFADE_PHASE.load(Ordering::Acquire) == PHASE_MIXING
+    is_crossfade_active_on(default_audio_bus())
 }
 
 /// High-level crossfade lifecycle phase for lock-free 60 FPS UI synchronization.
@@ -393,8 +423,12 @@ pub enum CrossfadeUiPhase {
 
 /// Returns the current crossfade mix progress in `0.0..=1.0`.
 #[inline]
+pub fn crossfade_progress_on(bus: &AudioRuntimeBus) -> f32 {
+    (bus.crossfade_progress_per_mille.load(Ordering::Relaxed) as f32 / 1_000.0).clamp(0.0, 1.0)
+}
+
 pub fn crossfade_progress() -> f32 {
-    (CROSSFADE_PROGRESS_PER_MILLE.load(Ordering::Relaxed) as f32 / 1_000.0).clamp(0.0, 1.0)
+    crossfade_progress_on(default_audio_bus())
 }
 
 /// Speaker-synchronized crossfade telemetry for 60 FPS timeline & droplet rendering.
@@ -418,30 +452,49 @@ pub struct CrossfadeTelemetry {
 
 /// Latches the exact SPSC ring frame boundaries of a crossfade mix right before its first
 /// blended packet enters the speaker ring buffer.
-pub fn record_speaker_mix_window(start_frame: u64, total_frames: u64, sample_rate: u32) {
+pub fn record_speaker_mix_window_on(
+    bus: &AudioRuntimeBus,
+    start_frame: u64,
+    total_frames: u64,
+    sample_rate: u32,
+) {
     if total_frames == 0 {
         return;
     }
-    MIX_SPEAKER_SAMPLE_RATE.store(sample_rate.max(8_000), Ordering::Release);
-    MIX_TOTAL_SPEAKER_FRAMES.store(total_frames, Ordering::Release);
+    bus.mix_speaker_sample_rate
+        .store(sample_rate.max(8_000), Ordering::Release);
+    bus.mix_total_speaker_frames
+        .store(total_frames, Ordering::Release);
     // Offset by 1 so `0` unambiguously means "no latched speaker window".
-    MIX_START_SPEAKER_FRAME.store(start_frame.saturating_add(1), Ordering::Release);
-    MIX_GENERATION.fetch_add(1, Ordering::AcqRel);
+    bus.mix_start_speaker_frame
+        .store(start_frame.saturating_add(1), Ordering::Release);
+    bus.mix_generation.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn record_speaker_mix_window(start_frame: u64, total_frames: u64, sample_rate: u32) {
+    record_speaker_mix_window_on(default_audio_bus(), start_frame, total_frames, sample_rate)
 }
 
 /// Evaluates lock-free speaker-synchronized crossfade telemetry for a given speaker frame
 /// (allowing sub-quantum 60 FPS interpolation on the UI thread without syscalls in the RT audio callback).
 #[inline]
 #[must_use]
-pub fn crossfade_telemetry_at_frame(speaker_frame: u64) -> CrossfadeTelemetry {
-    let cfg_ms = crossfade_ms();
-    let raw_start = MIX_START_SPEAKER_FRAME.load(Ordering::Acquire);
-    let total = MIX_TOTAL_SPEAKER_FRAMES.load(Ordering::Acquire);
-    let mix_gen = MIX_GENERATION.load(Ordering::Acquire);
+pub fn crossfade_telemetry_at_frame_on(
+    bus: &AudioRuntimeBus,
+    speaker_frame: u64,
+) -> CrossfadeTelemetry {
+    let cfg_ms = crossfade_ms_on(bus);
+    let raw_start = bus.mix_start_speaker_frame.load(Ordering::Acquire);
+    let total = bus.mix_total_speaker_frames.load(Ordering::Acquire);
+    let mix_gen = bus.mix_generation.load(Ordering::Acquire);
 
     if raw_start > 0 && total > 0 {
         let start = raw_start - 1;
-        let sr = u64::from(MIX_SPEAKER_SAMPLE_RATE.load(Ordering::Acquire).max(8_000));
+        let sr = u64::from(
+            bus.mix_speaker_sample_rate
+                .load(Ordering::Acquire)
+                .max(8_000),
+        );
         let eff_dur_ms = ((total.saturating_mul(1_000)) / sr).max(1) as u32;
         if speaker_frame < start {
             let cushion_rem_ms = (((start - speaker_frame).saturating_mul(1_000)) / sr) as u32;
@@ -479,13 +532,13 @@ pub fn crossfade_telemetry_at_frame(speaker_frame: u64) -> CrossfadeTelemetry {
         };
     }
 
-    let phase = match CROSSFADE_PHASE.load(Ordering::Acquire) {
+    let phase = match bus.crossfade_phase.load(Ordering::Acquire) {
         PHASE_CAPTURING | PHASE_TAIL_READY | PHASE_HANDOFF_ARMED => CrossfadeUiPhase::Preparing,
         PHASE_MIXING => CrossfadeUiPhase::Mixing,
         _ => CrossfadeUiPhase::Idle,
     };
     let progress = if phase == CrossfadeUiPhase::Mixing {
-        crossfade_progress()
+        crossfade_progress_on(bus)
     } else {
         0.0
     };
@@ -500,41 +553,58 @@ pub fn crossfade_telemetry_at_frame(speaker_frame: u64) -> CrossfadeTelemetry {
     }
 }
 
+pub fn crossfade_telemetry_at_frame(speaker_frame: u64) -> CrossfadeTelemetry {
+    crossfade_telemetry_at_frame_on(default_audio_bus(), speaker_frame)
+}
+
 /// Lock-free speaker-synchronized crossfade telemetry using the current hardware ring frame.
 #[inline]
 #[must_use]
+pub fn crossfade_telemetry_on(bus: &AudioRuntimeBus) -> CrossfadeTelemetry {
+    crossfade_telemetry_at_frame_on(bus, bus.bus.current_speaker_frame())
+}
+
 pub fn crossfade_telemetry() -> CrossfadeTelemetry {
-    crossfade_telemetry_at_frame(super::audio::current_speaker_frame())
+    crossfade_telemetry_on(default_audio_bus())
 }
 
 /// Lock-free UI snapshot returning `(phase, mix_progress_0_to_1, configured_crossfade_ms)`.
 #[inline]
-pub fn crossfade_ui_snapshot() -> (CrossfadeUiPhase, f32, u32) {
-    let t = crossfade_telemetry();
+pub fn crossfade_ui_snapshot_on(bus: &AudioRuntimeBus) -> (CrossfadeUiPhase, f32, u32) {
+    let t = crossfade_telemetry_on(bus);
     (t.phase, t.progress, t.configured_ms)
+}
+
+pub fn crossfade_ui_snapshot() -> (CrossfadeUiPhase, f32, u32) {
+    crossfade_ui_snapshot_on(default_audio_bus())
 }
 
 /// Compact diagnostic status string for per-second FPS/telemetry logging.
 #[must_use]
-pub fn crossfade_status_label() -> String {
-    match CROSSFADE_PHASE.load(Ordering::Relaxed) {
+pub fn crossfade_status_label_on(bus: &AudioRuntimeBus) -> String {
+    match bus.crossfade_phase.load(Ordering::Relaxed) {
         PHASE_IDLE => "idle".to_string(),
         PHASE_CAPTURING => "capturing".to_string(),
         PHASE_TAIL_READY => "tail_ready".to_string(),
         PHASE_HANDOFF_ARMED => "handoff".to_string(),
         PHASE_MIXING => {
-            let pct = (CROSSFADE_PROGRESS_PER_MILLE.load(Ordering::Relaxed) / 10).min(100);
+            let pct = (bus.crossfade_progress_per_mille.load(Ordering::Relaxed) / 10).min(100);
             format!("mixing({pct}%)")
         }
         _ => "unknown".to_string(),
     }
 }
 
+pub fn crossfade_status_label() -> String {
+    crossfade_status_label_on(default_audio_bus())
+}
+
 /// Arms crossfade handoff right when the incoming track takes over so `start()` or the first
 /// incoming `write()` begins blending against the captured outgoing tail.
-pub fn arm_crossfade_handoff() {
+pub fn arm_crossfade_handoff_on(bus: &AudioRuntimeBus) {
     // Only arm if we are in Capturing or TailReady (do not clobber Idle or an already-active mix).
-    let armed_from_ready = CROSSFADE_PHASE
+    let armed_from_ready = bus
+        .crossfade_phase
         .compare_exchange(
             PHASE_TAIL_READY,
             PHASE_HANDOFF_ARMED,
@@ -543,7 +613,8 @@ pub fn arm_crossfade_handoff() {
         )
         .is_ok();
     let armed_from_cap = !armed_from_ready
-        && CROSSFADE_PHASE
+        && bus
+            .crossfade_phase
             .compare_exchange(
                 PHASE_CAPTURING,
                 PHASE_HANDOFF_ARMED,
@@ -561,22 +632,27 @@ pub fn arm_crossfade_handoff() {
                 } else {
                     "capturing"
                 },
-                CROSSFADE_TAIL_CAPTURED_SAMPLES.load(Ordering::Relaxed),
+                bus.crossfade_tail_captured_samples.load(Ordering::Relaxed),
                 super::audio::current_ring_buffered_ms(),
             ),
         );
     }
 }
 
+pub fn arm_crossfade_handoff() {
+    arm_crossfade_handoff_on(default_audio_bus())
+}
+
 /// Cancels any active, capturing, or armed crossfade (used on manual seek/pause/stop/skip).
-pub fn cancel_crossfade() {
-    let prev = CROSSFADE_PHASE.swap(PHASE_IDLE, Ordering::AcqRel);
-    let seq = CROSSFADE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-    CROSSFADE_CANCEL_SEQ.store(seq, Ordering::Release);
-    MIX_START_SPEAKER_FRAME.store(0, Ordering::Release);
-    MIX_TOTAL_SPEAKER_FRAMES.store(0, Ordering::Release);
-    CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
-    CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
+pub fn cancel_crossfade_on(bus: &AudioRuntimeBus) {
+    let prev = bus.crossfade_phase.swap(PHASE_IDLE, Ordering::AcqRel);
+    let seq = bus.crossfade_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    bus.crossfade_cancel_seq.store(seq, Ordering::Release);
+    bus.mix_start_speaker_frame.store(0, Ordering::Release);
+    bus.mix_total_speaker_frames.store(0, Ordering::Release);
+    bus.crossfade_tail_captured_samples
+        .store(0, Ordering::Release);
+    bus.crossfade_progress_per_mille.store(0, Ordering::Release);
     if prev != PHASE_IDLE {
         super::log_server::push_log(
             "INFO",
@@ -586,6 +662,10 @@ pub fn cancel_crossfade() {
             ),
         );
     }
+}
+
+pub fn cancel_crossfade() {
+    cancel_crossfade_on(default_audio_bus())
 }
 
 /// Result of feeding a pre-volume, post-EQ/Limiter/Resampler stereo packet into the crossfade
@@ -613,6 +693,7 @@ pub enum CaptureStep {
 
 /// Per-sink crossfade DSP & buffer engine owned exclusively by the audio sink thread.
 pub struct CrossfadeEngine {
+    bus: Arc<AudioRuntimeBus>,
     capture_seen: u64,
     cancel_seen: u64,
     capturing: bool,
@@ -645,9 +726,14 @@ impl Default for CrossfadeEngine {
 
 impl CrossfadeEngine {
     pub fn new() -> Self {
+        Self::with_bus(Arc::clone(default_audio_bus()))
+    }
+
+    pub fn with_bus(bus: Arc<AudioRuntimeBus>) -> Self {
         Self {
-            capture_seen: CROSSFADE_CAPTURE_SEQ.load(Ordering::Acquire),
-            cancel_seen: CROSSFADE_CANCEL_SEQ.load(Ordering::Acquire),
+            bus,
+            capture_seen: bus.crossfade_capture_seq.load(Ordering::Acquire),
+            cancel_seen: bus.crossfade_cancel_seq.load(Ordering::Acquire),
             capturing: false,
             waiting_handoff: false,
             mixing: false,
@@ -678,7 +764,7 @@ impl CrossfadeEngine {
         !self.capturing
             && !self.waiting_handoff
             && !self.mixing
-            && CROSSFADE_PHASE.load(Ordering::Relaxed) == PHASE_IDLE
+            && self.bus.crossfade_phase.load(Ordering::Relaxed) == PHASE_IDLE
     }
 
     #[inline(always)]
@@ -714,7 +800,7 @@ impl CrossfadeEngine {
     /// Returns `true` if `stop()` should preserve the live ring and captured tail rather than
     /// flushing (because a crossfade handoff is in flight and has not been cancelled).
     pub fn should_preserve_on_stop(&mut self) -> bool {
-        // Poll cancellation FIRST so a `cancel_crossfade()` issued right before `sink.stop()`
+        // Poll cancellation FIRST so a `cancel_crossfade_on(&self.bus)` issued right before `sink.stop()`
         // is honored immediately without waiting for another `write()`.
         self.poll_cancel();
 
@@ -727,29 +813,31 @@ impl CrossfadeEngine {
 
         let preserve = (self.capturing || self.waiting_handoff)
             && !self.tail.is_empty()
-            && is_crossfade_capturing_or_ready();
+            && is_crossfade_capturing_or_ready_on(&self.bus);
         if preserve {
             self.capturing = false;
             self.waiting_handoff = true;
             if self.smart_silence_active {
                 self.trim_tail_silence();
             }
-            if CROSSFADE_PHASE.load(Ordering::Acquire) == PHASE_CAPTURING {
-                CROSSFADE_PHASE.store(PHASE_TAIL_READY, Ordering::Release);
+            if self.bus.crossfade_phase.load(Ordering::Acquire) == PHASE_CAPTURING {
+                self.bus
+                    .crossfade_phase
+                    .store(PHASE_TAIL_READY, Ordering::Release);
             }
         }
         preserve
     }
 
-    /// Polls `CROSSFADE_CANCEL_SEQ` and clears local state only if a cancellation happened
+    /// Polls `self.bus.crossfade_cancel_seq` and clears local state only if a cancellation happened
     /// *after* the latest capture request (preventing a stale idle-time cancel from swallowing
     /// a newly issued `begin_crossfade_capture()`).
     #[inline]
     pub fn poll_cancel(&mut self) -> bool {
-        let cancel_seq = CROSSFADE_CANCEL_SEQ.load(Ordering::Acquire);
+        let cancel_seq = self.bus.crossfade_cancel_seq.load(Ordering::Acquire);
         if cancel_seq != self.cancel_seen {
             self.cancel_seen = cancel_seq;
-            let capture_seq = CROSSFADE_CAPTURE_SEQ.load(Ordering::Acquire);
+            let capture_seq = self.bus.crossfade_capture_seq.load(Ordering::Acquire);
             if cancel_seq > capture_seq {
                 self.capture_seen = capture_seq;
                 self.clear();
@@ -779,7 +867,7 @@ impl CrossfadeEngine {
 
         // Keep memory footprint tight on 1 GB RAM webOS TVs:
         // shrink immediately when disabled, or when capacity exceeds 2x current configured target.
-        let cf_ms = crossfade_ms();
+        let cf_ms = crossfade_ms_on(&self.bus);
         if cf_ms == 0 {
             self.tail.shrink_to(0);
         } else {
@@ -792,10 +880,14 @@ impl CrossfadeEngine {
             }
         }
 
-        CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
-        CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
-        if CROSSFADE_PHASE.load(Ordering::Acquire) != PHASE_IDLE {
-            let _ = CROSSFADE_PHASE.compare_exchange(
+        self.bus
+            .crossfade_tail_captured_samples
+            .store(0, Ordering::Release);
+        self.bus
+            .crossfade_progress_per_mille
+            .store(0, Ordering::Release);
+        if self.bus.crossfade_phase.load(Ordering::Acquire) != PHASE_IDLE {
+            let _ = self.bus.crossfade_phase.compare_exchange(
                 PHASE_MIXING,
                 PHASE_IDLE,
                 Ordering::AcqRel,
@@ -817,7 +909,7 @@ impl CrossfadeEngine {
         if self.mixing {
             return false;
         }
-        let phase = CROSSFADE_PHASE.load(Ordering::Acquire);
+        let phase = self.bus.crossfade_phase.load(Ordering::Acquire);
         let eligible = phase == PHASE_HANDOFF_ARMED
             || self.waiting_handoff
             || self.capturing
@@ -825,7 +917,9 @@ impl CrossfadeEngine {
         if !eligible || self.tail.len() < 4 {
             return false;
         }
-        CROSSFADE_PHASE.store(PHASE_MIXING, Ordering::Release);
+        self.bus
+            .crossfade_phase
+            .store(PHASE_MIXING, Ordering::Release);
         self.finish_activate_mixing(output_sample_rate, current_underruns)
     }
 
@@ -844,11 +938,13 @@ impl CrossfadeEngine {
             return false;
         }
 
-        if CROSSFADE_PHASE.load(Ordering::Acquire) != PHASE_HANDOFF_ARMED {
+        if self.bus.crossfade_phase.load(Ordering::Acquire) != PHASE_HANDOFF_ARMED {
             return false;
         }
 
-        if CROSSFADE_PHASE
+        if self
+            .bus
+            .crossfade_phase
             .compare_exchange(
                 PHASE_HANDOFF_ARMED,
                 PHASE_MIXING,
@@ -895,14 +991,16 @@ impl CrossfadeEngine {
         self.mixing = true;
         self.mix_pos_frames = 0;
         self.mix_total_frames = total_frames;
-        self.active_curve = crossfade_curve();
-        self.smart_silence_active = crossfade_smart_silence();
+        self.active_curve = crossfade_curve_on(&self.bus);
+        self.smart_silence_active = crossfade_smart_silence_on(&self.bus);
         self.leading_silence_skipped_frames = 0;
         self.max_leading_silence_frames = ((output_sample_rate.max(8_000) as usize)
             * MAX_LEADING_SILENCE_SKIP_MS as usize)
             / 1_000;
         self.mix_started_at = Some(std::time::Instant::now());
-        CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
+        self.bus
+            .crossfade_progress_per_mille
+            .store(0, Ordering::Release);
         let dur_ms = (total_frames as u64 * 1_000) / output_sample_rate.max(8_000) as u64;
         super::log_server::push_log(
             "INFO",
@@ -928,13 +1026,13 @@ impl CrossfadeEngine {
     ) {
         self.poll_cancel();
 
-        let cap_seq = CROSSFADE_CAPTURE_SEQ.load(Ordering::Acquire);
+        let cap_seq = self.bus.crossfade_capture_seq.load(Ordering::Acquire);
         if cap_seq == self.capture_seen {
             return;
         }
         self.capture_seen = cap_seq;
 
-        let cf_ms = crossfade_ms();
+        let cf_ms = crossfade_ms_on(&self.bus);
         if cf_ms == 0 {
             self.clear();
             return;
@@ -964,14 +1062,16 @@ impl CrossfadeEngine {
         self.capture_packets = 0;
         self.mix_pos_frames = 0;
         self.mix_total_frames = 0;
-        self.smart_silence_active = crossfade_smart_silence();
+        self.smart_silence_active = crossfade_smart_silence_on(&self.bus);
         self.underruns_at_handoff = current_underruns;
         let now = std::time::Instant::now();
         self.capture_started_at = Some(now);
         self.last_yield_at = Some(now);
         self.cushion_logged = false;
 
-        CROSSFADE_TAIL_SAMPLE_RATE.store(self.tail_sample_rate, Ordering::Release);
+        self.bus
+            .crossfade_tail_sample_rate
+            .store(self.tail_sample_rate, Ordering::Release);
         super::log_server::push_log(
             "INFO",
             &format!(
@@ -979,8 +1079,12 @@ impl CrossfadeEngine {
                 cf_ms, target_samples, needed_cushion, ring_buffered_samples, out_rate
             ),
         );
-        CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
-        CROSSFADE_PROGRESS_PER_MILLE.store(0, Ordering::Release);
+        self.bus
+            .crossfade_tail_captured_samples
+            .store(0, Ordering::Release);
+        self.bus
+            .crossfade_progress_per_mille
+            .store(0, Ordering::Release);
     }
 
     /// Processes a post-EQ/Limiter/Resampler (pre-volume!) stereo `f32` packet during capture.
@@ -1035,7 +1139,7 @@ impl CrossfadeEngine {
             for &s in &tail_slice[..take] {
                 self.tail.push(f32_to_s16_symmetric(s));
             }
-            CROSSFADE_TAIL_CAPTURED_SAMPLES.store(
+            self.bus.crossfade_tail_captured_samples.store(
                 self.tail.len().min(u32::MAX as usize) as u32,
                 Ordering::Release,
             );
@@ -1073,9 +1177,9 @@ impl CrossfadeEngine {
                         super::audio::current_ring_buffered_ms()
                     ),
                 );
-                // Only transition CAPTURING -> TAIL_READY so a concurrent cancel_crossfade()
+                // Only transition CAPTURING -> TAIL_READY so a concurrent cancel_crossfade_on(&self.bus)
                 // setting PHASE_IDLE can never be resurrected.
-                let _ = CROSSFADE_PHASE.compare_exchange(
+                let _ = self.bus.crossfade_phase.compare_exchange(
                     PHASE_CAPTURING,
                     PHASE_TAIL_READY,
                     Ordering::AcqRel,
@@ -1215,17 +1319,25 @@ impl CrossfadeEngine {
                     super::audio::current_ring_buffered_ms(),
                 ),
             );
-            let cf_ms = crossfade_ms();
+            let cf_ms = crossfade_ms_on(&self.bus);
             if cf_ms == 0 {
                 self.tail.shrink_to(0);
             }
-            CROSSFADE_TAIL_CAPTURED_SAMPLES.store(0, Ordering::Release);
-            CROSSFADE_PROGRESS_PER_MILLE.store(1_000, Ordering::Release);
-            CROSSFADE_PHASE.store(PHASE_IDLE, Ordering::Release);
+            self.bus
+                .crossfade_tail_captured_samples
+                .store(0, Ordering::Release);
+            self.bus
+                .crossfade_progress_per_mille
+                .store(1_000, Ordering::Release);
+            self.bus
+                .crossfade_phase
+                .store(PHASE_IDLE, Ordering::Release);
         } else {
             // Avoid 64-bit integer division (`__aeabi_uldivmod`) on Cortex-A9: use VFPv3 f32.
             let permille = ((self.mix_pos_frames as f32) * inv_total * 1_000.0) as u32;
-            CROSSFADE_PROGRESS_PER_MILLE.store(permille.min(999), Ordering::Relaxed);
+            self.bus
+                .crossfade_progress_per_mille
+                .store(permille.min(999), Ordering::Relaxed);
         }
 
         false
@@ -1259,7 +1371,7 @@ impl CrossfadeEngine {
         let new_len = (end + margin).min(self.tail.len()) & !1;
         if new_len < self.tail.len() {
             self.tail.truncate(new_len);
-            CROSSFADE_TAIL_CAPTURED_SAMPLES.store(
+            self.bus.crossfade_tail_captured_samples.store(
                 self.tail.len().min(u32::MAX as usize) as u32,
                 Ordering::Release,
             );
