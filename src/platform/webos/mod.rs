@@ -13,6 +13,7 @@ pub mod lifecycle;
 pub mod live_bridge;
 pub mod local_files;
 pub mod log_server;
+pub mod luna;
 pub mod pacing;
 pub mod paths;
 #[cfg(test)]

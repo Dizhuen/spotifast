@@ -1216,100 +1216,50 @@ pub fn shuffle_tracks_vec(
 /// Tries `tvpower/power/turnOffScreen` first and falls back to
 /// `settingsservice/setSystemSettings` (`energySaving: "screen_off"`), logging the result.
 pub fn webos_turn_screen(on: bool) {
-    let _ = thread::Builder::new()
-        .name("webos-luna-screen".to_string())
-        .spawn(move || {
-            let primary_uri = if on {
-                "luna://com.webos.service.tvpower/power/turnOnScreen"
-            } else {
-                "luna://com.webos.service.tvpower/power/turnOffScreen"
-            };
-            let primary_out = std::process::Command::new("luna-send")
-                .args(["-n", "1", primary_uri, "{}"])
-                .output();
-            let primary_ok = match &primary_out {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let ok = out.status.success() && stdout.contains(r#""returnValue":true"#);
-                    log_server::push_log(
-                        "INFO",
-                        &format!("[SLEEP] {primary_uri} -> ok={ok} resp={}", stdout.trim()),
-                    );
-                    ok
-                }
-                Err(e) => {
-                    log_server::push_log("WARN", &format!("[SLEEP] {primary_uri} failed: {e}"));
-                    false
-                }
-            };
-            if !on && !primary_ok {
-                let fallback_uri = "luna://com.webos.settingsservice/setSystemSettings";
-                let fallback_payload =
-                    r#"{"category":"picture","settings":{"energySaving":"screen_off"}}"#;
-                if let Ok(out) = std::process::Command::new("luna-send")
-                    .args(["-n", "1", fallback_uri, fallback_payload])
-                    .output()
-                {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    log_server::push_log(
-                        "INFO",
-                        &format!(
-                            "[SLEEP] fallback energySaving=screen_off -> {}",
-                            stdout.trim()
-                        ),
-                    );
-                }
-            }
-        });
+    let attempts = if on {
+        vec![("luna://com.webos.service.tvpower/power/turnOnScreen", "{}")]
+    } else {
+        vec![
+            ("luna://com.webos.service.tvpower/power/turnOffScreen", "{}"),
+            (
+                "luna://com.webos.settingsservice/setSystemSettings",
+                r#"{"category":"picture","settings":{"energySaving":"screen_off"}}"#,
+            ),
+        ]
+    };
+    crate::platform::webos::luna::LunaClient::global().call_first_succeeding_async(
+        "webos-luna-screen",
+        "SLEEP",
+        attempts,
+    );
 }
 
-/// Best-effort LG webOS 3.5 TV power-off via `luna-send` when the sleep timer expires.
-/// If private `powerOff` methods are denied on non-rooted TVs, reinforces hardware screen-off
-/// (`turnOffScreen` / `energySaving: "screen_off"`) so the panel remains completely dark.
+/// Best-effort LG webOS 3.5 TV power-off via unified Luna client when the sleep timer expires.
 pub fn webos_power_off_tv() {
-    let _ = thread::Builder::new()
-        .name("webos-luna-poweroff".to_string())
-        .spawn(|| {
-            let mut powered_off = false;
-            for (uri, payload) in [
-                (
-                    "luna://com.webos.service.tvpower/power/powerOff",
-                    r#"{"reason":"sleepTimer"}"#,
-                ),
-                (
-                    "luna://com.webos.service.power2/shutdown",
-                    r#"{"reason":"sleepTimer"}"#,
-                ),
-                (
-                    "luna://com.webos.service.systemservice/power/powerOff",
-                    r#"{"reason":"sleepTimer"}"#,
-                ),
-            ] {
-                match std::process::Command::new("luna-send")
-                    .args(["-n", "1", uri, payload])
-                    .output()
-                {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        let ok = out.status.success() && stdout.contains(r#""returnValue":true"#);
-                        log_server::push_log(
-                            "INFO",
-                            &format!("[SLEEP] {uri} -> ok={ok} resp={}", stdout.trim()),
-                        );
-                        if ok {
-                            powered_off = true;
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        log_server::push_log("WARN", &format!("[SLEEP] {uri} failed: {e}"));
-                    }
-                }
-            }
-            if !powered_off {
-                webos_turn_screen(false);
-            }
-        });
+    let attempts = vec![
+        (
+            "luna://com.webos.service.tvpower/power/powerOff",
+            r#"{"reason":"sleepTimer"}"#,
+        ),
+        (
+            "luna://com.webos.service.power2/shutdown",
+            r#"{"reason":"sleepTimer"}"#,
+        ),
+        (
+            "luna://com.webos.service.systemservice/power/powerOff",
+            r#"{"reason":"sleepTimer"}"#,
+        ),
+        ("luna://com.webos.service.tvpower/power/turnOffScreen", "{}"),
+        (
+            "luna://com.webos.settingsservice/setSystemSettings",
+            r#"{"category":"picture","settings":{"energySaving":"screen_off"}}"#,
+        ),
+    ];
+    crate::platform::webos::luna::LunaClient::global().call_first_succeeding_async(
+        "webos-luna-poweroff",
+        "SLEEP",
+        attempts,
+    );
 }
 
 /// Normalizes Spotify image/mosaic URIs into fetchable HTTPS CDN URLs.

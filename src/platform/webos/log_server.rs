@@ -446,11 +446,38 @@ pub fn hold_on_fatal_error(duration: Duration) {
     }
 }
 
+const MAX_HTTP_WORKERS: usize = 4;
+
 fn run_server_loop(listener: TcpListener) {
-    for stream in listener.incoming().flatten() {
+    use std::sync::atomic::AtomicUsize;
+    let active = Arc::new(AtomicUsize::new(0));
+    for mut stream in listener.incoming().flatten() {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        handle_client(stream);
+        let prev = active.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_HTTP_WORKERS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+            );
+            continue;
+        }
+        let active_clone = Arc::clone(&active);
+        let spawned = std::thread::Builder::new()
+            .name("webos-log-http".to_string())
+            .spawn(move || {
+                struct SlotGuard(Arc<AtomicUsize>);
+                impl Drop for SlotGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = SlotGuard(active_clone);
+                handle_client(stream);
+            });
+        if spawned.is_err() {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -692,5 +719,30 @@ mod tests {
         assert!(is_noisy_target("polling::epoll"));
         assert!(!is_noisy_target("spotifast::platform::webos"));
         assert!(!is_noisy_target("librespot_core::session"));
+    }
+}
+
+#[cfg(test)]
+mod stage1_tests {
+    use super::*;
+
+    #[test]
+    fn status_json_stays_responsive_under_slow_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let _ = std::thread::spawn(move || run_server_loop(listener));
+
+        let _slow = TcpStream::connect(addr).expect("connect slow client");
+
+        let mut fast = TcpStream::connect(addr).expect("connect fast client");
+        fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        fast.write_all(b"GET /status.json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        let _ = fast.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK, got: {resp}"
+        );
     }
 }

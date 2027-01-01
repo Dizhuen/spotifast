@@ -601,22 +601,10 @@ impl Default for LunaAudioFocusHook {
 impl LunaAudioFocusHook {
     /// Probes `libluna-service2.so` at runtime without `dlclose` (shared process-wide).
     pub fn probe() -> Self {
-        let candidates = [c"libluna-service2.so.3", c"libluna-service2.so"];
-        let mut found: usize = 0;
-        for cand in candidates {
-            unsafe {
-                let _ = libc::dlerror();
-                let handle = libc::dlopen(cand.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                if !handle.is_null() {
-                    let sym = libc::dlsym(handle, c"LSCallOneReply".as_ptr());
-                    if !sym.is_null() {
-                        found = handle as usize;
-                        break;
-                    }
-                }
-            }
+        let available = crate::platform::webos::luna::LunaClient::global().is_ls2_available();
+        Self {
+            luna_lib: usize::from(available),
         }
-        Self { luna_lib: found }
     }
 
     /// Returns `true` if `libluna-service2.so` was found and loaded at runtime.
