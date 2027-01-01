@@ -15,7 +15,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VERIFY_SCRIPT = Path(__file__).resolve().parent / "verify-binary.py"
-DEFAULT_SDK = Path("/working_dir/c_7e65ad5107373932/webos-sdk")
+DEFAULT_SDK = Path(os.environ.get("WEBOS_SDK_DIR", "/opt/webos-sdk"))
 WEBOS_SDK = Path(os.environ.get("WEBOS_SDK", str(DEFAULT_SDK)))
 WEBOS_SYSROOT = Path(
     os.environ.get(

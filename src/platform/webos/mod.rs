@@ -25,4 +25,5 @@ pub mod storage_cache;
 pub mod tls;
 pub mod tv_auth;
 pub mod tv_ui;
+pub mod util;
 pub mod visualizer;

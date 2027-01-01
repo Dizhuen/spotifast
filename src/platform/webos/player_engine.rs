@@ -5072,7 +5072,7 @@ mod tests {
 
         // Write standard 48 kHz 16-bit Stereo PCM WAV file
         let out_path = std::path::PathBuf::from(
-            "/working_dir/c_8f1ed205efb86d65/artifacts/file_generation/ttl=63d/output/spotifast_webos_crossfade_demo.wav",
+            std::env::temp_dir().join("spotifast_webos_crossfade_demo.wav"),
         );
         let data_bytes = (wav_pcm.len() * 2) as u32;
         let mut wav = Vec::with_capacity(44 + data_bytes as usize);

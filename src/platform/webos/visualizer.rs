@@ -3621,7 +3621,7 @@ mod tests {
     #[ignore]
     fn export_all_8_preset_screenshots() {
         let out_dir = std::path::PathBuf::from(
-            "/working_dir/c_8f1ed205efb86d65/artifacts/file_generation/ttl=63d/output",
+            std::env::temp_dir().join("spotifast_webos_visualizer_frames"),
         );
         std::fs::create_dir_all(&out_dir).unwrap();
 

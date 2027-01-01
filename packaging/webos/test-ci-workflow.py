@@ -80,7 +80,7 @@ def check_webos_workflow() -> None:
 
     # 6. Jobs
     jobs = data.get("jobs", {})
-    expected_jobs = ["desktop-regression", "webos-build-and-verify", "webos-release"]
+    expected_jobs = ["desktop-regression", "webos-visual-e2e", "webos-build-and-verify", "webos-clippy", "webos-release"]
     assert_true(list(jobs.keys()) == expected_jobs, f"Expected jobs {expected_jobs}, got {list(jobs.keys())}")
 
     # Job 1: desktop-regression (fast)
@@ -109,7 +109,6 @@ def check_webos_workflow() -> None:
         "packaging/webos/setup-sdk.sh",
         "packaging/webos/webos-env.sh",
         "cargo tree --locked --target armv7-unknown-linux-gnueabi --no-default-features --features",
-        "cargo clippy --locked --target armv7-unknown-linux-gnueabi --no-default-features --features",
         "cargo build --locked --target armv7-unknown-linux-gnueabi --no-default-features --features webos --release",
         "packaging/webos/verify-binary.py",
         "dist/webos-binary-metrics.json",
@@ -127,7 +126,7 @@ def check_webos_workflow() -> None:
 
     # Job 3: webos-release
     j3 = jobs["webos-release"]
-    assert_true(j3.get("needs") == ["desktop-regression", "webos-build-and-verify"], "webos-release needs mismatch")
+    assert_true(j3.get("needs") == ["desktop-regression", "webos-visual-e2e", "webos-clippy", "webos-build-and-verify"], "webos-release needs mismatch")
     j3_if = str(j3.get("if", ""))
     assert_true(
         "github.event_name == 'push'" in j3_if and "workflow_dispatch" in j3_if,
