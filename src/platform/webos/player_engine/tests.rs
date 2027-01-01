@@ -1,5 +1,4 @@
 use super::sink_bridge::EngineAudioSink;
-use super::watchdog::{EventContext, ReloadState, Watch, process_player_event};
 use super::*;
 use librespot_metadata::artist::{ArtistWithRole, ArtistsWithRole};
 

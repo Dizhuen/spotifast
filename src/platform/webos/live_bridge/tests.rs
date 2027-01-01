@@ -1,9 +1,7 @@
 use super::catalog_sync::next_spotify_api_path;
 use super::covers::BoundedTracklistCache;
-use super::covers::normalize_spotify_image_url;
 use super::lyrics_providers::{extract_genius_lines, parse_musixmatch_response};
 use super::parsers::*;
-use super::persistence::slice_queue_window;
 use super::queue_sync::QueueShufflePending;
 use super::queue_sync::cache_resolved_track;
 use super::queue_sync::{
@@ -12,7 +10,6 @@ use super::queue_sync::{
 use super::transport::parse_retry_after;
 use super::types::is_unresolved_track_title;
 use super::*;
-use serde_json::json;
 use std::time::Instant;
 
 #[test]
@@ -78,8 +75,6 @@ fn liked_cache_freshness_and_collection_uri_match_upstream() {
     );
     assert_eq!(liked_collection_uri(Some("   ")), None);
 }
-
-use super::*;
 
 #[test]
 fn next_spotify_api_path_strips_host_and_keeps_query() {
