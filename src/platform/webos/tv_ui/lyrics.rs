@@ -92,16 +92,16 @@ pub(super) fn render_lyrics_big_cover(
     let cover = Rect::from_min_size(column.min, Vec2::splat(side));
     let cover_center = cover.center();
     let radius = 10.0;
-    let trans_t = ease_out_cubic(state.track_trans_progress.clamp(0.0, 1.0));
+    let trans_t = ease_out_cubic(state.track_trans.progress.clamp(0.0, 1.0));
 
-    if state.track_trans_progress < 0.999 {
+    if state.track_trans.progress < 0.999 {
         let out_alpha = 1.0 - trans_t;
         let out_scale = 1.0 - 0.06 * trans_t;
         let out_rect = Rect::from_center_size(
             cover_center + Vec2::new(-28.0 * trans_t, 0.0),
             Vec2::splat(side * out_scale),
         );
-        let prev_url = state.track_trans_prev_cover_url.clone();
+        let prev_url = state.track_trans.prev_cover_url.clone();
         let prev_tex = state.resolve_cover_hq(prev_url.as_deref(), fallback_cover);
         paint_rounded_cover_alpha(ui.painter(), out_rect, prev_tex, radius, out_alpha);
 
@@ -136,9 +136,9 @@ pub(super) fn render_lyrics_big_cover(
     }
 
     let words = Rect::from_min_max(Pos2::new(column.left(), cover.bottom() + 18.0), column.max);
-    if state.track_trans_progress < 0.999 {
+    if state.track_trans.progress < 0.999 {
         let out_a = 1.0 - trans_t;
-        if !state.track_trans_prev_title.is_empty() && out_a > 0.02 {
+        if !state.track_trans.prev_title.is_empty() && out_a > 0.02 {
             let out_words = words.translate(Vec2::new(-18.0 * trans_t, 0.0));
             let mut out_text = ui.new_child(
                 egui::UiBuilder::new()
@@ -149,17 +149,18 @@ pub(super) fn render_lyrics_big_cover(
             out_text.spacing_mut().item_spacing.y = 4.0;
             out_text.add(
                 egui::Label::new(
-                    egui::RichText::new(&state.track_trans_prev_title)
+                    egui::RichText::new(&state.track_trans.prev_title)
                         .font(theme::semibold(22.0))
                         .color(Color32::WHITE),
                 )
                 .truncate(),
             );
             let prev_artist = state
-                .track_trans_prev_sub
+                .track_trans
+                .prev_sub
                 .split(" · ")
                 .next()
-                .unwrap_or(&state.track_trans_prev_sub);
+                .unwrap_or(&state.track_trans.prev_sub);
             out_text.add(
                 egui::Label::new(
                     egui::RichText::new(prev_artist)
@@ -481,8 +482,8 @@ pub(super) fn render_fullscreen_spotifast_lyrics(
         egui::Align::Min,
     );
 
-    let lyrics_trans_t = ease_out_cubic(state.track_trans_progress.clamp(0.0, 1.0));
-    let lyrics_dx = if state.track_trans_progress < 0.999 {
+    let lyrics_trans_t = ease_out_cubic(state.track_trans.progress.clamp(0.0, 1.0));
+    let lyrics_dx = if state.track_trans.progress < 0.999 {
         18.0 * (1.0 - lyrics_trans_t)
     } else {
         0.0
@@ -493,7 +494,7 @@ pub(super) fn render_fullscreen_spotifast_lyrics(
     )
     .translate(Vec2::new(lyrics_dx, 0.0));
     let mut content = ui.new_child(egui::UiBuilder::new().max_rect(lyrics_rect));
-    if state.track_trans_progress < 0.999 {
+    if state.track_trans.progress < 0.999 {
         content.multiply_opacity(lyrics_trans_t);
     }
 

@@ -379,11 +379,47 @@ fn split_large_mesh(
 /// Function pointer signature for `SDL_GL_GetProcAddress`.
 pub type GlGetProcAddressFn = unsafe extern "C" fn(proc: *const c_char) -> *const c_void;
 
-static REAL_GL_SHADER_SOURCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static REAL_GL_TEX_IMAGE_2D: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static REAL_GL_BUFFER_DATA: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static REAL_GL_DRAW_ELEMENTS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static DOWNCAST_U32_INDICES: AtomicBool = AtomicBool::new(false);
+/// Grouped global dispatch table for Mali-400 MP GLES 2.0 shims.
+/// Reset atomically via [`reset_gles_shims`] in `Drop for WebOsGlContext`
+/// before `gles_lib` (`libGLESv2.so.2`) is unloaded.
+struct GlesShimTable {
+    shader_source: AtomicPtr<c_void>,
+    tex_image_2d: AtomicPtr<c_void>,
+    buffer_data: AtomicPtr<c_void>,
+    draw_elements: AtomicPtr<c_void>,
+    downcast_u32_indices: AtomicBool,
+}
+
+impl GlesShimTable {
+    const fn new() -> Self {
+        Self {
+            shader_source: AtomicPtr::new(std::ptr::null_mut()),
+            tex_image_2d: AtomicPtr::new(std::ptr::null_mut()),
+            buffer_data: AtomicPtr::new(std::ptr::null_mut()),
+            draw_elements: AtomicPtr::new(std::ptr::null_mut()),
+            downcast_u32_indices: AtomicBool::new(false),
+        }
+    }
+
+    fn reset(&self) {
+        self.shader_source
+            .store(std::ptr::null_mut(), Ordering::SeqCst);
+        self.tex_image_2d
+            .store(std::ptr::null_mut(), Ordering::SeqCst);
+        self.buffer_data
+            .store(std::ptr::null_mut(), Ordering::SeqCst);
+        self.draw_elements
+            .store(std::ptr::null_mut(), Ordering::SeqCst);
+        self.downcast_u32_indices.store(false, Ordering::SeqCst);
+    }
+}
+
+static GLES_SHIMS: GlesShimTable = GlesShimTable::new();
+
+/// Clears all installed GLES 2.0 shim function pointers before unloading `libGLESv2.so.2`.
+pub fn reset_gles_shims() {
+    GLES_SHIMS.reset();
+}
 static FRAME_DRAW_CALLS: AtomicU32 = AtomicU32::new(0);
 static FRAME_TRIANGLES: AtomicU32 = AtomicU32::new(0);
 static FRAME_U32_DOWNCASTS: AtomicU32 = AtomicU32::new(0);
@@ -545,7 +581,7 @@ unsafe extern "C" fn webos_gl_shader_source(
     string: *const *const c_char,
     length: *const i32,
 ) {
-    let raw = REAL_GL_SHADER_SOURCE.load(Ordering::Acquire);
+    let raw = GLES_SHIMS.shader_source.load(Ordering::Acquire);
     if raw.is_null() {
         return;
     }
@@ -594,7 +630,7 @@ unsafe extern "C" fn webos_gl_tex_image_2d(
     ty: u32,
     pixels: *const c_void,
 ) {
-    let raw = REAL_GL_TEX_IMAGE_2D.load(Ordering::Acquire);
+    let raw = GLES_SHIMS.tex_image_2d.load(Ordering::Acquire);
     if raw.is_null() {
         return;
     }
@@ -622,13 +658,13 @@ unsafe extern "C" fn webos_gl_buffer_data(
     data: *const c_void,
     usage: u32,
 ) {
-    let raw = REAL_GL_BUFFER_DATA.load(Ordering::Acquire);
+    let raw = GLES_SHIMS.buffer_data.load(Ordering::Acquire);
     if raw.is_null() {
         return;
     }
     let real_fn: GlBufferDataFn = unsafe { std::mem::transmute(raw) };
     const GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
-    if DOWNCAST_U32_INDICES.load(Ordering::Relaxed)
+    if GLES_SHIMS.downcast_u32_indices.load(Ordering::Relaxed)
         && target == GL_ELEMENT_ARRAY_BUFFER
         && !data.is_null()
         && size > 0
@@ -655,13 +691,13 @@ unsafe extern "C" fn webos_gl_draw_elements(
     ty: u32,
     indices: *const c_void,
 ) {
-    let raw = REAL_GL_DRAW_ELEMENTS.load(Ordering::Acquire);
+    let raw = GLES_SHIMS.draw_elements.load(Ordering::Acquire);
     if raw.is_null() {
         return;
     }
     let real_fn: GlDrawElementsFn = unsafe { std::mem::transmute(raw) };
     record_draw_call(count.max(0) as u32 / 3);
-    let downcast = DOWNCAST_U32_INDICES.load(Ordering::Relaxed);
+    let downcast = GLES_SHIMS.downcast_u32_indices.load(Ordering::Relaxed);
     let fixed_ty = translate_draw_elements_type(ty, downcast);
     let fixed_indices = translate_draw_elements_offset(ty, indices, downcast);
     unsafe { real_fn(mode, count, fixed_ty, fixed_indices) };
@@ -710,6 +746,8 @@ impl GlesLib {
 
 impl Drop for GlesLib {
     fn drop(&mut self) {
+        // Clear GLES 2.0 shim function pointers before dlclose() unloads libGLESv2.so.2.
+        reset_gles_shims();
         unsafe {
             if !self.handle.is_null() {
                 libc::dlclose(self.handle);
@@ -762,19 +800,27 @@ pub fn create_webos_gl_context(
                 ptr = get_proc(cname.as_ptr());
             }
             if !ptr.is_null() && name == "glShaderSource" {
-                REAL_GL_SHADER_SOURCE.store(ptr.cast_mut(), Ordering::SeqCst);
+                GLES_SHIMS
+                    .shader_source
+                    .store(ptr.cast_mut(), Ordering::SeqCst);
                 return webos_gl_shader_source as *const () as *const c_void;
             }
             if !ptr.is_null() && is_gles2 && name == "glTexImage2D" {
-                REAL_GL_TEX_IMAGE_2D.store(ptr.cast_mut(), Ordering::SeqCst);
+                GLES_SHIMS
+                    .tex_image_2d
+                    .store(ptr.cast_mut(), Ordering::SeqCst);
                 return webos_gl_tex_image_2d as *const () as *const c_void;
             }
             if !ptr.is_null() && is_gles2 && name == "glBufferData" {
-                REAL_GL_BUFFER_DATA.store(ptr.cast_mut(), Ordering::SeqCst);
+                GLES_SHIMS
+                    .buffer_data
+                    .store(ptr.cast_mut(), Ordering::SeqCst);
                 return webos_gl_buffer_data as *const () as *const c_void;
             }
             if !ptr.is_null() && is_gles2 && name == "glDrawElements" {
-                REAL_GL_DRAW_ELEMENTS.store(ptr.cast_mut(), Ordering::SeqCst);
+                GLES_SHIMS
+                    .draw_elements
+                    .store(ptr.cast_mut(), Ordering::SeqCst);
                 return webos_gl_draw_elements as *const () as *const c_void;
             }
             ptr
@@ -782,7 +828,9 @@ pub fn create_webos_gl_context(
     });
 
     let capabilities = probe_gles_capabilities(&gl, negotiated);
-    DOWNCAST_U32_INDICES.store(capabilities.use_u16_indices, Ordering::SeqCst);
+    GLES_SHIMS
+        .downcast_u32_indices
+        .store(capabilities.use_u16_indices, Ordering::SeqCst);
 
     Ok(WebOsGlContext {
         gl,

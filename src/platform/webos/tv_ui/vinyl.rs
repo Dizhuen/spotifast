@@ -16,7 +16,7 @@ pub(super) fn render_vinyl_player(
     let turntable_cy = sheet_rect.center().y;
     let center = Pos2::new(turntable_cx, turntable_cy);
     let disc_r = (sheet_rect.height() * 0.34).clamp(180.0, 245.0);
-    let angle = state.vinyl_angle_rad;
+    let angle = state.vinyl.angle_rad;
 
     // 1. Soft platter drop shadow + brushed aluminum outer platter rim.
     painter.circle_filled(
@@ -96,7 +96,7 @@ pub(super) fn render_vinyl_player(
     painter.circle_filled(center, 6.0, Color32::from_rgb(0xD4, 0xD8, 0xE0));
     painter.circle_filled(center + Vec2::new(-1.5, -1.5), 2.2, Color32::WHITE);
 
-    if state.is_playing && state.player_open && !state.sleep_screen_blanked {
+    if state.is_playing && state.player_open && !state.sleep.screen_blanked {
         ui.ctx().request_repaint();
     }
 
@@ -106,7 +106,7 @@ pub(super) fn render_vinyl_player(
     let song_prog = state.timeline.visual_frac.clamp(0.0, 1.0);
     let pivot = Pos2::new(center.x + disc_r + 44.0, center.y - disc_r * 0.66);
     // Rest angle: straight down (+1.50 rad); outer groove: ~1.84 rad; inner groove: ~2.18 rad.
-    let arm_t = ease_out_cubic(state.vinyl_tonearm_t.clamp(0.0, 1.0));
+    let arm_t = ease_out_cubic(state.vinyl.tonearm_t.clamp(0.0, 1.0));
     let target_groove_ang = 1.84 + song_prog * 0.34;
     let arm_ang = 1.48 + (target_groove_ang - 1.48) * arm_t;
     let arm_len = disc_r * 1.18;

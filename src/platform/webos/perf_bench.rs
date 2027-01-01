@@ -251,7 +251,7 @@ fn bench_b_fullscreen_player_active() -> ScenarioMetrics {
     state.player_sheet_progress = 1.0;
     state.target_progress = 1.0;
     state.focus = TvFocusId::PlayerPlayPause;
-    state.track_trans_progress = 0.25;
+    state.track_trans.progress = 0.25;
     state.live.queue_tracks = Arc::new(make_tracks(12));
     state.live.queue_index = 0;
     run_ui_scenario("B_fullscreen_player_active", state, |frame, st| {
@@ -259,7 +259,7 @@ fn bench_b_fullscreen_player_active() -> ScenarioMetrics {
             np.position_ms = 239_000 + (frame as u32) * 120;
         }
         if frame % 12 == 0 {
-            st.track_trans_progress = 0.0;
+            st.track_trans.progress = 0.0;
         }
     })
 }
@@ -324,7 +324,7 @@ fn bench_d_milkdrop_visualizer_heavy() -> ScenarioMetrics {
 
 fn bench_e_screen_switching() -> ScenarioMetrics {
     let mut state = make_base_ui_state();
-    state.search_query = "bonobo".to_string();
+    state.search.query = "bonobo".to_string();
     state.live.search = Arc::new(LiveSearchResults {
         query: "bonobo".to_string(),
         loading: false,
@@ -521,7 +521,7 @@ fn bench_artist_50_discog_4cat() -> ScenarioMetrics {
     state.live.active_artist_albums = Arc::new(disc);
     state.live.active_artist_related = Arc::new(make_cards(5, LiveItemKind::Artist, "rel"));
     run_ui_scenario("H3_artist_50_discog_4cat", state, |frame, st| {
-        st.artist_disc_filter = (frame % 4) as u8;
+        st.artist.disc_filter = (frame % 4) as u8;
         st.handle_action(TvAction::Down);
     })
 }
@@ -529,8 +529,8 @@ fn bench_artist_50_discog_4cat() -> ScenarioMetrics {
 fn bench_search_heavy_kb() -> ScenarioMetrics {
     let mut state = make_base_ui_state();
     state.page = TvPage::Search;
-    state.search_query = "bonobo".to_string();
-    state.search_kb_open = true;
+    state.search.query = "bonobo".to_string();
+    state.search.kb_open = true;
     state.live.search = Arc::new(LiveSearchResults {
         query: "bonobo".to_string(),
         loading: false,

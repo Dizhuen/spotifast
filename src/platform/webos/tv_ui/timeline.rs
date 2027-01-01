@@ -1431,7 +1431,7 @@ pub(super) fn paint_up_next_droplet(
         return;
     }
 
-    let droplet_w = 264.0;
+    let droplet_w = TvLayoutMetrics::from_rect(sheet_rect).timeline_droplet_w;
     let droplet_h = 56.0;
     let slide_y = state.droplet.slide_y_px;
     let droplet_rect = Rect::from_min_size(

@@ -477,9 +477,9 @@ pub(super) fn render_sleep_mode_panel(
         theme::bold(20.0),
         palette.text,
     );
-    let status_text = if state.sleep_active {
-        if state.sleep_settings.timer_minutes > 0 {
-            let mins = (state.sleep_remaining_secs / 60.0).ceil() as u32;
+    let status_text = if state.sleep.active {
+        if state.sleep.settings.timer_minutes > 0 {
+            let mins = (state.sleep.remaining_secs / 60.0).ceil() as u32;
             format!("Активен · осталось ~{mins} мин")
         } else {
             "Активен · без таймера".to_string()
@@ -492,47 +492,47 @@ pub(super) fn render_sleep_mode_panel(
         Align2::RIGHT_TOP,
         status_text,
         theme::regular(12.5),
-        if state.sleep_active {
+        if state.sleep.active {
             TV_FOCUS_GREEN
         } else {
             palette.secondary
         },
     );
 
-    let timer_label = if state.sleep_settings.timer_minutes == 0 {
+    let timer_label = if state.sleep.settings.timer_minutes == 0 {
         "Выкл".to_string()
     } else {
-        format!("{} мин", state.sleep_settings.timer_minutes)
+        format!("{} мин", state.sleep.settings.timer_minutes)
     };
-    let screen_label = if state.sleep_settings.screen_off {
+    let screen_label = if state.sleep.settings.screen_off {
         "Вкл"
     } else {
         "Выкл"
     };
-    let power_label = if state.sleep_settings.power_off_tv {
+    let power_label = if state.sleep.settings.power_off_tv {
         "Вкл"
     } else {
         "Выкл"
     };
-    let peak_label = if state.sleep_settings.peak_limit_on {
-        format!("Вкл ({}%)", state.sleep_settings.peak_limit_pct)
+    let peak_label = if state.sleep.settings.peak_limit_on {
+        format!("Вкл ({}%)", state.sleep.settings.peak_limit_pct)
     } else {
-        format!("Выкл ({}%)", state.sleep_settings.peak_limit_pct)
+        format!("Выкл ({}%)", state.sleep.settings.peak_limit_pct)
     };
-    let preview_label = if state.sleep_peak_preview_secs > 0.0 {
+    let preview_label = if state.sleep.peak_preview_secs > 0.0 {
         format!(
             "Прослушивание… ({:.0} с)",
-            state.sleep_peak_preview_secs.ceil()
+            state.sleep.peak_preview_secs.ceil()
         )
     } else {
         "Нажмите OK (4 сек)".to_string()
     };
-    let primary_title = if state.sleep_active {
+    let primary_title = if state.sleep.active {
         "Остановить режим сна"
     } else {
         "Включить режим сна"
     };
-    let primary_val = if state.sleep_active {
+    let primary_val = if state.sleep.active {
         "Активен"
     } else {
         "Старт"
@@ -557,9 +557,9 @@ pub(super) fn render_sleep_mode_panel(
             Pos2::new(inner.left(), top_y + idx as f32 * (row_h + 6.0)),
             Vec2::new(inner.width(), row_h),
         );
-        let is_sel = focused_panel && state.sleep_focus_idx == idx;
+        let is_sel = focused_panel && state.sleep.focus_idx == idx;
         let bg = if idx == 0 {
-            if state.sleep_active {
+            if state.sleep.active {
                 Color32::from_rgba_unmultiplied(0x1D, 0xB9, 0x54, 48)
             } else if is_sel {
                 TV_FOCUS_GREEN
@@ -580,7 +580,7 @@ pub(super) fn render_sleep_mode_panel(
             ("sleep-row", idx),
         );
 
-        let fg = if idx == 0 && is_sel && !state.sleep_active {
+        let fg = if idx == 0 && is_sel && !state.sleep.active {
             Color32::from_rgb(0x0A, 0x14, 0x0E)
         } else {
             palette.text
@@ -592,9 +592,9 @@ pub(super) fn render_sleep_mode_panel(
             theme::semibold(14.0),
             fg,
         );
-        let val_color = if idx == 0 && is_sel && !state.sleep_active {
+        let val_color = if idx == 0 && is_sel && !state.sleep.active {
             Color32::from_rgb(0x0A, 0x14, 0x0E)
-        } else if (idx == 5 && state.sleep_peak_preview_secs > 0.0) || is_sel {
+        } else if (idx == 5 && state.sleep.peak_preview_secs > 0.0) || is_sel {
             TV_FOCUS_GREEN
         } else {
             palette.secondary
@@ -620,7 +620,7 @@ pub(super) fn render_player_sheet(
     _margin_x: f32,
     _margin_y: f32,
 ) {
-    if state.sleep_screen_blanked {
+    if state.sleep.screen_blanked {
         ui.painter()
             .rect_filled(sheet_rect, CornerRadius::ZERO, Color32::BLACK);
         return;
@@ -632,7 +632,7 @@ pub(super) fn render_player_sheet(
         let cover_colors = state
             .display_now_playing()
             .and_then(|n| n.image_url.as_deref())
-            .and_then(|u| state.live_cover_colors.get(u).copied())
+            .and_then(|u| state.covers.colors.get(u).copied())
             .unwrap_or_else(|| fallback_cover_gradient_from_accent(track.accent_rgb));
         const VIS_FRAME_INTERVAL: f32 = 1.0 / 30.0;
         let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.08);
@@ -744,7 +744,7 @@ pub(super) fn render_player_sheet(
     let player_tex = state.resolve_cover_hq(np_img.as_deref(), cover);
     let target_colors = np_img
         .as_deref()
-        .and_then(|u| state.live_cover_colors.get(u).copied())
+        .and_then(|u| state.covers.colors.get(u).copied())
         .unwrap_or_else(|| fallback_cover_gradient_from_accent(track.accent_rgb));
     let dt_bg = ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.1);
     let lerp_t = (1.0 - (-dt_bg * 12.0).exp()).clamp(0.0, 1.0);
@@ -770,7 +770,7 @@ pub(super) fn render_player_sheet(
     paint_cover_gradient_backdrop(ui.painter(), sheet_rect, cover_colors);
 
     // Full-screen Vinyl Turntable Player mode (triggered by configurable remote button).
-    if state.vinyl_open {
+    if state.vinyl.open {
         render_vinyl_player(ui, palette, state, &track, player_tex, sheet_rect);
         return;
     }
@@ -811,9 +811,9 @@ pub(super) fn render_player_sheet(
     let chrome_alpha = (1.0 - ease_out_cubic(state.idle_fade)).clamp(0.0, 1.0);
     if state.player_open
         && !state.queue_open
-        && !state.sleep_open
+        && !state.sleep.open
         && !state.visualizer_open
-        && !state.sleep_screen_blanked
+        && !state.sleep.screen_blanked
     {
         if state.idle_secs < 15.0 {
             let wait_ms = ((15.0 - state.idle_secs).max(0.05) * 1000.0) as u64;
@@ -823,7 +823,7 @@ pub(super) fn render_player_sheet(
             ui.ctx().request_repaint();
         }
     }
-    if state.sleep_active && state.sleep_settings.timer_minutes > 0 {
+    if state.sleep.active && state.sleep.settings.timer_minutes > 0 {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(1));
     }
@@ -872,15 +872,15 @@ pub(super) fn render_player_sheet(
         let cover_center = Pos2::new(inner.left() + left_col_w * 0.5, main_top + main_h * 0.5);
         let cover_rect = Rect::from_center_size(cover_center, Vec2::splat(cover_size));
 
-        let trans_t = ease_out_cubic(state.track_trans_progress.clamp(0.0, 1.0));
-        if state.track_trans_progress < 0.999 {
+        let trans_t = ease_out_cubic(state.track_trans.progress.clamp(0.0, 1.0));
+        if state.track_trans.progress < 0.999 {
             let out_alpha = 1.0 - trans_t;
             let out_scale = 1.0 - 0.06 * trans_t;
             let out_rect = Rect::from_center_size(
                 cover_center + Vec2::new(-28.0 * trans_t, 0.0),
                 Vec2::splat(cover_size * out_scale),
             );
-            let prev_url = state.track_trans_prev_cover_url.clone();
+            let prev_url = state.track_trans.prev_cover_url.clone();
             let prev_tex = state.resolve_cover_hq(prev_url.as_deref(), cover);
             paint_rounded_cover_alpha(ui.painter(), out_rect, prev_tex, 20.0, out_alpha);
 
@@ -919,8 +919,8 @@ pub(super) fn render_player_sheet(
                 q_ui.multiply_opacity(0.2 + 0.8 * q_t);
             }
             render_player_queue_panel(&mut q_ui, palette, state, cover, q_rect);
-        } else if state.sleep_open {
-            let sl_t = ease_out_cubic(state.sleep_panel_visual.clamp(0.0, 1.0));
+        } else if state.sleep.open {
+            let sl_t = ease_out_cubic(state.sleep.panel_visual.clamp(0.0, 1.0));
             let sl_rect = panel_rect.translate(Vec2::new(22.0 * (1.0 - sl_t), 0.0));
             let mut sl_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect.expand(24.0)));
             if sl_t < 0.995 {
@@ -950,7 +950,7 @@ pub(super) fn render_player_sheet(
             let timeline_cf_glow = state.timeline.crossfade_glow.clamp(0.0, 1.0);
             if state.is_playing
                 && state.player_open
-                && !state.sleep_screen_blanked
+                && !state.sleep.screen_blanked
                 && !state.visualizer_open
             {
                 // Locked 60 FPS timeline & droplet progression while the player is visible and playing.
@@ -985,22 +985,22 @@ pub(super) fn render_player_sheet(
                     None,
                 )
             };
-            if state.track_trans_progress < 0.999 {
-                let trans_t = ease_out_cubic(state.track_trans_progress.clamp(0.0, 1.0));
+            if state.track_trans.progress < 0.999 {
+                let trans_t = ease_out_cubic(state.track_trans.progress.clamp(0.0, 1.0));
                 let out_a = 1.0 - trans_t;
-                if !state.track_trans_prev_title.is_empty() && out_a > 0.02 {
+                if !state.track_trans.prev_title.is_empty() && out_a > 0.02 {
                     let out_y = right_top - 14.0 * trans_t;
                     ui.painter().text(
                         Pos2::new(right_left, out_y),
                         Align2::LEFT_TOP,
-                        truncate_chars(&state.track_trans_prev_title, 26),
+                        truncate_chars(&state.track_trans.prev_title, 26),
                         theme::bold(42.0),
                         palette.text.gamma_multiply(out_a),
                     );
                     ui.painter().text(
                         Pos2::new(right_left, out_y + 54.0),
                         Align2::LEFT_TOP,
-                        truncate_chars(&state.track_trans_prev_sub, 40),
+                        truncate_chars(&state.track_trans.prev_sub, 40),
                         theme::regular(22.0),
                         palette.secondary.gamma_multiply(out_a),
                     );
@@ -1268,7 +1268,7 @@ pub(super) fn render_player_sheet(
             TvFocusId::PlayerSleep,
             Icon::Moon,
             "Сон",
-            state.sleep_open || state.sleep_active,
+            state.sleep.open || state.sleep.active,
         ),
         (TvFocusId::PlayerClose, Icon::ChevronDown, "Свернуть", false),
     ];
@@ -1344,9 +1344,9 @@ pub(super) fn render_player_sheet(
     }
 
     // Top-right Up-Next droplet (pure stateless render from state.droplet).
-    if !state.sleep_screen_blanked
+    if !state.sleep.screen_blanked
         && !state.queue_open
-        && !state.sleep_open
+        && !state.sleep.open
         && !state.visualizer_open
         && let Some(next_tr) = state.droplet.visible_track(state.up_next_track())
     {

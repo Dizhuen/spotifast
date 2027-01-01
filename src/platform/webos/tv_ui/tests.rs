@@ -33,7 +33,7 @@ fn toggle_shuffle_and_cycle_repeat_survive_stale_live_snapshot() {
 
     // Settle initial default transitions & input tail; toast alone must not force 60fps loop.
     st.page_trans_progress = 1.0;
-    st.track_trans_progress = 1.0;
+    st.track_trans.progress = 1.0;
     st.input_active_tail_secs = 0.0;
     st.player_sheet_progress = st.target_progress;
     assert!(st.status_toast.is_some());
@@ -275,14 +275,14 @@ fn settings_eq_sleep_idle_fade_and_lyrics_dpad_work() {
     s.open_player();
     s.focus = TvFocusId::PlayerSleep;
     s.handle_action(TvAction::Select);
-    assert!(s.sleep_open);
+    assert!(s.sleep.open);
     assert_eq!(s.focus, TvFocusId::PlayerPanel);
-    s.sleep_focus_idx = 5; // Preview peak
+    s.sleep.focus_idx = 5; // Preview peak
     s.handle_action(TvAction::Select);
-    assert!(s.sleep_peak_preview_secs > 3.5);
+    assert!(s.sleep.peak_preview_secs > 3.5);
     s.handle_action(TvAction::Back);
     assert_eq!(s.focus, TvFocusId::PlayerSleep);
-    s.sleep_open = false;
+    s.sleep.open = false;
 
     // Idle fade triggers after 15 seconds of inactivity in the player.
     for _ in 0..80 {
@@ -463,30 +463,30 @@ fn search_keyboard_7x4_ru_en_and_dispatch() {
     state.focus = TvFocusId::TopSearch;
     state.handle_action(TvAction::Select);
     assert_eq!(state.page, TvPage::Search);
-    assert!(state.search_kb_open);
-    assert!(!state.search_kb_ru);
+    assert!(state.search.kb_open);
+    assert!(!state.search.kb_ru);
 
     // Type 'a' (row 0, col 0)
     state.handle_action(TvAction::Select);
-    assert_eq!(state.search_query, "a");
+    assert_eq!(state.search.query, "a");
 
     // Switch to RU (row 4, col 0 in EN)
-    state.search_kb_row = 4;
-    state.search_kb_col = 0;
+    state.search.kb_row = 4;
+    state.search.kb_col = 0;
     state.handle_action(TvAction::Select);
-    assert!(state.search_kb_ru);
+    assert!(state.search.kb_ru);
 
     // Type 'а' (row 0, col 0 in RU)
-    state.search_kb_row = 0;
-    state.search_kb_col = 0;
+    state.search.kb_row = 0;
+    state.search.kb_col = 0;
     state.handle_action(TvAction::Select);
-    assert_eq!(state.search_query, "aа");
+    assert_eq!(state.search.query, "aа");
 
     // Submit search (row 4, col 6 in RU)
-    state.search_kb_row = 4;
-    state.search_kb_col = 6;
+    state.search.kb_row = 4;
+    state.search.kb_col = 6;
     state.handle_action(TvAction::Select);
-    assert!(!state.search_kb_open);
+    assert!(!state.search.kb_open);
     assert!(state.pending_live_commands.iter().any(|c| matches!(
         c,
         LiveCommand::Search { query } if query == "aа"
@@ -595,8 +595,8 @@ fn search_filter_chips_navigate_switch_and_activate() {
     s.handle_action(TvAction::Right);
     assert_eq!(s.focus, TvFocusId::GridCard(SEARCH_CHIP_BASE + 1));
     s.handle_action(TvAction::Select);
-    assert_eq!(s.search_filter, 1);
-    assert_eq!(s.search_scroll_offset, 0);
+    assert_eq!(s.search.filter, 1);
+    assert_eq!(s.search.scroll_offset, 0);
 
     // Down enters tracks list and scrolls beyond row 7 into track 8.
     s.handle_action(TvAction::Down);
@@ -605,7 +605,7 @@ fn search_filter_chips_navigate_switch_and_activate() {
         s.handle_action(TvAction::Down);
     }
     assert_eq!(s.focus, TvFocusId::GridCard(7));
-    assert_eq!(s.search_scroll_offset, 1);
+    assert_eq!(s.search.scroll_offset, 1);
     let menu_track = s.focused_track_for_menu().expect("track context menu");
     assert_eq!(menu_track.0.uri, "spotify:track:8");
 
@@ -620,8 +620,8 @@ fn search_filter_chips_navigate_switch_and_activate() {
     // Switch to "Исполнители" (13), navigate Down to grid.
     s.focus = TvFocusId::GridCard(SEARCH_CHIP_BASE + 2);
     s.handle_action(TvAction::Select);
-    assert_eq!(s.search_filter, 2);
-    assert_eq!(s.search_scroll_offset, 0);
+    assert_eq!(s.search.filter, 2);
+    assert_eq!(s.search.scroll_offset, 0);
     s.handle_action(TvAction::Down);
     assert_eq!(s.focus, TvFocusId::GridCard(0));
     s.handle_action(TvAction::Right);
@@ -750,27 +750,27 @@ fn repeat_one_shuffle_anchor_idle_skip_and_up_next_work() {
     assert!(s.up_next_track().is_none());
 
     // Sleep timer fades audio smoothly during the final 30s and NEVER wakes the screen on expiry.
-    s.sleep_settings.timer_minutes = 1;
-    s.sleep_settings.screen_off = true;
-    s.sleep_settings.power_off_tv = false;
+    s.sleep.settings.timer_minutes = 1;
+    s.sleep.settings.screen_off = true;
+    s.sleep.settings.power_off_tv = false;
     s.is_playing = true;
     s.start_sleep_mode();
-    assert!(s.sleep_screen_blanked);
-    s.sleep_remaining_secs = 15.0;
+    assert!(s.sleep.screen_blanked);
+    s.sleep.remaining_secs = 15.0;
     s.tick(0.1);
     let mid_fade = crate::platform::webos::audio::sleep_fade_gain();
     assert!(mid_fade > 0.2 && mid_fade < 0.8);
-    s.sleep_remaining_secs = 0.05;
+    s.sleep.remaining_secs = 0.05;
     s.tick(0.1);
     assert!(!s.is_playing);
-    assert!(!s.sleep_active);
+    assert!(!s.sleep.active);
     assert!(
-        s.sleep_screen_blanked,
+        s.sleep.screen_blanked,
         "sleep timer expiry must keep the screen completely black"
     );
     // Pressing any key in the morning wakes the screen and restores full audio gain.
     s.handle_action(TvAction::Select);
-    assert!(!s.sleep_screen_blanked);
+    assert!(!s.sleep.screen_blanked);
     assert!((crate::platform::webos::audio::sleep_fade_gain() - 1.0).abs() < 0.01);
 }
 

@@ -377,7 +377,7 @@ pub(super) fn render_top_bar(
     }
 
     // Search bar pill.
-    let droplet_w = 296.0;
+    let droplet_w = TvLayoutMetrics::from_rect(main_rect).droplet_w;
     let settings_center = Pos2::new(main_rect.right() - droplet_w - 28.0, center_y);
     let search_left = main_rect.left() + 90.0;
     let search_w = (settings_center.x - 28.0 - search_left).clamp(180.0, 340.0);
@@ -410,8 +410,8 @@ pub(super) fn render_top_bar(
     ui.painter().text(
         Pos2::new(search_rect.left() + 36.0, search_rect.center().y),
         Align2::LEFT_CENTER,
-        if !state.search_query.is_empty() {
-            state.search_query.as_str()
+        if !state.search.query.is_empty() {
+            state.search.query.as_str()
         } else if !state.is_live_active() && state.page == TvPage::Search {
             "Bonobo"
         } else {

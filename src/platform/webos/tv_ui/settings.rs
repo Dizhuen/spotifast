@@ -128,7 +128,7 @@ pub(super) fn render_page_settings(
             palette,
             state,
             detail_rect,
-            !state.player_open && state.settings_keymap_focused,
+            !state.player_open && state.keymap_ui.focused,
         );
         return;
     }
@@ -389,7 +389,7 @@ pub(super) fn render_keymap_settings_panel(
         Pos2::new(inner.left(), inner.top() + 54.0),
         Vec2::new(320.0, 38.0),
     );
-    let reset_focused = panel_focused && state.keymap_focus_idx == 0;
+    let reset_focused = panel_focused && state.keymap_ui.focus_idx == 0;
     ui.painter().rect_filled(
         reset_rect,
         CornerRadius::same(10),
@@ -421,7 +421,7 @@ pub(super) fn render_keymap_settings_panel(
     let row_gap = 6.0_f32;
     let clear_w = 96.0_f32;
     let total_actions = TvAction::ALL_BINDABLE.len();
-    let start = state.keymap_scroll.min(total_actions.saturating_sub(1));
+    let start = state.keymap_ui.scroll.min(total_actions.saturating_sub(1));
 
     for vis_i in 0..VISIBLE_ROWS {
         let act_idx = start + vis_i;
@@ -440,9 +440,9 @@ pub(super) fn render_keymap_settings_panel(
             Pos2::new(main_rect.right() + 10.0, y),
             Vec2::new(clear_w, row_h),
         );
-        let row_selected = panel_focused && state.keymap_focus_idx == act_idx + 1;
-        let main_focused = row_selected && state.keymap_col == 0;
-        let clear_focused = row_selected && state.keymap_col == 1;
+        let row_selected = panel_focused && state.keymap_ui.focus_idx == act_idx + 1;
+        let main_focused = row_selected && state.keymap_ui.col == 0;
+        let clear_focused = row_selected && state.keymap_ui.col == 1;
 
         ui.painter().rect_filled(
             main_rect,
@@ -520,7 +520,7 @@ pub(super) fn render_keymap_settings_panel(
         Align2::RIGHT_BOTTOM,
         format!(
             "{} / {}",
-            state.keymap_focus_idx.min(total_actions),
+            state.keymap_ui.focus_idx.min(total_actions),
             total_actions
         ),
         theme::regular(12.5),

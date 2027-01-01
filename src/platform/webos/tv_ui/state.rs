@@ -1,5 +1,107 @@
 use super::*;
 
+#[derive(Default)]
+pub struct SearchUiState {
+    pub query: String,
+    pub filter: u8,
+    pub scroll_offset: usize,
+    pub kb_open: bool,
+    pub kb_ru: bool,
+    pub kb_row: usize,
+    pub kb_col: usize,
+    pub kb_visual: f32,
+}
+
+#[derive(Default)]
+pub struct ArtistUiState {
+    pub disc_filter: u8,
+    pub show_all_tracks: bool,
+    pub scroll_y: f32,
+    pub scroll_target_y: f32,
+    pub chip_visual: f32,
+}
+
+#[derive(Default)]
+pub struct VinylUiState {
+    pub open: bool,
+    pub angle_rad: f32,
+    pub rpm_factor: f32,
+    pub tonearm_t: f32,
+}
+
+pub struct SleepUiState {
+    pub open: bool,
+    pub settings: SleepSettings,
+    pub active: bool,
+    pub screen_blanked: bool,
+    pub remaining_secs: f32,
+    pub focus_idx: usize,
+    pub peak_preview_secs: f32,
+    pub(super) fade_gain: f32,
+    pub panel_visual: f32,
+}
+
+impl Default for SleepUiState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            settings: SleepSettings::default(),
+            active: false,
+            screen_blanked: false,
+            remaining_secs: 0.0,
+            focus_idx: 0,
+            peak_preview_secs: 0.0,
+            fade_gain: 1.0,
+            panel_visual: 0.0,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct KeymapUiState {
+    pub focused: bool,
+    pub focus_idx: usize,
+    pub col: u8,
+    pub scroll: usize,
+    pub capture_action: Option<TvAction>,
+}
+
+#[derive(Default)]
+pub struct CoverCacheState {
+    pub textures: CoverTextureMap,
+    pub colors: HashMap<String, [[u8; 3]; 2]>,
+    pub requested: HashSet<String>,
+    pub requested_hq: HashSet<String>,
+    pub(super) lru_tick: u64,
+    pub(super) last_used: HashMap<String, u64>,
+}
+
+pub struct TrackTransState {
+    pub progress: f32,
+    pub prev_title: String,
+    pub prev_sub: String,
+    pub prev_cover_url: Option<String>,
+    pub last_uri: Option<String>,
+    pub last_title: String,
+    pub last_sub: String,
+    pub last_cover_url: Option<String>,
+}
+
+impl Default for TrackTransState {
+    fn default() -> Self {
+        Self {
+            progress: 1.0,
+            prev_title: String::new(),
+            prev_sub: String::new(),
+            prev_cover_url: None,
+            last_uri: None,
+            last_title: String::new(),
+            last_sub: String::new(),
+            last_cover_url: None,
+        }
+    }
+}
+
 pub struct TvUiState {
     pub page: TvPage,
     pub focus: TvFocusId,
@@ -13,20 +115,11 @@ pub struct TvUiState {
     pub settings_sleep_focused: bool,
     pub settings_timer_focused: bool,
     pub timer_focus_idx: usize,
-    pub settings_keymap_focused: bool,
-    pub keymap_focus_idx: usize,
-    pub keymap_col: u8,
-    pub keymap_scroll: usize,
-    pub keymap_capture_action: Option<TvAction>,
     pub keymap: KeymapConfig,
     /// Set by `TvAction::ExitApp` so `shell.rs` triggers a clean `LifecycleEvent::Quit`.
     pub exit_requested: bool,
     pub scheduled_timer: ScheduledTrackTimer,
     pub timer_check_accum: f32,
-    pub vinyl_open: bool,
-    pub vinyl_angle_rad: f32,
-    pub vinyl_rpm_factor: f32,
-    pub vinyl_tonearm_t: f32,
     pub status_toast: Option<(String, f32)>,
     pub track_menu: Option<TrackMenuState>,
     pub player_open: bool,
@@ -58,13 +151,6 @@ pub struct TvUiState {
     pub visualizer_osd_secs: f32,
     pub(super) droplet: DropletOutlineController,
     pub(super) input_active_tail_secs: f32,
-    pub sleep_open: bool,
-    pub sleep_settings: SleepSettings,
-    pub sleep_active: bool,
-    pub sleep_screen_blanked: bool,
-    pub sleep_remaining_secs: f32,
-    pub sleep_focus_idx: usize,
-    pub sleep_peak_preview_secs: f32,
     pub current_track_idx: usize,
     pub progress_secs: u32,
     pub track_scroll_offset: usize,
@@ -72,12 +158,9 @@ pub struct TvUiState {
     pub queue_cursor: usize,
     pub queue_scroll_visual: f32,
     pub muted: bool,
-    pub(super) sleep_fade_gain: f32,
     pub(super) pcm_buf: [f32; 512],
     pub(super) qr_tex: QrTexSlot,
     pub(super) lyrics_galley_cache: LyricsGalleyCache,
-    pub(super) cover_lru_tick: u64,
-    pub(super) cover_last_used: HashMap<String, u64>,
     pub(super) last_repeat_at: Option<std::time::Instant>,
     pub(super) nav_history: Vec<TvPage>,
     pub(super) nav_forward: Vec<TvPage>,
@@ -107,17 +190,6 @@ pub struct TvUiState {
     pub eq_preset_idx: usize,
     pub eq_focus_idx: usize,
     pub last_lyrics_uri: Option<String>,
-    pub search_query: String,
-    pub search_filter: u8,
-    pub search_scroll_offset: usize,
-    pub search_kb_open: bool,
-    pub search_kb_ru: bool,
-    pub search_kb_row: usize,
-    pub search_kb_col: usize,
-    pub artist_disc_filter: u8,
-    pub artist_show_all_tracks: bool,
-    pub artist_scroll_y: f32,
-    pub artist_scroll_target_y: f32,
     pub sidebar_scroll: usize,
     pub sidebar_scroll_visual: f32,
     pub library_scroll_row: usize,
@@ -129,31 +201,23 @@ pub struct TvUiState {
     pub page_trans_progress: f32,
     pub page_trans_dir: f32,
     /// Fluid pill indicator sliders for filter chips & sub-panels.
-    pub artist_chip_visual: f32,
     pub library_chip_visual: f32,
     pub queue_panel_visual: f32,
-    pub sleep_panel_visual: f32,
     pub lyrics_panel_visual: f32,
-    pub search_kb_visual: f32,
     /// Track-to-track transition animation (0.0 -> 1.0 over 0.42s).
-    pub track_trans_progress: f32,
-    pub track_trans_prev_title: String,
-    pub track_trans_prev_sub: String,
-    pub track_trans_prev_cover_url: Option<String>,
-    pub track_trans_last_uri: Option<String>,
-    pub track_trans_last_title: String,
-    pub track_trans_last_sub: String,
-    pub track_trans_last_cover_url: Option<String>,
     pub auth_snapshot: AuthUiSnapshot,
     pub auth_qr: Option<QrMatrix>,
     pub auth_companion_url: Option<String>,
     pub auth_action_pending: Option<TvAuthCommand>,
     pub live: LiveCatalogSnapshot,
-    pub live_covers: CoverTextureMap,
-    pub live_cover_colors: HashMap<String, [[u8; 3]; 2]>,
-    pub requested_covers: HashSet<String>,
-    pub requested_hq_covers: HashSet<String>,
     pub pending_live_commands: Vec<LiveCommand>,
+    pub search: SearchUiState,
+    pub artist: ArtistUiState,
+    pub vinyl: VinylUiState,
+    pub sleep: SleepUiState,
+    pub keymap_ui: KeymapUiState,
+    pub covers: CoverCacheState,
+    pub track_trans: TrackTransState,
 }
 
 impl Default for TvUiState {
@@ -171,11 +235,6 @@ impl Default for TvUiState {
             settings_sleep_focused: false,
             settings_timer_focused: false,
             timer_focus_idx: 0,
-            settings_keymap_focused: false,
-            keymap_focus_idx: 0,
-            keymap_col: 0,
-            keymap_scroll: 0,
-            keymap_capture_action: None,
             exit_requested: false,
             keymap: {
                 let dirs = crate::platform::webos::paths::discover();
@@ -188,10 +247,6 @@ impl Default for TvUiState {
                 )
             },
             timer_check_accum: 0.0,
-            vinyl_open: false,
-            vinyl_angle_rad: 0.0,
-            vinyl_rpm_factor: 0.0,
-            vinyl_tonearm_t: 0.0,
             status_toast: None,
             track_menu: None,
             player_open: false,
@@ -223,13 +278,6 @@ impl Default for TvUiState {
             visualizer_osd_secs: 0.0,
             droplet: DropletOutlineController::default(),
             input_active_tail_secs: 0.0,
-            sleep_open: false,
-            sleep_settings: SleepSettings::default(),
-            sleep_active: false,
-            sleep_screen_blanked: false,
-            sleep_remaining_secs: 0.0,
-            sleep_focus_idx: 0,
-            sleep_peak_preview_secs: 0.0,
             current_track_idx: 0, // Rosewood — Bonobo
             progress_secs: 83,    // 01:23 / 03:00
             track_scroll_offset: 0,
@@ -237,12 +285,9 @@ impl Default for TvUiState {
             queue_cursor: 0,
             queue_scroll_visual: 0.0,
             muted: false,
-            sleep_fade_gain: 1.0,
             pcm_buf: [0.0; 512],
             qr_tex: QrTexSlot(None),
             lyrics_galley_cache: LyricsGalleyCache::default(),
-            cover_lru_tick: 0,
-            cover_last_used: HashMap::new(),
             last_repeat_at: None,
             nav_history: Vec::new(),
             nav_forward: Vec::new(),
@@ -272,17 +317,6 @@ impl Default for TvUiState {
             eq_preset_idx: 0,
             eq_focus_idx: 0,
             last_lyrics_uri: None,
-            search_query: String::new(),
-            search_filter: 0,
-            search_scroll_offset: 0,
-            search_kb_open: false,
-            search_kb_ru: false,
-            search_kb_row: 0,
-            search_kb_col: 0,
-            artist_disc_filter: 0,
-            artist_show_all_tracks: false,
-            artist_scroll_y: 0.0,
-            artist_scroll_target_y: 0.0,
             sidebar_scroll: 0,
             sidebar_scroll_visual: 0.0,
             library_scroll_row: 0,
@@ -292,30 +326,22 @@ impl Default for TvUiState {
             home_scroll_target_y: 0.0,
             page_trans_progress: 1.0,
             page_trans_dir: 1.0,
-            artist_chip_visual: 0.0,
             library_chip_visual: 0.0,
             queue_panel_visual: 0.0,
-            sleep_panel_visual: 0.0,
             lyrics_panel_visual: 0.0,
-            search_kb_visual: 0.0,
-            track_trans_progress: 1.0,
-            track_trans_prev_title: String::new(),
-            track_trans_prev_sub: String::new(),
-            track_trans_prev_cover_url: None,
-            track_trans_last_uri: None,
-            track_trans_last_title: String::new(),
-            track_trans_last_sub: String::new(),
-            track_trans_last_cover_url: None,
             auth_snapshot: AuthUiSnapshot::default(),
             auth_qr: None,
             auth_companion_url: None,
             auth_action_pending: None,
             live: LiveCatalogSnapshot::default(),
-            live_covers: CoverTextureMap::default(),
-            live_cover_colors: HashMap::new(),
-            requested_covers: HashSet::new(),
-            requested_hq_covers: HashSet::new(),
             pending_live_commands: Vec::new(),
+            search: SearchUiState::default(),
+            artist: ArtistUiState::default(),
+            vinyl: VinylUiState::default(),
+            sleep: SleepUiState::default(),
+            keymap_ui: KeymapUiState::default(),
+            covers: CoverCacheState::default(),
+            track_trans: TrackTransState::default(),
         }
     }
 }
@@ -499,7 +525,7 @@ impl TvUiState {
     /// Loads persisted Sleep Mode settings from the webOS config directory.
     pub fn load_saved_sleep(&mut self) {
         let dirs = crate::platform::webos::paths::discover();
-        self.sleep_settings =
+        self.sleep.settings =
             crate::platform::webos::live_bridge::load_persisted_sleep(&dirs.config);
     }
 
@@ -512,7 +538,7 @@ impl TvUiState {
 
     pub(super) fn persist_and_sync_sleep(&mut self) {
         self.pending_live_commands
-            .push(LiveCommand::UpdateSleep(self.sleep_settings));
+            .push(LiveCommand::UpdateSleep(self.sleep.settings));
         self.sync_sleep_peak_limiter();
     }
 
@@ -539,10 +565,10 @@ impl TvUiState {
 
     /// Frees all GPU texture handles held by the TV UI (e.g. on GL context loss or suspend).
     pub fn clear_gpu_textures(&mut self) {
-        self.live_covers.clear();
-        self.requested_covers.clear();
-        self.requested_hq_covers.clear();
-        self.cover_last_used.clear();
+        self.covers.textures.clear();
+        self.covers.requested.clear();
+        self.covers.requested_hq.clear();
+        self.covers.last_used.clear();
         self.visualizer_tex.0 = None;
         self.qr_tex.0 = None;
         self.lyrics_galley_cache = LyricsGalleyCache::default();
@@ -553,6 +579,49 @@ impl TvUiState {
         self.evict_covers_for_vram_budget(6, max_entries);
     }
 
+    /// Byte-weighted LRU cover eviction for Mali-400 VRAM pressure (`tex_report.over_budget`),
+    /// computing actual `[w, h] * 4` RGBA8 texture bytes and evicting oldest covers until
+    /// total cover VRAM is under `target_bytes` (preserving at least 2 active covers).
+    pub fn evict_covers_until_under_bytes(&mut self, target_bytes: usize) {
+        let mut total_bytes: usize = self
+            .covers
+            .textures
+            .values()
+            .map(|h| {
+                let [w, hh] = h.resolution();
+                w.saturating_mul(hh).saturating_mul(4)
+            })
+            .sum();
+        if total_bytes <= target_bytes {
+            return;
+        }
+        let mut entries: Vec<(String, u64, usize)> = self
+            .covers
+            .textures
+            .iter()
+            .map(|(k, h)| {
+                let [w, hh] = h.resolution();
+                let bytes = w.saturating_mul(hh).saturating_mul(4);
+                (
+                    k.clone(),
+                    self.covers.last_used.get(k).copied().unwrap_or(0),
+                    bytes,
+                )
+            })
+            .collect();
+        entries.sort_unstable_by_key(|(_, tick, _)| *tick);
+        for (url, _, bytes) in entries {
+            if total_bytes <= target_bytes || self.covers.textures.len() <= 2 {
+                break;
+            }
+            self.covers.textures.remove(&url);
+            self.covers.last_used.remove(&url);
+            self.covers.requested.remove(&url);
+            self.covers.requested_hq.remove(&url);
+            total_bytes = total_bytes.saturating_sub(bytes);
+        }
+    }
+
     /// Dual-tier VRAM-safe LRU cover eviction for Mali-400 (48 MiB VRAM ceiling):
     /// - Caps high-resolution (`> 256px`, e.g. `640×640` = 1.64 MiB) covers at `max_hq`
     ///   (max ~9.8 MiB VRAM while keeping full 640×640 quality for current/prev/next tracks).
@@ -561,49 +630,61 @@ impl TvUiState {
         const HQ_SIDE_THRESHOLD: usize = 256;
         // 1. Cap HQ (>256px) textures separately so 640×640 covers never exhaust Mali-400 VRAM.
         let mut hq_entries: Vec<(String, u64)> = self
-            .live_covers
+            .covers
+            .textures
             .iter()
             .filter(|(_, h)| {
                 let [w, hh] = h.resolution();
                 w.max(hh) > HQ_SIDE_THRESHOLD
             })
-            .map(|(k, _)| (k.clone(), self.cover_last_used.get(k).copied().unwrap_or(0)))
+            .map(|(k, _)| {
+                (
+                    k.clone(),
+                    self.covers.last_used.get(k).copied().unwrap_or(0),
+                )
+            })
             .collect();
         if hq_entries.len() > max_hq {
             hq_entries.sort_unstable_by_key(|(_, tick)| *tick);
             let to_remove = hq_entries.len().saturating_sub(max_hq);
             for (url, _) in hq_entries.into_iter().take(to_remove) {
-                self.live_covers.remove(&url);
-                self.cover_last_used.remove(&url);
-                self.requested_covers.remove(&url);
-                self.requested_hq_covers.remove(&url);
+                self.covers.textures.remove(&url);
+                self.covers.last_used.remove(&url);
+                self.covers.requested.remove(&url);
+                self.covers.requested_hq.remove(&url);
             }
         }
         // 2. Cap total cover entries (thumbnails + HQ).
-        if self.live_covers.len() <= max_total {
+        if self.covers.textures.len() <= max_total {
             return;
         }
         let mut entries: Vec<(String, u64)> = self
-            .live_covers
+            .covers
+            .textures
             .keys()
-            .map(|k| (k.clone(), self.cover_last_used.get(k).copied().unwrap_or(0)))
+            .map(|k| {
+                (
+                    k.clone(),
+                    self.covers.last_used.get(k).copied().unwrap_or(0),
+                )
+            })
             .collect();
         entries.sort_unstable_by_key(|(_, tick)| *tick);
-        let to_remove = self.live_covers.len().saturating_sub(max_total);
+        let to_remove = self.covers.textures.len().saturating_sub(max_total);
         for (url, _) in entries.into_iter().take(to_remove) {
-            self.live_covers.remove(&url);
-            self.cover_last_used.remove(&url);
-            self.requested_covers.remove(&url);
-            self.requested_hq_covers.remove(&url);
+            self.covers.textures.remove(&url);
+            self.covers.last_used.remove(&url);
+            self.covers.requested.remove(&url);
+            self.covers.requested_hq.remove(&url);
         }
     }
 
     pub(super) fn sync_sleep_peak_limiter(&self) {
-        let active = self.sleep_peak_preview_secs > 0.0
-            || (self.sleep_active && self.sleep_settings.peak_limit_on);
+        let active = self.sleep.peak_preview_secs > 0.0
+            || (self.sleep.active && self.sleep.settings.peak_limit_on);
         crate::platform::webos::audio::set_sleep_peak_cap(
             active,
-            self.sleep_settings.peak_ceiling_linear(),
+            self.sleep.settings.peak_ceiling_linear(),
         );
     }
 
@@ -902,7 +983,7 @@ impl TvUiState {
         let gain = if self.muted {
             0.0
         } else {
-            self.sleep_fade_gain
+            self.sleep.fade_gain
         };
         crate::platform::webos::audio::set_sleep_fade_gain(gain);
     }
@@ -911,23 +992,23 @@ impl TvUiState {
         if self.visualizer_open {
             self.set_visualizer_open(false);
         }
-        self.sleep_active = true;
-        self.sleep_remaining_secs = (self.sleep_settings.timer_minutes as f32) * 60.0;
-        self.sleep_fade_gain = 1.0;
+        self.sleep.active = true;
+        self.sleep.remaining_secs = (self.sleep.settings.timer_minutes as f32) * 60.0;
+        self.sleep.fade_gain = 1.0;
         self.apply_output_gain();
         self.sync_sleep_peak_limiter();
-        if self.sleep_settings.screen_off {
-            self.sleep_screen_blanked = true;
+        if self.sleep.settings.screen_off {
+            self.sleep.screen_blanked = true;
             crate::platform::webos::live_bridge::webos_turn_screen(false);
         }
     }
 
     pub fn stop_sleep_mode(&mut self) {
-        let was_blanked = self.sleep_screen_blanked;
-        self.sleep_active = false;
-        self.sleep_screen_blanked = false;
-        self.sleep_remaining_secs = 0.0;
-        self.sleep_fade_gain = 1.0;
+        let was_blanked = self.sleep.screen_blanked;
+        self.sleep.active = false;
+        self.sleep.screen_blanked = false;
+        self.sleep.remaining_secs = 0.0;
+        self.sleep.fade_gain = 1.0;
         self.apply_output_gain();
         self.sync_sleep_peak_limiter();
         if was_blanked {
@@ -978,9 +1059,9 @@ impl TvUiState {
             (self.track_scroll_visual - self.track_scroll_offset as f32).abs() > 0.004;
         let queue_scroll_moving =
             (self.queue_scroll_visual - self.queue_cursor as f32).abs() > 0.004;
-        let track_trans_moving = self.track_trans_progress < 0.999;
+        let track_trans_moving = self.track_trans.progress < 0.999;
         let page_scroll_moving = (self.home_scroll_y - self.home_scroll_target_y).abs() > 0.5
-            || (self.artist_scroll_y - self.artist_scroll_target_y).abs() > 0.5
+            || (self.artist.scroll_y - self.artist.scroll_target_y).abs() > 0.5
             || (self.sidebar_scroll_visual - self.sidebar_scroll as f32).abs() > 0.004
             || (self.library_scroll_visual - self.library_scroll_row as f32).abs() > 0.004;
         let chip_target = match self.library_chip {
@@ -989,17 +1070,17 @@ impl TvUiState {
             LibraryChip::Artists => 2.0,
         };
         let fluid_ui_moving = self.page_trans_progress < 0.999
-            || (self.artist_chip_visual - f32::from(self.artist_disc_filter)).abs() > 0.004
+            || (self.artist.chip_visual - f32::from(self.artist.disc_filter)).abs() > 0.004
             || (self.library_chip_visual - chip_target).abs() > 0.004
             || (self.queue_panel_visual - if self.queue_open { 1.0 } else { 0.0 }).abs() > 0.004
-            || (self.sleep_panel_visual - if self.sleep_open { 1.0 } else { 0.0 }).abs() > 0.004
+            || (self.sleep.panel_visual - if self.sleep.open { 1.0 } else { 0.0 }).abs() > 0.004
             || (self.lyrics_panel_visual - if self.lyrics_open { 1.0 } else { 0.0 }).abs() > 0.004
-            || (self.search_kb_visual - if self.search_kb_open { 1.0 } else { 0.0 }).abs() > 0.004
+            || (self.search.kb_visual - if self.search.kb_open { 1.0 } else { 0.0 }).abs() > 0.004
             || fluid_focus_is_animating();
         let cf_phase = super::audio::crossfade_telemetry().phase;
         let timeline_60fps_active = self.player_open
             && self.is_playing
-            && !self.sleep_screen_blanked
+            && !self.sleep.screen_blanked
             && !self.visualizer_open;
         let droplet_animating = timeline_60fps_active
             || self.droplet.is_animating()
@@ -1009,10 +1090,10 @@ impl TvUiState {
             || page_scroll_moving
             || fluid_ui_moving
             || cf_phase != super::audio::CrossfadeUiPhase::Idle
-            || (self.vinyl_open
+            || (self.vinyl.open
                 && (self.is_playing
-                    || self.vinyl_rpm_factor > 0.005
-                    || (self.vinyl_tonearm_t > 0.005 && self.vinyl_tonearm_t < 0.995)));
+                    || self.vinyl.rpm_factor > 0.005
+                    || (self.vinyl.tonearm_t > 0.005 && self.vinyl.tonearm_t < 0.995)));
         sheet_moving
             || idle_moving
             || track_scroll_moving
@@ -1022,7 +1103,7 @@ impl TvUiState {
             || self.input_active_tail_secs > 0.0
             || self.visualizer_open
             || self.press_pulse > 0.001
-            || self.sleep_peak_preview_secs > 0.0
+            || self.sleep.peak_preview_secs > 0.0
     }
 
     #[must_use]
@@ -1030,8 +1111,8 @@ impl TvUiState {
         const IDLE_FADE_DELAY_SECS: f32 = 15.0;
         self.player_open
             && !self.queue_open
-            && !self.sleep_open
-            && !self.sleep_screen_blanked
+            && !self.sleep.open
+            && !self.sleep.screen_blanked
             && self.idle_secs >= IDLE_FADE_DELAY_SECS
     }
 
@@ -1072,22 +1153,22 @@ impl TvUiState {
         }
 
         // Smooth 33 1/3 RPM turntable physics & articulated tonearm animation.
-        if self.vinyl_open {
+        if self.vinyl.open {
             let target_rpm = if self.is_playing { 1.0_f32 } else { 0.0_f32 };
             let rpm_rate = if self.is_playing { 3.2 } else { 2.2 };
-            self.vinyl_rpm_factor +=
-                (target_rpm - self.vinyl_rpm_factor) * (1.0 - (-dt * rpm_rate).exp());
-            if (target_rpm - self.vinyl_rpm_factor).abs() < 0.002 {
-                self.vinyl_rpm_factor = target_rpm;
+            self.vinyl.rpm_factor +=
+                (target_rpm - self.vinyl.rpm_factor) * (1.0 - (-dt * rpm_rate).exp());
+            if (target_rpm - self.vinyl.rpm_factor).abs() < 0.002 {
+                self.vinyl.rpm_factor = target_rpm;
             }
             const RAD_PER_SEC_33_RPM: f32 = std::f32::consts::TAU * (33.333_332 / 60.0);
-            self.vinyl_angle_rad = (self.vinyl_angle_rad
-                + dt * RAD_PER_SEC_33_RPM * self.vinyl_rpm_factor)
+            self.vinyl.angle_rad = (self.vinyl.angle_rad
+                + dt * RAD_PER_SEC_33_RPM * self.vinyl.rpm_factor)
                 .rem_euclid(std::f32::consts::TAU);
             let target_arm = if self.is_playing { 1.0_f32 } else { 0.0_f32 };
-            self.vinyl_tonearm_t += (target_arm - self.vinyl_tonearm_t) * (1.0 - (-dt * 5.0).exp());
-            if (target_arm - self.vinyl_tonearm_t).abs() < 0.002 {
-                self.vinyl_tonearm_t = target_arm;
+            self.vinyl.tonearm_t += (target_arm - self.vinyl.tonearm_t) * (1.0 - (-dt * 5.0).exp());
+            if (target_arm - self.vinyl.tonearm_t).abs() < 0.002 {
+                self.vinyl.tonearm_t = target_arm;
             }
         }
 
@@ -1103,8 +1184,8 @@ impl TvUiState {
                     && self.scheduled_timer.last_fired_key != Some(key)
                 {
                     self.scheduled_timer.last_fired_key = Some(key);
-                    if self.sleep_screen_blanked {
-                        self.sleep_screen_blanked = false;
+                    if self.sleep.screen_blanked {
+                        self.sleep.screen_blanked = false;
                         crate::platform::webos::live_bridge::webos_turn_screen(true);
                     }
                     let uri = self.scheduled_timer.track_uri.clone();
@@ -1185,11 +1266,11 @@ impl TvUiState {
         } else {
             self.home_scroll_y += home_diff * page_scroll_alpha;
         }
-        let artist_diff = self.artist_scroll_target_y - self.artist_scroll_y;
+        let artist_diff = self.artist.scroll_target_y - self.artist.scroll_y;
         if artist_diff.abs() <= 0.5 {
-            self.artist_scroll_y = self.artist_scroll_target_y;
+            self.artist.scroll_y = self.artist.scroll_target_y;
         } else {
-            self.artist_scroll_y += artist_diff * page_scroll_alpha;
+            self.artist.scroll_y += artist_diff * page_scroll_alpha;
         }
         let damp_val = |cur: &mut f32, target: f32, rate: f32| {
             let d = target - *cur;
@@ -1210,8 +1291,8 @@ impl TvUiState {
             16.0,
         );
         damp_val(
-            &mut self.artist_chip_visual,
-            f32::from(self.artist_disc_filter),
+            &mut self.artist.chip_visual,
+            f32::from(self.artist.disc_filter),
             20.0,
         );
         let lib_chip_target = match self.library_chip {
@@ -1226,8 +1307,8 @@ impl TvUiState {
             16.0,
         );
         damp_val(
-            &mut self.sleep_panel_visual,
-            if self.sleep_open { 1.0 } else { 0.0 },
+            &mut self.sleep.panel_visual,
+            if self.sleep.open { 1.0 } else { 0.0 },
             16.0,
         );
         damp_val(
@@ -1236,8 +1317,8 @@ impl TvUiState {
             16.0,
         );
         damp_val(
-            &mut self.search_kb_visual,
-            if self.search_kb_open { 1.0 } else { 0.0 },
+            &mut self.search.kb_visual,
+            if self.search.kb_open { 1.0 } else { 0.0 },
             18.0,
         );
         if self.page_trans_progress < 1.0 {
@@ -1265,25 +1346,25 @@ impl TvUiState {
         // driven by `display_now_playing()` so player & lyrics animate at the exact 50/50 midpoint.
         if let Some(np) = self.display_now_playing().cloned() {
             let cur_uri = np.uri.as_deref();
-            if cur_uri.is_some() && cur_uri != self.track_trans_last_uri.as_deref() {
-                if self.track_trans_last_uri.is_some() {
-                    self.track_trans_prev_title = self.track_trans_last_title.clone();
-                    self.track_trans_prev_sub = self.track_trans_last_sub.clone();
-                    self.track_trans_prev_cover_url = self.track_trans_last_cover_url.clone();
-                    self.track_trans_progress = 0.0;
+            if cur_uri.is_some() && cur_uri != self.track_trans.last_uri.as_deref() {
+                if self.track_trans.last_uri.is_some() {
+                    self.track_trans.prev_title = self.track_trans.last_title.clone();
+                    self.track_trans.prev_sub = self.track_trans.last_sub.clone();
+                    self.track_trans.prev_cover_url = self.track_trans.last_cover_url.clone();
+                    self.track_trans.progress = 0.0;
                 }
-                self.track_trans_last_uri = np.uri.clone();
-                self.track_trans_last_title = np.title.clone();
-                self.track_trans_last_sub = if np.album.is_empty() {
+                self.track_trans.last_uri = np.uri.clone();
+                self.track_trans.last_title = np.title.clone();
+                self.track_trans.last_sub = if np.album.is_empty() {
                     np.artist.clone()
                 } else {
                     format!("{} · {}", np.artist, np.album)
                 };
-                self.track_trans_last_cover_url = np.image_url.clone();
+                self.track_trans.last_cover_url = np.image_url.clone();
             }
         }
-        if self.track_trans_progress < 1.0 {
-            self.track_trans_progress = (self.track_trans_progress + dt / 0.42).min(1.0);
+        if self.track_trans.progress < 1.0 {
+            self.track_trans.progress = (self.track_trans.progress + dt / 0.42).min(1.0);
         }
         let active_uri_owned = self.display_now_playing().and_then(|np| np.uri.clone());
         let up_next_candidate = if self.is_live_active() {
@@ -1304,9 +1385,9 @@ impl TvUiState {
         // Smooth idle UI fade-out after 15 seconds of inactivity in the player / lyrics view.
         if self.player_open
             && !self.queue_open
-            && !self.sleep_open
+            && !self.sleep.open
             && !self.visualizer_open
-            && !self.sleep_screen_blanked
+            && !self.sleep.screen_blanked
         {
             self.idle_secs = (self.idle_secs + dt).min(3600.0);
         } else {
@@ -1322,39 +1403,39 @@ impl TvUiState {
         }
 
         // Live peak-limit preview countdown (4 seconds).
-        if self.sleep_peak_preview_secs > 0.0 {
-            self.sleep_peak_preview_secs = (self.sleep_peak_preview_secs - dt).max(0.0);
-            if self.sleep_peak_preview_secs <= 0.0 {
+        if self.sleep.peak_preview_secs > 0.0 {
+            self.sleep.peak_preview_secs = (self.sleep.peak_preview_secs - dt).max(0.0);
+            if self.sleep.peak_preview_secs <= 0.0 {
                 self.sync_sleep_peak_limiter();
             }
         }
 
         // Active sleep timer countdown: smooth 30-second audio fade-out, then pause
         // cleanly while KEEPING the screen completely dark (never waking the panel!).
-        if self.sleep_active && self.sleep_settings.timer_minutes > 0 {
+        if self.sleep.active && self.sleep.settings.timer_minutes > 0 {
             const SLEEP_FADE_WINDOW_SECS: f32 = 30.0;
-            self.sleep_remaining_secs = (self.sleep_remaining_secs - dt).max(0.0);
-            if self.sleep_remaining_secs <= SLEEP_FADE_WINDOW_SECS {
-                let t = (self.sleep_remaining_secs / SLEEP_FADE_WINDOW_SECS).clamp(0.0, 1.0);
+            self.sleep.remaining_secs = (self.sleep.remaining_secs - dt).max(0.0);
+            if self.sleep.remaining_secs <= SLEEP_FADE_WINDOW_SECS {
+                let t = (self.sleep.remaining_secs / SLEEP_FADE_WINDOW_SECS).clamp(0.0, 1.0);
                 let fade = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
-                self.sleep_fade_gain = fade;
+                self.sleep.fade_gain = fade;
                 self.apply_output_gain();
             } else {
-                self.sleep_fade_gain = 1.0;
+                self.sleep.fade_gain = 1.0;
                 self.apply_output_gain();
             }
-            if self.sleep_remaining_secs <= 0.0 {
+            if self.sleep.remaining_secs <= 0.0 {
                 self.is_playing = false;
                 if self.is_live_active() {
                     self.pending_live_commands.push(LiveCommand::Pause);
                 }
-                self.sleep_active = false;
-                self.sleep_remaining_secs = 0.0;
+                self.sleep.active = false;
+                self.sleep.remaining_secs = 0.0;
                 self.sync_sleep_peak_limiter();
                 // Keep the display pitch black (or hardware-blanked) until the user wakes it.
-                let was_blanked = self.sleep_screen_blanked;
-                self.sleep_screen_blanked = true;
-                if self.sleep_settings.power_off_tv {
+                let was_blanked = self.sleep.screen_blanked;
+                self.sleep.screen_blanked = true;
+                if self.sleep.settings.power_off_tv {
                     crate::platform::webos::live_bridge::webos_power_off_tv();
                 } else if !was_blanked {
                     crate::platform::webos::live_bridge::webos_turn_screen(false);
@@ -1449,12 +1530,12 @@ impl TvUiState {
     }
 
     pub(super) fn touch_cover_lru(&mut self, url: &str) {
-        self.cover_lru_tick = self.cover_lru_tick.wrapping_add(1);
-        let tick = self.cover_lru_tick;
-        if let Some(slot) = self.cover_last_used.get_mut(url) {
+        self.covers.lru_tick = self.covers.lru_tick.wrapping_add(1);
+        let tick = self.covers.lru_tick;
+        if let Some(slot) = self.covers.last_used.get_mut(url) {
             *slot = tick;
         } else {
-            self.cover_last_used.insert(url.to_string(), tick);
+            self.covers.last_used.insert(url.to_string(), tick);
         }
     }
 
@@ -1464,12 +1545,12 @@ impl TvUiState {
         fallback: &TextureHandle,
     ) -> egui::TextureId {
         if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
-            if let Some(handle) = self.live_covers.get(u) {
+            if let Some(handle) = self.covers.textures.get(u) {
                 let id = handle.id();
                 self.touch_cover_lru(u);
                 return id;
             }
-            if self.requested_covers.insert(u.to_string()) {
+            if self.covers.requested.insert(u.to_string()) {
                 self.pending_live_commands
                     .push(LiveCommand::RequestCover(u.to_string()));
             }
@@ -1485,11 +1566,11 @@ impl TvUiState {
         fallback: &TextureHandle,
     ) -> egui::TextureId {
         if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
-            if self.requested_hq_covers.insert(u.to_string()) {
+            if self.covers.requested_hq.insert(u.to_string()) {
                 self.pending_live_commands
                     .push(LiveCommand::RequestCoverHighRes(u.to_string()));
             }
-            if let Some(handle) = self.live_covers.get(u) {
+            if let Some(handle) = self.covers.textures.get(u) {
                 let id = handle.id();
                 self.touch_cover_lru(u);
                 return id;
@@ -1697,7 +1778,7 @@ impl TvUiState {
         self.live
             .active_artist_albums
             .iter()
-            .filter(|item| Self::artist_disc_matches(item, self.artist_disc_filter))
+            .filter(|item| Self::artist_disc_matches(item, self.artist.disc_filter))
             .take(25)
             .count()
     }
@@ -1707,14 +1788,14 @@ impl TvUiState {
         self.live
             .active_artist_albums
             .iter()
-            .filter(|item| Self::artist_disc_matches(item, self.artist_disc_filter))
+            .filter(|item| Self::artist_disc_matches(item, self.artist.disc_filter))
             .take(25)
             .nth(idx)
     }
 
     pub(super) fn artist_visible_track_count(&self) -> usize {
         let total = self.live.active_tracks.len();
-        if self.artist_show_all_tracks {
+        if self.artist.show_all_tracks {
             total.min(10)
         } else {
             total.min(5)
@@ -1780,10 +1861,10 @@ impl TvUiState {
                 self.live.active_tracks = std::sync::Arc::new(Vec::new());
                 self.live.active_artist_albums = Arc::new(Vec::new());
                 self.live.active_artist_related = Arc::new(Vec::new());
-                self.artist_disc_filter = 0;
-                self.artist_show_all_tracks = false;
-                self.artist_scroll_y = 0.0;
-                self.artist_scroll_target_y = 0.0;
+                self.artist.disc_filter = 0;
+                self.artist.show_all_tracks = false;
+                self.artist.scroll_y = 0.0;
+                self.artist.scroll_target_y = 0.0;
                 self.live.loading = true;
                 self.pending_live_commands.push(LiveCommand::OpenArtist {
                     id: card.id.clone(),
@@ -1899,12 +1980,12 @@ impl TvUiState {
 
     /// Returns `true` when Settings → «Управление» is waiting for the user to press a button.
     pub fn is_capturing_keymap(&self) -> bool {
-        self.keymap_capture_action.is_some()
+        self.keymap_ui.capture_action.is_some()
     }
 
     /// Binds a captured physical [`RemoteKey`] to the currently selected action and persists it.
     pub fn capture_keymap_button(&mut self, key: RemoteKey) {
-        let Some(action) = self.keymap_capture_action.take() else {
+        let Some(action) = self.keymap_ui.capture_action.take() else {
             return;
         };
         self.keymap.bind_key(action, key);
@@ -1950,8 +2031,8 @@ impl TvUiState {
 
     /// Toggles the full-screen Vinyl Turntable Player mode.
     pub fn toggle_vinyl_player(&mut self) {
-        if self.vinyl_open {
-            self.vinyl_open = false;
+        if self.vinyl.open {
+            self.vinyl.open = false;
             self.focus = TvFocusId::PlayerPlayPause;
         } else {
             if !self.player_open {
@@ -1962,9 +2043,9 @@ impl TvUiState {
             }
             self.queue_open = false;
             self.lyrics_open = false;
-            self.sleep_open = false;
-            self.vinyl_open = true;
-            self.vinyl_tonearm_t = if self.is_playing { 0.15 } else { 0.0 };
+            self.sleep.open = false;
+            self.vinyl.open = true;
+            self.vinyl.tonearm_t = if self.is_playing { 0.15 } else { 0.0 };
         }
     }
 }

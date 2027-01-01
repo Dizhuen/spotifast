@@ -580,7 +580,7 @@ fn run_single_scenario(
     state.open_player();
     state.player_sheet_progress = 1.0;
     state.page_trans_progress = 1.0;
-    state.track_trans_progress = 1.0;
+    state.track_trans.progress = 1.0;
     if cfg.start_idle {
         state.idle_secs = 25.0;
         state.idle_fade = 1.0;
@@ -642,7 +642,7 @@ fn run_single_scenario(
     let mut saw_post_sweep_ring = false;
     let mut saw_midpoint_switch = false;
     let mut track_trans_fires: usize = 0;
-    let mut prev_trans_progress = state.track_trans_progress;
+    let mut prev_trans_progress = state.track_trans.progress;
     let mut frame_idx: usize = 0;
 
     while sim_t <= total_sim_secs {
@@ -722,13 +722,13 @@ fn run_single_scenario(
                         state.lyrics_open = !state.lyrics_open;
                     }
                     ActionKind::ToggleVinyl => {
-                        state.vinyl_open = !state.vinyl_open;
+                        state.vinyl.open = !state.vinyl.open;
                     }
                     ActionKind::ToggleVisualizer => {
                         state.visualizer_open = !state.visualizer_open;
                     }
                     ActionKind::ToggleSleep => {
-                        state.sleep_open = !state.sleep_open;
+                        state.sleep.open = !state.sleep.open;
                     }
                     ActionKind::ToggleKaraoke => {
                         let cur = audio::karaoke_enabled();
@@ -908,7 +908,7 @@ fn run_single_scenario(
                     }
                 }
             }
-            if state.player_open && !state.sleep_screen_blanked && total_verts == 0 {
+            if state.player_open && !state.sleep.screen_blanked && total_verts == 0 {
                 artifacts.push(Artifact {
                     code: "A7_BLANK_FRAME",
                     rel_t: rel_t_now,
@@ -917,7 +917,7 @@ fn run_single_scenario(
             }
             // Check 60 FPS repaint request when player is open and playing.
             if state.player_open
-                && !state.sleep_screen_blanked
+                && !state.sleep.screen_blanked
                 && !state.visualizer_open
                 && is_playing
             {
@@ -925,7 +925,7 @@ fn run_single_scenario(
                     .viewport_output
                     .values()
                     .any(|vo| vo.repaint_delay.is_zero());
-                if !needs_repaint && !state.lyrics_open && !state.queue_open && !state.sleep_open {
+                if !needs_repaint && !state.lyrics_open && !state.queue_open && !state.sleep.open {
                     artifacts.push(Artifact {
                         code: "A7_NO_60FPS_REPAINT",
                         rel_t: rel_t_now,
@@ -952,10 +952,10 @@ fn run_single_scenario(
         let droplet_alpha = (droplet_base * state.droplet.fade_alpha).clamp(0.0, 1.0);
         let cur_display_uri = state.display_now_playing().and_then(|n| n.uri.clone());
 
-        if state.track_trans_progress < prev_trans_progress - 0.5 {
+        if state.track_trans.progress < prev_trans_progress - 0.5 {
             track_trans_fires += 1;
         }
-        prev_trans_progress = state.track_trans_progress;
+        prev_trans_progress = state.track_trans.progress;
 
         // A1: Timeline backward jump without seek/track switch
         let uri_just_switched = cur_display_uri != prev_display_uri;

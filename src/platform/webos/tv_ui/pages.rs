@@ -1159,14 +1159,14 @@ pub(super) fn render_page_artist(
     let art_img = state.live.active_context_image_url.clone();
     let hero_accent = art_img
         .as_deref()
-        .and_then(|u| state.live_cover_colors.get(u))
+        .and_then(|u| state.covers.colors.get(u))
         .map(|c| c[0])
         .unwrap_or([0x36, 0x41, 0x52]);
 
     let vis_tracks = state.artist_visible_track_count();
     let has_more_tracks = state.live.active_tracks.len() > 5;
     let all_albums = Arc::clone(&state.live.active_artist_albums);
-    let disc_filter = state.artist_disc_filter;
+    let disc_filter = state.artist.disc_filter;
     let disc_count = state.filtered_artist_discography_count();
     let has_disc_section = !all_albums.is_empty();
     let related_items = Arc::clone(&state.live.active_artist_related);
@@ -1221,10 +1221,10 @@ pub(super) fn render_page_artist(
             (row_bottom - rect.height()).max(0.0)
         }
         TvFocusId::GridCard(40..=44) => (related_top - 24.0).max(0.0),
-        _ => state.artist_scroll_target_y,
+        _ => state.artist.scroll_target_y,
     };
-    state.artist_scroll_target_y = target_scroll.clamp(0.0, max_scroll);
-    let sy = state.artist_scroll_y;
+    state.artist.scroll_target_y = target_scroll.clamp(0.0, max_scroll);
+    let sy = state.artist.scroll_y;
 
     let clip_rect = rect.expand2(Vec2::new(6.0, 4.0));
     let mut page_ui = ui.new_child(egui::UiBuilder::new().max_rect(clip_rect));
@@ -1414,7 +1414,7 @@ pub(super) fn render_page_artist(
             painter.text(
                 btn_rect.center(),
                 Align2::CENTER_CENTER,
-                if state.artist_show_all_tracks {
+                if state.artist.show_all_tracks {
                     "Свернуть"
                 } else {
                     "Показать ещё"
@@ -1467,7 +1467,7 @@ pub(super) fn render_page_artist(
                 );
             }
             // Fluid sliding active category pill
-            let vis_f = state.artist_chip_visual.clamp(0.0, 3.0);
+            let vis_f = state.artist.chip_visual.clamp(0.0, 3.0);
             let lo = (vis_f.floor() as usize).min(3);
             let hi = (lo + 1).min(3);
             let frac = vis_f - lo as f32;
@@ -1482,7 +1482,7 @@ pub(super) fn render_page_artist(
                     Pos2::new(chip_xs[c_idx], d_y - 2.0),
                     Vec2::new(chip_widths[c_idx], 28.0),
                 );
-                let active_chip = state.artist_disc_filter as usize == c_idx;
+                let active_chip = state.artist.disc_filter as usize == c_idx;
                 let focused =
                     !state.player_open && state.focus == TvFocusId::GridCard((11 + c_idx) as u8);
                 paint_focus_ring(

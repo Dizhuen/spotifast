@@ -31,8 +31,8 @@ pub(super) fn render_search_tracks_tab(
     let header = if total == 0 {
         "Треки".to_string()
     } else {
-        let start = state.search_scroll_offset.min(total.saturating_sub(1)) + 1;
-        let end = (state.search_scroll_offset + SEARCH_TRACK_ROWS).min(total);
+        let start = state.search.scroll_offset.min(total.saturating_sub(1)) + 1;
+        let end = (state.search.scroll_offset + SEARCH_TRACK_ROWS).min(total);
         format!("Треки ({start}–{end} из {total})")
     };
     ui.painter().text(
@@ -57,11 +57,11 @@ pub(super) fn render_search_tracks_tab(
     for (slot, tr) in search
         .tracks
         .iter()
-        .skip(state.search_scroll_offset)
+        .skip(state.search.scroll_offset)
         .take(SEARCH_TRACK_ROWS)
         .enumerate()
     {
-        let abs_idx = state.search_scroll_offset + slot;
+        let abs_idx = state.search.scroll_offset + slot;
         let row_rect = Rect::from_min_size(
             Pos2::new(
                 rect.left(),
@@ -70,7 +70,7 @@ pub(super) fn render_search_tracks_tab(
             Vec2::new(rect.width(), row_h),
         );
         let focused = !state.player_open
-            && !state.search_kb_open
+            && !state.search.kb_open
             && state.focus == TvFocusId::GridCard(slot as u8);
         if focused {
             ui.painter()
@@ -139,7 +139,7 @@ pub(super) fn render_search_cards_tab(
     split_top: f32,
 ) {
     let (title, empty_msg, items, is_round): (&str, &str, &[LiveCardItem], bool) =
-        match state.search_filter {
+        match state.search.filter {
             2 => (
                 "Исполнители",
                 "Исполнители по этому запросу не найдены.",
@@ -161,7 +161,7 @@ pub(super) fn render_search_cards_tab(
         };
     let total = items.len();
     let max_vis = SEARCH_GRID_COLS * SEARCH_GRID_ROWS;
-    let skip = state.search_scroll_offset * SEARCH_GRID_COLS;
+    let skip = state.search.scroll_offset * SEARCH_GRID_COLS;
     let header = if total == 0 {
         title.to_string()
     } else {
@@ -201,7 +201,7 @@ pub(super) fn render_search_cards_tab(
             Vec2::new(card_w, card_h),
         );
         let focused = !state.player_open
-            && !state.search_kb_open
+            && !state.search.kb_open
             && state.focus == TvFocusId::GridCard(slot as u8);
         ui.painter().rect_filled(
             r,
@@ -286,17 +286,17 @@ pub(super) fn render_search_keyboard_overlay(
     );
     ui.painter()
         .rect_filled(input_rect, CornerRadius::same(10), palette.surface);
-    let display_q = if state.search_query.is_empty() {
+    let display_q = if state.search.query.is_empty() {
         "Введите название трека, исполнителя или альбома…".to_string()
     } else {
-        format!("{}|", state.search_query)
+        format!("{}|", state.search.query)
     };
     ui.painter().text(
         Pos2::new(input_rect.left() + 14.0, input_rect.center().y),
         Align2::LEFT_CENTER,
         truncate_chars(&display_q, 48),
         theme::semibold(16.0),
-        if state.search_query.is_empty() {
+        if state.search.query.is_empty() {
             palette.secondary
         } else {
             palette.text
@@ -305,13 +305,13 @@ pub(super) fn render_search_keyboard_overlay(
     ui.painter().text(
         Pos2::new(input_rect.right() - 14.0, input_rect.center().y),
         Align2::RIGHT_CENTER,
-        if state.search_kb_ru { "RU" } else { "EN" },
+        if state.search.kb_ru { "RU" } else { "EN" },
         theme::bold(13.0),
         TV_FOCUS_GREEN,
     );
 
     // 7x4 main letter matrix
-    let grid = search_kb_grid(state.search_kb_ru);
+    let grid = search_kb_grid(state.search.kb_ru);
     let grid_top = input_rect.bottom() + 14.0;
     let gap = 8.0;
     let cell_w = (kb_w - 36.0 - gap * 6.0) / 7.0;
@@ -325,7 +325,7 @@ pub(super) fn render_search_keyboard_overlay(
                 ),
                 Vec2::new(cell_w, cell_h),
             );
-            let focused = state.search_kb_row == r && state.search_kb_col == c;
+            let focused = state.search.kb_row == r && state.search.kb_col == c;
             ui.painter().rect_filled(
                 key_rect,
                 CornerRadius::same(if focused { 8 } else { 4 }),
@@ -375,7 +375,7 @@ pub(super) fn render_search_keyboard_overlay(
         ("Очистить", false),
         ("Найти", true),
     ];
-    let actions: &[(&str, bool)] = if state.search_kb_ru {
+    let actions: &[(&str, bool)] = if state.search.kb_ru {
         RU_ACTIONS
     } else {
         EN_ACTIONS
@@ -387,7 +387,7 @@ pub(super) fn render_search_keyboard_overlay(
             Pos2::new(kb_rect.left() + 18.0 + c as f32 * (act_w + gap), act_top),
             Vec2::new(act_w, act_h),
         );
-        let focused = state.search_kb_row == 4 && state.search_kb_col == c;
+        let focused = state.search.kb_row == 4 && state.search.kb_col == c;
         let fill = if focused {
             TV_FOCUS_GREEN
         } else if *is_primary {
@@ -440,9 +440,9 @@ pub(super) fn render_page_search(
     .enumerate()
     {
         let r = Rect::from_min_size(Pos2::new(cx, rect.top()), Vec2::new(*w, 28.0));
-        let selected = idx == state.search_filter as usize;
+        let selected = idx == state.search.filter as usize;
         let chip_focused = !state.player_open
-            && !state.search_kb_open
+            && !state.search.kb_open
             && state.focus == TvFocusId::GridCard(SEARCH_CHIP_BASE + idx as u8);
         ui.painter().rect_filled(
             r,
@@ -518,9 +518,9 @@ pub(super) fn render_page_search(
                 theme::semibold(17.0),
                 palette.text,
             );
-        } else if state.search_filter == 1 {
+        } else if state.search.filter == 1 {
             render_search_tracks_tab(ui, palette, state, covers, &search, rect, split_top);
-        } else if matches!(state.search_filter, 2..=4) {
+        } else if matches!(state.search.filter, 2..=4) {
             render_search_cards_tab(ui, palette, state, covers, &search, rect, split_top);
         } else {
             // Left: Лучший результат (GridCard(0)); Right: Треки (GridCard(1..5))
@@ -537,7 +537,7 @@ pub(super) fn render_page_search(
                 Vec2::new(top_w, 200.0),
             );
             let top_focused = !state.player_open
-                && !state.search_kb_open
+                && !state.search.kb_open
                 && state.focus == TvFocusId::GridCard(0);
             ui.painter().rect_filled(
                 top_card,
@@ -628,7 +628,7 @@ pub(super) fn render_page_search(
                     Vec2::new(rect.right() - songs_x, 44.0),
                 );
                 let focused = !state.player_open
-                    && !state.search_kb_open
+                    && !state.search.kb_open
                     && state.focus == TvFocusId::GridCard((idx + 1) as u8);
                 if focused {
                     ui.painter()
@@ -697,7 +697,7 @@ pub(super) fn render_page_search(
                         Vec2::new(card_w, card_h),
                     );
                     let focused = !state.player_open
-                        && !state.search_kb_open
+                        && !state.search.kb_open
                         && state.focus == TvFocusId::GridCard((5 + idx) as u8);
                     ui.painter().rect_filled(
                         r,
@@ -750,7 +750,7 @@ pub(super) fn render_page_search(
             }
         }
 
-        if state.search_kb_open {
+        if state.search.kb_open {
             flush_deferred_covers(ui.painter());
             render_search_keyboard_overlay(ui, palette, state, rect);
         }
@@ -758,9 +758,9 @@ pub(super) fn render_page_search(
     }
 
     // Showcase fallback for CI visual E2E when not signed in.
-    if state.search_filter != 0 {
+    if state.search.filter != 0 {
         let split_top = rect.top() + 44.0;
-        let label = match state.search_filter {
+        let label = match state.search.filter {
             1 => "Треки",
             2 => "Исполнители",
             3 => "Альбомы",
@@ -919,7 +919,7 @@ pub(super) fn render_page_search(
             palette.text,
         );
     }
-    if state.search_kb_open {
+    if state.search.kb_open {
         flush_deferred_covers(ui.painter());
         render_search_keyboard_overlay(ui, palette, state, rect);
     }

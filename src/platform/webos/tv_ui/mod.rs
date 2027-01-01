@@ -29,8 +29,10 @@ use crate::platform::webos::visualizer;
 mod chrome;
 #[cfg(test)]
 mod crossfade_visual_100_tests;
+mod layout;
+pub use layout::TvLayoutMetrics;
 mod lyrics;
-mod navigation;
+mod nav;
 mod overlays;
 mod pages;
 mod paint;
@@ -80,14 +82,14 @@ pub fn render_tv_ui(
     let screen = ui.max_rect();
 
     // Sleep Mode blanking fast path: 1 solid black quad, zero background overdraw.
-    if state.sleep_screen_blanked {
+    if state.sleep.screen_blanked {
         ui.painter()
             .rect_filled(screen, CornerRadius::ZERO, Color32::BLACK);
         return;
     }
 
     begin_deferred_covers();
-    let modal_layer: u8 = if state.keymap_capture_action.is_some() {
+    let modal_layer: u8 = if state.keymap_ui.capture_action.is_some() {
         3
     } else if let Some(ref menu) = state.track_menu {
         match menu.submodal {
@@ -108,7 +110,7 @@ pub fn render_tv_ui(
     // Only render the browse UI behind the player when the fullscreen player sheet is not opaque.
     if !player_opaque {
         // 1. Original Spotifast Left Sidebar (242px wide, #121417, clean to bottom).
-        let sidebar_w = 242.0;
+        let sidebar_w = TvLayoutMetrics::from_rect(screen).sidebar_w;
         let sidebar_rect = Rect::from_min_max(
             screen.min,
             Pos2::new(screen.left() + sidebar_w, screen.bottom()),
@@ -207,7 +209,7 @@ pub fn render_tv_ui(
     }
 
     // 5. Keymap button capture modal overlay (when user is binding a remote button).
-    if let Some(target_action) = state.keymap_capture_action {
+    if let Some(target_action) = state.keymap_ui.capture_action {
         let fg = ui.ctx().layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::unique("tv_keymap_capture_overlay"),

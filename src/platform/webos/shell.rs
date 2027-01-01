@@ -564,6 +564,46 @@ fn dispatch_lifecycle_actions(rt: &mut ShellRuntime<'_>, actions: Vec<LifecycleA
     }
 }
 
+/// Encapsulates SDL pointer coalescing and OK/Blue long-press timer state for `run_webos_inner`.
+struct ShellInputRouter {
+    last_accepted_pointer_pos: Option<egui::Pos2>,
+    blue_key_down_since: Option<Instant>,
+    blue_long_press_fired: bool,
+    ok_key_down_since: Option<Instant>,
+    ok_long_press_fired: bool,
+}
+
+impl ShellInputRouter {
+    fn new() -> Self {
+        Self {
+            last_accepted_pointer_pos: None,
+            blue_key_down_since: None,
+            blue_long_press_fired: false,
+            ok_key_down_since: None,
+            ok_long_press_fired: false,
+        }
+    }
+
+    fn has_pending_long_press(&self) -> bool {
+        (self.ok_key_down_since.is_some() && !self.ok_long_press_fired)
+            || (self.blue_key_down_since.is_some() && !self.blue_long_press_fired)
+    }
+
+    #[allow(dead_code)]
+    fn accept_coalesced_pointer(&mut self, pos: egui::Pos2, threshold_px: f32) -> bool {
+        let moved_enough = match self.last_accepted_pointer_pos {
+            Some(prev) => {
+                (pos.x - prev.x).abs() >= threshold_px || (pos.y - prev.y).abs() >= threshold_px
+            }
+            None => true,
+        };
+        if moved_enough {
+            self.last_accepted_pointer_pos = Some(pos);
+        }
+        moved_enough
+    }
+}
+
 fn run_webos_inner(
     mut audio_hook: Option<AudioLifecycleHook>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -670,11 +710,7 @@ fn run_webos_inner(
     let mut last_live_version: u64 = 0;
     let mut last_auth_version: u64 = 0;
     let mut initial_auth_routed = false;
-    let mut last_accepted_pointer_pos: Option<egui::Pos2> = None;
-    let mut blue_key_down_since: Option<Instant> = None;
-    let mut blue_long_press_fired = false;
-    let mut ok_key_down_since: Option<Instant> = None;
-    let mut ok_long_press_fired = false;
+    let mut input_router = ShellInputRouter::new();
     let mut ok_deferred_for_menu = false;
     let (auth_companion, live_bridge) = if std::env::var("SPOTIFAST_DISABLE_AUTH_SERVER").as_deref()
         == Ok("1")
@@ -777,9 +813,7 @@ fn run_webos_inner(
         let now = Instant::now();
         let in_background = lifecycle.state() == LifecycleState::BackgroundPaused;
         let mut wait_ms = pacer.compute_wait_timeout_ms(now, in_background);
-        if (ok_key_down_since.is_some() && !ok_long_press_fired)
-            || (blue_key_down_since.is_some() && !blue_long_press_fired)
-        {
+        if input_router.has_pending_long_press() {
             wait_ms = wait_ms.min(40);
         }
 
@@ -878,25 +912,27 @@ fn run_webos_inner(
                         if is_blue {
                             if pressed {
                                 if key.repeat == 0 {
-                                    blue_key_down_since = Some(Instant::now());
-                                    blue_long_press_fired = false;
-                                } else if !blue_long_press_fired
-                                    && blue_key_down_since
+                                    input_router.blue_key_down_since = Some(Instant::now());
+                                    input_router.blue_long_press_fired = false;
+                                } else if !input_router.blue_long_press_fired
+                                    && input_router
+                                        .blue_key_down_since
                                         .is_some_and(|t| t.elapsed() >= Duration::from_millis(500))
                                 {
-                                    blue_long_press_fired = true;
+                                    input_router.blue_long_press_fired = true;
                                     long_press = true;
                                     blue_dispatch = true;
                                 }
                             } else {
-                                let held_long = blue_key_down_since
+                                let held_long = input_router
+                                    .blue_key_down_since
                                     .is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
-                                if !blue_long_press_fired {
+                                if !input_router.blue_long_press_fired {
                                     long_press = held_long;
                                     blue_dispatch = true;
                                 }
-                                blue_key_down_since = None;
-                                blue_long_press_fired = false;
+                                input_router.blue_key_down_since = None;
+                                input_router.blue_long_press_fired = false;
                             }
                         } else if is_ok {
                             if pressed {
@@ -904,8 +940,8 @@ fn run_webos_inner(
                                     if tv_ui.is_capturing_keymap()
                                         || tv_ui.can_open_track_context_menu()
                                     {
-                                        ok_key_down_since = Some(Instant::now());
-                                        ok_long_press_fired = false;
+                                        input_router.ok_key_down_since = Some(Instant::now());
+                                        input_router.ok_long_press_fired = false;
                                         ok_deferred_for_menu = true;
                                         ok_handled_deferred = true;
                                     } else {
@@ -913,26 +949,27 @@ fn run_webos_inner(
                                     }
                                 } else if ok_deferred_for_menu {
                                     ok_handled_deferred = true;
-                                    if !ok_long_press_fired
-                                        && ok_key_down_since.is_some_and(|t| {
+                                    if !input_router.ok_long_press_fired
+                                        && input_router.ok_key_down_since.is_some_and(|t| {
                                             t.elapsed() >= Duration::from_millis(450)
                                         })
                                     {
-                                        ok_long_press_fired = true;
+                                        input_router.ok_long_press_fired = true;
                                         long_press = true;
                                         ok_dispatch = true;
                                     }
                                 }
                             } else if ok_deferred_for_menu {
                                 ok_handled_deferred = true;
-                                let held_long = ok_key_down_since
+                                let held_long = input_router
+                                    .ok_key_down_since
                                     .is_some_and(|t| t.elapsed() >= Duration::from_millis(450));
-                                if !ok_long_press_fired {
+                                if !input_router.ok_long_press_fired {
                                     long_press = held_long;
                                     ok_dispatch = true;
                                 }
-                                ok_key_down_since = None;
-                                ok_long_press_fired = false;
+                                input_router.ok_key_down_since = None;
+                                input_router.ok_long_press_fired = false;
                                 ok_deferred_for_menu = false;
                             }
                         }
@@ -1129,7 +1166,7 @@ fn run_webos_inner(
                 }
             }
             if let Some(pos) = latest_pointer_pos {
-                let moved_enough = match last_accepted_pointer_pos {
+                let moved_enough = match input_router.last_accepted_pointer_pos {
                     Some(prev) => {
                         let dx = pos.x - prev.x;
                         let dy = pos.y - prev.y;
@@ -1138,7 +1175,7 @@ fn run_webos_inner(
                     None => true,
                 };
                 if moved_enough {
-                    last_accepted_pointer_pos = Some(pos);
+                    input_router.last_accepted_pointer_pos = Some(pos);
                     events_buf.push(egui::Event::PointerMoved(pos));
                     tv_ui.note_user_activity();
                     if egui_ctx.egui_wants_pointer_input()
@@ -1153,10 +1190,12 @@ fn run_webos_inner(
 
         // Timer-driven OK long-press firing (handles LG webOS remotes that do not emit key-repeat).
         if ok_deferred_for_menu
-            && !ok_long_press_fired
-            && ok_key_down_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(450))
+            && !input_router.ok_long_press_fired
+            && input_router
+                .ok_key_down_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(450))
         {
-            ok_long_press_fired = true;
+            input_router.ok_long_press_fired = true;
             let ok_long_key = RemoteKey::ScancodeLong(SDL_SCANCODE_RETURN);
             if tv_ui.is_capturing_keymap() {
                 tv_ui.capture_keymap_button(ok_long_key);
@@ -1311,7 +1350,9 @@ fn run_webos_inner(
                 let is_hq_upload = img.resolution()[0].max(img.resolution()[1]) > 256;
                 if is_hq_upload {
                     tv_ui.evict_covers_for_vram_budget(5, 47);
-                } else if tv_ui.live_covers.len() >= 48 && !tv_ui.live_covers.contains_key(&url) {
+                } else if tv_ui.covers.textures.len() >= 48
+                    && !tv_ui.covers.textures.contains_key(&url)
+                {
                     tv_ui.evict_covers_for_vram_budget(6, 47);
                 }
                 cover_tex_seq = cover_tex_seq.wrapping_add(1);
@@ -1320,8 +1361,8 @@ fn run_webos_inner(
                     img,
                     WEBOS_COVER_TEXTURE,
                 );
-                tv_ui.live_cover_colors.insert(url.clone(), colors);
-                tv_ui.live_covers.insert(url, handle);
+                tv_ui.covers.colors.insert(url.clone(), colors);
+                tv_ui.covers.textures.insert(url, handle);
             }
             let ver = bridge.version();
             if ver != last_live_version {
@@ -1398,8 +1439,7 @@ fn run_webos_inner(
 
         let tex_report = texture_guard.sanitize_textures_delta(&mut full_output.textures_delta);
         if tex_report.over_budget {
-            let target = (tv_ui.live_covers.len() / 2).max(8);
-            tv_ui.evict_lru_covers(target);
+            tv_ui.evict_covers_until_under_bytes(12 * 1024 * 1024);
         }
         let delta_tex_uploads = full_output.textures_delta.set.len() as u32;
         vram_tracker.set_tracked_textures(texture_guard.live_texture_count() as u32);
