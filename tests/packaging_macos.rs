@@ -1,3 +1,5 @@
+#![cfg(feature = "desktop")]
+
 //! The macOS bundle carries the launch agent that starts Spotifast in the
 //! tray at login (#122), exactly as fastframe-autostart registers it.
 use std::fs;

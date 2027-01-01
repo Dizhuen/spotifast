@@ -1,6 +1,6 @@
 //! The optional desktop hook must copy palettes without changing preferences
 //! or launching an app. All paths and commands here belong to the test.
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "desktop"))]
 
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 

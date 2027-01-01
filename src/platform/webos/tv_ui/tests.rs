@@ -524,13 +524,15 @@ fn crossfade_timeline_monotonic_past_old_3s_cap_and_sub_1800ms_jitter() {
 
 #[test]
 fn lyrics_up_from_following_starts_one_above_tracked_active_line() {
-    let mut s = TvUiState::default();
-    s.player_open = true;
-    s.lyrics_open = true;
-    s.lyrics_following = true;
-    s.lyrics_focus_follow = false;
-    s.focus = TvFocusId::PlayerPanel;
-    s.lyrics_scroll = 0;
+    let mut s = TvUiState {
+        player_open: true,
+        lyrics_open: true,
+        lyrics_following: true,
+        lyrics_focus_follow: false,
+        focus: TvFocusId::PlayerPanel,
+        lyrics_scroll: 0,
+        ..TvUiState::default()
+    };
     let lines: Vec<crate::lyrics::Line> = (0..20)
         .map(|i| crate::lyrics::Line {
             at_ms: Some((i as u32) * 5_000),
@@ -1321,10 +1323,12 @@ fn speaker_crossfade_telemetry_aligns_exactly_with_ring_frames() {
 
 #[test]
 fn lyrics_karaoke_button_toggles_audio_dsp_via_dpad() {
-    let mut s = TvUiState::default();
-    s.player_open = true;
-    s.lyrics_open = true;
-    s.focus = TvFocusId::PlayerPanel;
+    let mut s = TvUiState {
+        player_open: true,
+        lyrics_open: true,
+        focus: TvFocusId::PlayerPanel,
+        ..TvUiState::default()
+    };
     s.live.lyrics.lines = std::sync::Arc::new(vec![crate::lyrics::Line {
         at_ms: Some(0),
         text: "Hello world".into(),

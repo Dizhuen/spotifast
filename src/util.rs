@@ -426,6 +426,7 @@ fn decode_entities(text: &str) -> String {
 /// The temporary files a replacement (fastframe-file) left in `dir`, which
 /// a finished or failed one never does.
 #[cfg(test)]
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn temporary_files(dir: &std::path::Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .map(|entries| {

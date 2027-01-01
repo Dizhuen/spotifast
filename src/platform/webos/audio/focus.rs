@@ -96,27 +96,31 @@ impl LunaAudioFocusHook {
 
 impl WebOsAudioFocusHook for LunaAudioFocusHook {
     fn on_acquire(&self) -> bool {
-        if self.luna_lib != 0 {
-            log::debug!("webOS Luna audiofocus: acquire");
+        let client = crate::platform::webos::luna::LunaClient::global();
+        if client.is_ls2_available() {
+            let _ = client.audio_focus_acquire();
         }
         true
     }
 
     fn on_release(&self) {
-        if self.luna_lib != 0 {
-            log::debug!("webOS Luna audiofocus: release");
+        let client = crate::platform::webos::luna::LunaClient::global();
+        if client.is_ls2_available() {
+            let _ = client.audio_focus_release();
         }
     }
 
     fn on_background(&self) {
-        if self.luna_lib != 0 {
-            log::debug!("webOS Luna audiofocus: background");
+        let client = crate::platform::webos::luna::LunaClient::global();
+        if client.is_ls2_available() {
+            let _ = client.audio_focus_background();
         }
     }
 
     fn on_foreground(&self) {
-        if self.luna_lib != 0 {
-            log::debug!("webOS Luna audiofocus: foreground");
+        let client = crate::platform::webos::luna::LunaClient::global();
+        if client.is_ls2_available() {
+            let _ = client.audio_focus_foreground();
         }
     }
 }

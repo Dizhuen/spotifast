@@ -13,7 +13,7 @@ fn all_29_pixel_milkdrop_presets_render_rich_distinct_frames_and_crossfade() {
         .collect();
 
     let mut signatures = Vec::new();
-    for p in 0..PRESET_COUNT {
+    for (p, preset) in PRESETS.iter().enumerate() {
         vis.switch_to(p);
         // Advance past the 1.6s Bayer crossfade so we inspect each pure preset.
         for _ in 0..119 {
@@ -29,7 +29,7 @@ fn all_29_pixel_milkdrop_presets_render_rich_distinct_frames_and_crossfade() {
             non_black > 2_000,
             "preset {} ({}) rendered mostly black ({non_black} lit px)",
             p,
-            PRESETS[p].name
+            preset.name
         );
         let checksum: u64 = fb
             .iter()
@@ -54,8 +54,7 @@ fn all_29_pixel_milkdrop_presets_render_rich_distinct_frames_and_crossfade() {
 #[test]
 #[ignore]
 fn export_all_8_preset_screenshots() {
-    let out_dir =
-        std::path::PathBuf::from(std::env::temp_dir().join("spotifast_webos_visualizer_frames"));
+    let out_dir = std::env::temp_dir().join("spotifast_webos_visualizer_frames");
     std::fs::create_dir_all(&out_dir).unwrap();
 
     let palettes: [[[u8; 3]; 2]; 8] = [

@@ -297,13 +297,18 @@ impl log::Log for WebOsRingLogger {
 /// the crashing thread so the background HTTP log server remains reachable at `:8787`.
 extern "C" fn crash_signal_handler(sig: libc::c_int) {
     CRASH_SIGNAL.store(sig, Ordering::SeqCst);
-    let msg = b"\n[FATAL] Caught fatal POSIX signal - keeping HTTP log server alive on :8787\n";
+    let msg = b"\n[FATAL] Caught fatal POSIX signal - keeping HTTP log server alive on :8787 (max 180s)\n";
+    // SAFETY: Only async-signal-safe POSIX functions (`libc::write`, `libc::sleep`, `libc::_exit`)
+    // and lock-free atomic loads/stores are used inside the signal handler.
     unsafe {
         let _ = libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
-        // Keep the faulting thread paused so the HTTP server thread continues serving logs.
-        loop {
-            libc::sleep(60);
+        for _ in 0..180 {
+            if crate::platform::webos::lifecycle::is_termination_requested() {
+                break;
+            }
+            libc::sleep(1);
         }
+        libc::_exit(128 + sig);
     }
 }
 

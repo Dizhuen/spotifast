@@ -808,8 +808,7 @@ fn export_musical_crossfade_wav() {
     }
 
     // Write standard 48 kHz 16-bit Stereo PCM WAV file
-    let out_path =
-        std::path::PathBuf::from(std::env::temp_dir().join("spotifast_webos_crossfade_demo.wav"));
+    let out_path = std::env::temp_dir().join("spotifast_webos_crossfade_demo.wav");
     let data_bytes = (wav_pcm.len() * 2) as u32;
     let mut wav = Vec::with_capacity(44 + data_bytes as usize);
     wav.extend_from_slice(b"RIFF");

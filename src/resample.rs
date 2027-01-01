@@ -17,6 +17,9 @@ const TAPS: usize = 64;
 #[cfg(feature = "webos")]
 const TAPS: usize = 24;
 
+/// Half-length of the polyphase windowed-sinc kernel (`TAPS / 2`).
+pub const HALF_TAPS: usize = TAPS / 2;
+
 pub struct Resampler {
     up: usize,
     down: usize,

@@ -231,7 +231,8 @@ fn audio_tap_wait_free_window_and_clear() {
 
 #[test]
 fn webos_audio_sink_start_write_stop_and_paused_cpu_guarantee() {
-    let output = WebOsAudioOutput::headless();
+    let bus = AudioRuntimeBus::new();
+    let output = WebOsAudioOutput::headless_with_bus(bus);
     let mut sink = WebOsAudioSink::with_output(output, eq::shared());
     assert!(sink.output().is_paused());
     assert!(sink.telemetry().paused);
@@ -253,31 +254,44 @@ fn webos_audio_sink_start_write_stop_and_paused_cpu_guarantee() {
     assert!(telem.ring_buffered_ms > 0);
     assert!(telem.written_frames > 0);
 
+    // `Sink::stop()` performs a soft track-change flush keeping SDL2/focus alive
+    // so rapid Next/Previous switches never destabilize webOS 3.5 `audiod`.
     sink.stop().expect("sink stop");
+    let soft_stopped = sink.telemetry();
+    assert!(!soft_stopped.paused);
+    assert_eq!(soft_stopped.focus_state, AudioFocusState::Acquired);
+    assert_eq!(soft_stopped.ring_buffered_ms, 0);
+    assert!(sink.output().ring().is_empty());
+    assert_eq!(soft_stopped.flush_generation, 1);
+
+    // Full hardware stop (`stop_and_flush`) pauses SDL2 (0% CPU) and releases focus.
+    sink.stop_and_flush();
     let stopped = sink.telemetry();
     assert!(stopped.paused);
     assert_eq!(stopped.focus_state, AudioFocusState::Idle);
     assert_eq!(stopped.ring_buffered_ms, 0);
     assert!(sink.output().ring().is_empty());
-    assert_eq!(stopped.flush_generation, 1);
+    assert_eq!(stopped.flush_generation, 2);
 }
 
 #[test]
 fn equal_power_crossfade_mixes_tail_and_incoming_smoothly() {
-    set_crossfade_ms(200);
+    let bus = AudioRuntimeBus::new();
+    bus.set_crossfade_ms(200);
     let eq = eq::SharedEq::new(std::sync::Mutex::new(eq::EqSettings::default()));
-    let mut sink = WebOsAudioSink::with_output(WebOsAudioOutput::headless(), eq);
+    let mut sink =
+        WebOsAudioSink::with_output(WebOsAudioOutput::headless_with_bus(Arc::clone(&bus)), eq);
     let mut conv = Converter::new(None);
     sink.start().unwrap();
 
     // Capture outgoing constant +0.5 signal into crossfade tail.
-    begin_crossfade_capture();
+    bus.begin_crossfade_capture();
     let out_pkt = AudioPacket::Samples(vec![0.5_f64; 44_100 * 2 * 4]);
     sink.write(out_pkt, &mut conv).unwrap();
-    assert!(is_crossfade_tail_ready());
+    assert!(bus.is_crossfade_tail_ready());
 
     // Arm handoff across stop() -> start() and write incoming -0.5 signal.
-    arm_crossfade_handoff();
+    bus.arm_crossfade_handoff();
     sink.stop().unwrap();
     sink.start().unwrap();
     assert!(sink.crossfade.is_mixing());
@@ -286,12 +300,14 @@ fn equal_power_crossfade_mixes_tail_and_incoming_smoothly() {
     sink.write(in_pkt, &mut conv).unwrap();
     assert!(!sink.crossfade.is_mixing());
     assert!(!sink.output.ring().is_empty());
-    set_crossfade_ms(DEFAULT_CROSSFADE_MS);
 }
+
 #[test]
 fn stop_then_start_keeps_audio_audible_after_track_change_flush() {
+    let bus = AudioRuntimeBus::new();
+    bus.set_track_transition_fade_ms(TRANSPORT_FADE_MS);
     let eq = eq::SharedEq::new(std::sync::Mutex::new(eq::EqSettings::default()));
-    let mut sink = WebOsAudioSink::with_output(WebOsAudioOutput::headless(), eq);
+    let mut sink = WebOsAudioSink::with_output(WebOsAudioOutput::headless_with_bus(bus), eq);
     let mut conv = Converter::new(None);
 
     sink.start().expect("first start");

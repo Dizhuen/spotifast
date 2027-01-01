@@ -32,9 +32,9 @@ use spotifast::eq::{self, Processor as EqProcessor, SharedEq};
 use spotifast::limiter::LimiterF32;
 use spotifast::paths::AppDirs;
 use spotifast::platform::webos::audio::{
-    AudioRingBuffer, AudioTap, DEFAULT_BUFFER_SAMPLES, QUEUE_AHEAD_SAMPLES, RtAudioState,
-    SOURCE_SAMPLE_RATE, WEBOS_CHANNELS, WEBOS_SAMPLE_RATE, WebOsAudioOutput, WebOsAudioSink,
-    f32_to_s16,
+    AudioRingBuffer, AudioRuntimeBus, AudioTap, DEFAULT_BUFFER_SAMPLES, QUEUE_AHEAD_SAMPLES,
+    RtAudioState, SOURCE_SAMPLE_RATE, WEBOS_CHANNELS, WEBOS_SAMPLE_RATE, WebOsAudioOutput,
+    WebOsAudioSink, f32_to_s16,
 };
 use spotifast::platform::webos::local_files::{
     LocalFileDecoder, TV_TARGET_SAMPLE_RATE, UniversalResampler, scan_local_folder,
@@ -146,8 +146,11 @@ fn stress_continuous_playback_and_gapless_soak() {
     // --- Part A: Full `WebOsAudioSink` soak with EQ + Limiter + Resampler + AudioTap ---
     let eq = test_eq_enabled();
     let tap = AudioTap::new();
-    let mut sink =
-        WebOsAudioSink::with_output(WebOsAudioOutput::headless(), eq).with_tap(Arc::clone(&tap));
+    let mut sink = WebOsAudioSink::with_output(
+        WebOsAudioOutput::headless_with_bus(AudioRuntimeBus::new()),
+        eq,
+    )
+    .with_tap(Arc::clone(&tap));
     sink.start().expect("sink start");
 
     let stop_tap_reader = Arc::new(AtomicBool::new(false));
@@ -396,7 +399,10 @@ fn stress_rapid_track_switching_seeks_and_sample_rate_hops() {
     let queue: Vec<String> = (0..16).map(|i| format!("spotify:track:{i:022}")).collect();
     engine.set_queue(queue, 0);
 
-    let mut sink = WebOsAudioSink::with_output(WebOsAudioOutput::headless(), eq::shared());
+    let mut sink = WebOsAudioSink::with_output(
+        WebOsAudioOutput::headless_with_bus(AudioRuntimeBus::new()),
+        eq::shared(),
+    );
     sink.start().expect("sink start");
     let mut converter = Converter::new(None);
     let mut quantum = vec![0_i16; usize::from(DEFAULT_BUFFER_SAMPLES) * WEBOS_CHANNELS];

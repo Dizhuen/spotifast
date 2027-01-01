@@ -84,7 +84,7 @@ const CONTINUOUS_LANES: usize = 8;
 
 /// Half-length of `crate::resample::Resampler`'s 64-tap kernel, used to flush
 /// the filter delay at end-of-stream.
-const POLYPHASE_HALF: usize = 32;
+const POLYPHASE_HALF: usize = crate::resample::HALF_TAPS;
 
 /// Errors produced while opening, decoding, or seeking a local audio file.
 #[derive(Debug, Error)]

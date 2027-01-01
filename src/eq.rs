@@ -1477,7 +1477,7 @@ mod tests {
 
             proc.process_f32_with_offset(&mut buf, extra_preamp, &extra_bands, packet_i < 4);
 
-            for frame in buf.chunks_exact(2) {
+            for frame in buf.as_chunks::<2>().0 {
                 let l = frame[0];
                 if let Some(p) = prev_l {
                     max_step = max_step.max((l - p).abs());

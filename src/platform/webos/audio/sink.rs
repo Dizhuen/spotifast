@@ -174,7 +174,7 @@ impl WebOsAudioSink {
             eq: EqProcessor::at_rate(Arc::clone(&eq), source_rate),
             auto_eq: crate::platform::webos::auto_eq::AutoEqEngine::new(source_rate),
             eq_shared: eq,
-            karaoke: KaraokeProcessor::new(source_rate),
+            karaoke: KaraokeProcessor::with_bus(source_rate, Arc::clone(&bus)),
             limiter: LimiterF32::new(out_rate as f32),
             limiter_rate: out_rate,
             dither_state: 0x6D2B_79F5,
@@ -399,6 +399,16 @@ impl WebOsAudioSink {
 
     pub fn release_focus(&self) {
         self.output.release_focus();
+    }
+
+    /// Full hardware stop: clears crossfade/DSP state, fades out, pauses SDL2 (0% CPU),
+    /// flushes the ring buffer, clears the tap, and releases audio focus (`AudioFocusState::Idle`).
+    pub fn stop_and_flush(&mut self) {
+        self.clear_crossfade_state();
+        self.output.stop_and_flush();
+        self.fade = TransportFade::Silent;
+        self.reset_dsp_for_new_track();
+        self.sleep_peak_env = 0.0;
     }
 
     pub fn user_pause(&self) {

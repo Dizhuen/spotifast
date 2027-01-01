@@ -1,3 +1,5 @@
+#![cfg(feature = "desktop")]
+
 //! What the previous release's updater relies on from a new binary: the
 //! update flags are taken out before the argument parser sees them, and
 //! `--apply-update` makes the process the helper before anything else runs.

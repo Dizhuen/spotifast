@@ -1,11 +1,6 @@
 use super::*;
 
-#[inline]
-pub(super) fn ease_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    1.0 - inv * inv * inv
-}
+pub(super) use crate::platform::webos::util::ease_out_cubic;
 
 pub(super) fn format_mm_ss(secs: u32) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
@@ -710,18 +705,6 @@ pub(super) fn truncate_chars<'a>(text: &'a str, max_chars: usize) -> Cow<'a, str
     out.push_str(&text[..cut]);
     out.push('…');
     Cow::Owned(out)
-}
-
-pub(super) fn format_ru_count_ui(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            out.push(' ');
-        }
-        out.push(ch);
-    }
-    out.chars().rev().collect()
 }
 
 pub(super) fn paint_playing_eq_bars(

@@ -985,17 +985,18 @@ fn run_single_scenario(
             && !cfg.back_to_back
             && cfg.np_switch_rel_secs <= 0.0
         {
-            if cf.phase == CrossfadeUiPhase::Mixing && cf.progress < 0.45 {
-                if cur_display_uri.as_deref() == Some(t2.uri.as_str()) {
-                    artifacts.push(Artifact {
-                        code: "A2_EARLY_TRACK_SWITCH",
-                        rel_t: rel_t_now,
-                        detail: format!(
-                            "display_now_playing switched to Track 2 early at cf.progress={:.3}",
-                            cf.progress
-                        ),
-                    });
-                }
+            if cf.phase == CrossfadeUiPhase::Mixing
+                && cf.progress < 0.45
+                && cur_display_uri.as_deref() == Some(t2.uri.as_str())
+            {
+                artifacts.push(Artifact {
+                    code: "A2_EARLY_TRACK_SWITCH",
+                    rel_t: rel_t_now,
+                    detail: format!(
+                        "display_now_playing switched to Track 2 early at cf.progress={:.3}",
+                        cf.progress
+                    ),
+                });
             }
             if cf.phase == CrossfadeUiPhase::Mixing && cf.progress > 0.56 {
                 if cur_display_uri.as_deref() == Some(t1.uri.as_str()) {
@@ -1014,24 +1015,24 @@ fn run_single_scenario(
         }
 
         // A3: Droplet showing WRONG track (e.g., showing currently playing Track 2 after crossfade finishes!)
-        if let Some(vis_tr) = state.droplet.visible_track(state.up_next_track()) {
-            if matches!(
+        if let Some(vis_tr) = state.droplet.visible_track(state.up_next_track())
+            && matches!(
                 state.droplet.phase,
                 DropletPhase::RevealingIn | DropletPhase::PostRevealHold
-            ) && !cfg.repeat_one
-                && !user_intervened_cancel
-                && cur_display_uri.as_deref() == Some(vis_tr.uri.as_str())
-                && droplet_alpha > 0.05
-            {
-                artifacts.push(Artifact {
-                    code: "A3_DROPLET_SHOWS_CURRENT_TRACK",
-                    rel_t: rel_t_now,
-                    detail: format!(
-                        "droplet phase {:?} shows currently playing track {} (alpha={:.2})",
-                        state.droplet.phase, vis_tr.uri, droplet_alpha
-                    ),
-                });
-            }
+            )
+            && !cfg.repeat_one
+            && !user_intervened_cancel
+            && cur_display_uri.as_deref() == Some(vis_tr.uri.as_str())
+            && droplet_alpha > 0.05
+        {
+            artifacts.push(Artifact {
+                code: "A3_DROPLET_SHOWS_CURRENT_TRACK",
+                rel_t: rel_t_now,
+                detail: format!(
+                    "droplet phase {:?} shows currently playing track {} (alpha={:.2})",
+                    state.droplet.phase, vis_tr.uri, droplet_alpha
+                ),
+            });
         }
 
         // A4a: Outline visible during Preparing

@@ -60,15 +60,15 @@ GL_ARM_shader_framebuffer_fetch_depth_stencil GL_OES_mapbuffer GL_KHR_no_error
   `OpenGL: 0:18: P0001: Error parsing constant expression`
   because Mali-400 MP's preprocessor does **not** short-circuit `#if defined(GL_FRAGMENT_PRECISION_HIGH) && GL_FRAGMENT_PRECISION_HIGH == 1` when `GL_FRAGMENT_PRECISION_HIGH` is undefined.
 - **Do NOT fix with `#define GL_FRAGMENT_PRECISION_HIGH 0`:** `GL_*` macro names are reserved by GLSL ES 1.00 spec §3.3 and rejected by strict compilers.
-- **Rule:** Keep the `glShaderSource` shim (`sanitize_gles100_shader_for_mali400` in `src/platform/webos/shell.rs`) rewriting that condition to `#ifdef GL_FRAGMENT_PRECISION_HIGH`.
+- **Rule:** Keep the `glShaderSource` shim (`sanitize_gles100_shader_for_mali400` in `src/platform/webos/gles_renderer.rs`) rewriting that condition to `#ifdef GL_FRAGMENT_PRECISION_HIGH`.
 
 ### 2.4. OpenGL ES 2.0 Texture Format (`GL_RGBA8` vs `GL_RGBA`)
 - **Failure mode:** On non-WebGL ES 2.0, `egui_glow` passes `internalformat = GL_RGBA8 (0x8058)` with `format = GL_RGBA (0x1908)`. OpenGL ES 2.0 spec §3.7.1 requires `internalformat == format`, so Mali-400 MP rejects font atlases and textures with `GL_INVALID_VALUE` (black/invisible text & icons).
-- **Rule:** Keep the `glTexImage2D` shim in `src/platform/webos/shell.rs` translating `GL_RGBA8` (`0x8058`) and `GL_SRGB8_ALPHA8` (`0x8C43`) to `format` (`GL_RGBA`) on GLES 2.0 contexts.
+- **Rule:** Keep the `glTexImage2D` shim in `src/platform/webos/gles_renderer.rs` translating `GL_RGBA8` (`0x8058`) and `GL_SRGB8_ALPHA8` (`0x8C43`) to `format` (`GL_RGBA`) on GLES 2.0 contexts.
 
 ### 2.5. Missing `GL_OES_element_index_uint` (`u32` -> `u16` Indices)
 - **Failure mode:** `egui_glow` uploads `u32` index buffers and calls `glDrawElements(..., GL_UNSIGNED_INT, 0)`. Because Mali-400 MP lacks `GL_OES_element_index_uint`, every draw call fails with `GL_INVALID_ENUM` (blank screen).
-- **Rule:** Keep the `glBufferData(GL_ELEMENT_ARRAY_BUFFER, ...)` and `glDrawElements` shims in `src/platform/webos/shell.rs` that automatically downcast `u32` -> `u16` (`GL_UNSIGNED_SHORT`) whenever `GL_OES_element_index_uint` is absent. Keep per-mesh vertex counts under `65535`.
+- **Rule:** Keep the `glBufferData(GL_ELEMENT_ARRAY_BUFFER, ...)` and `glDrawElements` shims in `src/platform/webos/gles_renderer.rs` that automatically downcast `u32` -> `u16` (`GL_UNSIGNED_SHORT`) whenever `GL_OES_element_index_uint` is absent. Keep per-mesh vertex counts under `65535`.
 
 ### 2.6. Sandboxed `jailer`: Missing `/dev/urandom` (`ENOENT`) & Linux 3.10 Missing `SYS_getrandom` (`ENOSYS`)
 - **Failure mode:** On real LG webOS 3.5 TVs running Linux 3.10.19 inside the webOS app `jailer`, `SYS_getrandom` returns `ENOSYS` and `/dev/urandom` may be absent (`ENOENT`, os error 2). `rand-0.9` / `getrandom-0.3` (`ThreadRng`, e.g., `tv_auth::generate_lan_token`) panics on boot with `could not initialize ThreadRng: No such file or directory (os error 2)`, and `getrandom-0.2` (`ring` / `rustls` / `librespot`) hits the same failure path.
@@ -104,9 +104,10 @@ Logs cannot be pulled directly from the user's TV via SSH/CLI.
 - **Offload Heavy Builds to GitHub Actions:** Never run heavy Rust cross-compilations inside constrained 2-vCPU sandboxes. Use `.github/workflows/webos-build.yml` (do **not** modify upstream `.github/workflows/ci.yml`).
 - **`qemu-arm` + `glibc 2.12.2` Sysroot Incompatibility:** `buildroot-nc4`'s ancient `glibc 2.12.2` `ld-linux.so.3` segfaults immediately under `qemu-arm` on modern Linux 6.x hosts (even for a 3-line `hello.c`).
   - **Rule:** Compile and run ELF/ABI verification (`verify-binary.py`) against `buildroot-nc4` (`WEBOS_SYSROOT`), then execute the ARMv7 binary under `qemu-arm -cpu cortex-a9 -L /usr/arm-linux-gnueabi` (`libc6-armel-cross` + `libgcc-s1-armel-cross`), which is forward-compatible with `GLIBC <= 2.4`.
-- **Mandatory 4-Stage CI Gate (all must pass before auto-release to `webos-v0.18.0`):**
+- **Versioning Scheme:** `Cargo.toml` (`0.18.0`) tracks the upstream Spotifast version, whereas `packaging/webos/appinfo.json` (`0.0.7`) defines the independent webOS port version. `build.rs` exports `appinfo.json`'s version as `SPOTIFAST_WEBOS_VERSION`, and `.github/workflows/webos-build.yml` publishes tag `webos-v<appinfo.json version>` (asset `rocks.spotifast.app_<appinfo.json version>_arm.ipk`).
+- **Mandatory 4-Stage CI Gate (all must pass before auto-release to `webos-v<appinfo.json version>`):**
   1. `Desktop regression (fast)` — `check-dependency-sources.py`, `cargo fmt --all --check`, fast `cargo clippy --no-default-features --features desktop` with `lld` (~45–60s warm).
   2. `webOS Visual E2E (Mesa GLES 2.0 + Screenshots)` — runs the real `webos` shell under `Xvfb` (`1280x720`) with real `libSDL2-2.0.so.0` + `Mesa llvmpipe` (`MESA_GLES_VERSION_OVERRIDE=2.0`, `SPOTIFAST_FORCE_U16_INDICES=1`), captures `spotifast-webos-frame.png`, asserts non-blank UI pixels and `glGetError=0x0`, and uploads screenshots + full runtime logs as `webos-visual-e2e-report`.
   3. `webOS 3.5 build & verify` — forbidden-crate check, `cargo clippy -- -D warnings`, ARMv7 release build, 7-gate `verify-binary.py`, `packaging/webos/smoke-test-qemu.sh` (Khronos `glslangValidator`, Mali-400 preprocessor linter, strict `GL_RGBA` / `GL_UNSIGNED_SHORT` / `GL_OES_vertex_array_object` enforcement, `SDL_Init` failure & `SIGSEGV` survival tests), `ares-package`, and `verify-ipk.py`.
-  4. `Publish webOS GitHub Release` — automatically updates rolling release `webos-v0.18.0` with `rocks.spotifast.app_0.18.0_arm.ipk` only when all 3 upstream jobs succeed.
+  4. `Publish webOS GitHub Release` — automatically updates rolling release `webos-v<appinfo.json version>` with `rocks.spotifast.app_<appinfo.json version>_arm.ipk` only when all 3 upstream jobs succeed.
 - **Rust Toolchain Lints:** The repository pins `rust-toolchain.toml` (Rust `1.98.0`); run `cargo fmt --all --check` locally before pushing and use `as_chunks::<N>()` instead of `chunks_exact(N)` for constant sizes to satisfy `clippy -D warnings`.

@@ -29,7 +29,9 @@
 //!    punchy, and click-free.
 
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::platform::webos::audio::{AudioRuntimeBus, default_audio_bus};
 
 const FFT_N: usize = 1024;
 const FFT_HALF: usize = FFT_N / 2;
@@ -38,21 +40,22 @@ const HOP: usize = FFT_N / 4; // 256 samples (75% overlap, exact COLA for sqrt-H
 const STFT_LATENCY: usize = FFT_N - HOP; // 768 samples (~17.4 ms at 44.1 kHz)
 const CHANNELS: usize = 2;
 
-static KARAOKE_ENABLED: AtomicBool = AtomicBool::new(false);
-
-/// Enables or disables real-time click-free adaptive Karaoke vocal suppression.
+/// Enables or disables real-time click-free adaptive Karaoke vocal suppression
+/// on the process-wide default [`AudioRuntimeBus`].
 pub fn set_karaoke_enabled(enabled: bool) {
-    KARAOKE_ENABLED.store(enabled, Ordering::Release);
+    default_audio_bus().set_karaoke_enabled(enabled);
 }
 
-/// Returns whether Karaoke vocal suppression is currently enabled.
+/// Returns whether Karaoke vocal suppression is currently enabled
+/// on the process-wide default [`AudioRuntimeBus`].
 #[must_use]
 pub fn karaoke_enabled() -> bool {
-    KARAOKE_ENABLED.load(Ordering::Acquire)
+    default_audio_bus().karaoke_enabled()
 }
 
 /// Adaptive STFT vocal suppressor with zero hot-path heap allocations.
 pub(crate) struct KaraokeProcessor {
+    bus: Arc<AudioRuntimeBus>,
     sample_rate: u32,
     mix: f32,
     ramp_step: f32,
@@ -111,7 +114,12 @@ pub(crate) struct KaraokeProcessor {
 }
 
 impl KaraokeProcessor {
+    #[cfg(test)]
     pub(crate) fn new(sample_rate: u32) -> Self {
+        Self::with_bus(sample_rate, Arc::clone(default_audio_bus()))
+    }
+
+    pub(crate) fn with_bus(sample_rate: u32, bus: Arc<AudioRuntimeBus>) -> Self {
         let mut digit_rev = Box::new([0u16; FFT_N]);
         for (i, slot) in digit_rev.iter_mut().enumerate() {
             // Base-4 digit reversal for N = 1024 = 4^5.
@@ -145,9 +153,11 @@ impl KaraokeProcessor {
             win_synthesis[n] = w * synth_scale;
         }
 
+        let initial_mix = if bus.karaoke_enabled() { 1.0 } else { 0.0 };
         let mut p = Self {
+            bus,
             sample_rate: 0,
-            mix: if karaoke_enabled() { 1.0 } else { 0.0 },
+            mix: initial_mix,
             ramp_step: 1.0 / 1_540.0,
             primed_samples: 0,
             digit_rev,
@@ -267,7 +277,8 @@ impl KaraokeProcessor {
     /// Processes interleaved stereo `f32` samples in-place.
     /// Zero CPU overhead when Karaoke is disabled and fully ramped out.
     pub(crate) fn process_f32(&mut self, buf: &mut [f32], sample_rate: u32) {
-        self.process_f32_with_enabled(buf, sample_rate, karaoke_enabled());
+        let enabled = self.bus.karaoke_enabled();
+        self.process_f32_with_enabled(buf, sample_rate, enabled);
     }
 
     /// Core processing entry point with explicit `enabled` flag (used by DSP unit tests).

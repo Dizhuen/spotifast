@@ -162,6 +162,7 @@ pub unsafe fn fill_sdl_audio_stream(
     }
     let byte_len = len as usize;
     if shutting_down {
+        // SAFETY: Caller guarantees `stream` is valid for `byte_len` writable bytes.
         unsafe {
             std::ptr::write_bytes(stream, 0, byte_len);
         }
@@ -169,6 +170,7 @@ pub unsafe fn fill_sdl_audio_stream(
     }
     let sample_count = byte_len / std::mem::size_of::<i16>();
     if (stream as usize).is_multiple_of(std::mem::align_of::<i16>()) {
+        // SAFETY: `stream` is non-null, aligned to `i16`, and valid for `sample_count * 2 <= byte_len` bytes.
         let out = unsafe { std::slice::from_raw_parts_mut(stream.cast::<i16>(), sample_count) };
         ring.drain_into_with_rt(out, rt);
         if is_visualizer_active() {
@@ -176,6 +178,7 @@ pub unsafe fn fill_sdl_audio_stream(
         }
         let written_bytes = sample_count * std::mem::size_of::<i16>();
         if written_bytes < byte_len {
+            // SAFETY: `written_bytes < byte_len`, so trailing byte(s) lie inside the caller's `stream` buffer.
             unsafe {
                 std::ptr::write_bytes(stream.add(written_bytes), 0, byte_len - written_bytes);
             }
@@ -192,6 +195,7 @@ pub unsafe fn fill_sdl_audio_stream(
                 shared_audio_tap_ref().push_stereo_i16(&aligned_buf[..chunk_samples]);
             }
             let chunk_bytes = chunk_samples * std::mem::size_of::<i16>();
+            // SAFETY: `aligned_buf` is stack-local and disjoint from `stream`; `byte_offset + chunk_bytes <= byte_len`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     aligned_buf.as_ptr().cast::<u8>(),
@@ -203,6 +207,7 @@ pub unsafe fn fill_sdl_audio_stream(
             byte_offset += chunk_bytes;
         }
         if byte_offset < byte_len {
+            // SAFETY: `byte_offset < byte_len`, so trailing byte(s) lie inside the caller's `stream` buffer.
             unsafe {
                 std::ptr::write_bytes(stream.add(byte_offset), 0, byte_len - byte_offset);
             }
@@ -222,10 +227,13 @@ pub(super) unsafe extern "C" fn sdl_audio_callback(
     if userdata.is_null() || stream.is_null() || len <= 0 {
         return;
     }
+    // SAFETY: `userdata` is the `Box<CallbackContext>` allocated in `try_open_sdl`
+    // and kept alive until after `SDL_CloseAudioDevice` joins this callback thread.
     let ctx = unsafe { &*(userdata as *const CallbackContext) };
     // Dekker handshake (SeqCst) paired with `SdlAudioHandle::drop` for weakly-ordered ARMv7.
     ctx.in_callback.store(true, Ordering::SeqCst);
     let shutting_down = ctx.shutting_down.load(Ordering::SeqCst);
+    // SAFETY: SDL2 guarantees `stream` is valid for `len` writable bytes for the duration of this callback.
     unsafe {
         fill_sdl_audio_stream(&ctx.ring, &ctx.rt, shutting_down, stream, len);
     }
@@ -242,6 +250,8 @@ pub(super) struct SdlAudioHandle {
     pub(super) negotiated: NegotiatedAudioSpec,
 }
 
+// SAFETY: `SdlAudioHandle` owns `dev_id` and `ctx_ptr` exclusively; SDL2 audio
+// device IDs and `dlopen` handles can be transferred across threads safely.
 unsafe impl Send for SdlAudioHandle {}
 // SAFETY: All `&self` operations on `SdlAudioHandle` only call thread-safe SDL2
 // device control/status APIs (`SDL_PauseAudioDevice`, `SDL_GetAudioDeviceStatus`);
@@ -256,6 +266,7 @@ impl SdlAudioHandle {
         let Some(status_fn) = self.status_fn else {
             return false;
         };
+        // SAFETY: `self.dev_id` is a live SDL2 audio device ID owned by `self`.
         unsafe { status_fn(self.dev_id) == SDL_AUDIO_STOPPED }
     }
 }
@@ -271,6 +282,9 @@ impl Drop for SdlAudioHandle {
     /// intentionally never called mid-process because `libSDL2` is shared with
     /// the active Wayland/GLES2 window on LG webOS 3.5.
     fn drop(&mut self) {
+        // SAFETY: `Drop` has exclusive `&mut self` access; we pause the device,
+        // wait for any active RT callback via SeqCst Dekker handshake, close the
+        // SDL2 device (joining the audio thread), and only then free `ctx_ptr`.
         unsafe {
             (self.pause_fn)(self.dev_id, 1);
             (*self.ctx_ptr).shutting_down.store(true, Ordering::SeqCst);

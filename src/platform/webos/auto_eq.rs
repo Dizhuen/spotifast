@@ -774,9 +774,9 @@ mod tests {
         // Feed drastically different signal while locked: target stays frozen.
         let later_part = synth_sine_stereo(80.0, 0.35, 44_100, 44_100 * 4);
         eng.process_stereo_f32(&later_part);
-        for i in 0..10 {
+        for (live, locked) in eng.live_bands_db().iter().zip(locked_bands.iter()) {
             assert!(
-                (eng.live_bands_db()[i] - locked_bands[i]).abs() < 0.25,
+                (live - locked).abs() < 0.25,
                 "locked bands should stay stable during track"
             );
         }

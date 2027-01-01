@@ -11,8 +11,8 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread;
 
 use crate::platform::webos::log_server;
@@ -41,11 +41,15 @@ struct Ls2Inner {
     call_one_reply: LSCallOneReplyFn,
 }
 
+// SAFETY: `Ls2Inner` owns the opaque `LSHandle` and `dlopen` handle exclusively
+// and is only accessed while holding the outer `Mutex<Ls2Inner>`, so transferring
+// ownership across threads is sound.
 unsafe impl Send for Ls2Inner {}
-unsafe impl Sync for Ls2Inner {}
 
 impl Drop for Ls2Inner {
     fn drop(&mut self) {
+        // SAFETY: `self.sh` and `self.lib` were obtained from `LSRegister`/`dlopen`
+        // and `Drop` has exclusive `&mut self` access (also serialized by `Mutex`).
         unsafe {
             if !self.sh.is_null() {
                 let mut err = [0u8; 256];
@@ -60,7 +64,7 @@ impl Drop for Ls2Inner {
 
 /// Process-wide LG webOS Luna Service 2 client.
 pub struct LunaClient {
-    ls2: Option<Ls2Inner>,
+    ls2: Option<Mutex<Ls2Inner>>,
     in_flight_cli: AtomicUsize,
 }
 
@@ -73,12 +77,15 @@ impl LunaClient {
 
     fn open() -> Self {
         Self {
-            ls2: Self::try_open_ls2(),
+            ls2: Self::try_open_ls2().map(Mutex::new),
             in_flight_cli: AtomicUsize::new(0),
         }
     }
 
     fn try_open_ls2() -> Option<Ls2Inner> {
+        // SAFETY: `dlopen`/`dlsym`/`LSRegister`/`dlclose` are called with valid
+        // NUL-terminated C strings and properly aligned stack buffers; symbol
+        // pointers are checked for null before transmuting to their C ABI signatures.
         unsafe {
             let mut lib = std::ptr::null_mut();
             for candidate in LS2_CANDIDATES {
@@ -124,11 +131,15 @@ impl LunaClient {
     /// Sends a one-shot LS2 request directly via `LSCallOneReply`.
     /// Returns `false` if LS2 is unavailable or the call failed.
     pub fn call_ls2_cstr(&self, uri: &CStr, payload: &CStr) -> bool {
-        let Some(ls2) = &self.ls2 else {
+        let Some(ls2_mutex) = &self.ls2 else {
             return false;
         };
+        let ls2 = ls2_mutex.lock().unwrap_or_else(PoisonError::into_inner);
         let mut token: u64 = 0;
         let mut err = [0u8; 256];
+        // SAFETY: `ls2.sh` is a live `LSHandle` protected by `ls2_mutex` against
+        // concurrent LS2 calls; `uri` and `payload` are valid NUL-terminated C strings
+        // and `err` is a zeroed 256-byte `LSError` buffer.
         unsafe {
             (ls2.call_one_reply)(
                 ls2.sh,
@@ -140,6 +151,39 @@ impl LunaClient {
                 err.as_mut_ptr().cast(),
             )
         }
+    }
+
+    /// Requests LG webOS audio focus via `luna://com.webos.service.audiofocus/acquire`.
+    /// Safely returns `false` (no-op) when LS2 is unavailable on non-webOS hosts.
+    pub fn audio_focus_acquire(&self) -> bool {
+        self.call_ls2_cstr(
+            c"luna://com.webos.service.audiofocus/acquire",
+            c"{\"appId\":\"rocks.spotifast.app\",\"category\":\"media\"}",
+        )
+    }
+
+    /// Releases LG webOS audio focus via `luna://com.webos.service.audiofocus/release`.
+    pub fn audio_focus_release(&self) -> bool {
+        self.call_ls2_cstr(
+            c"luna://com.webos.service.audiofocus/release",
+            c"{\"appId\":\"rocks.spotifast.app\"}",
+        )
+    }
+
+    /// Notifies `com.webos.service.audiofocus` that the app moved to background.
+    pub fn audio_focus_background(&self) -> bool {
+        self.call_ls2_cstr(
+            c"luna://com.webos.service.audiofocus/pause",
+            c"{\"appId\":\"rocks.spotifast.app\",\"reason\":\"background\"}",
+        )
+    }
+
+    /// Notifies `com.webos.service.audiofocus` that the app returned to foreground.
+    pub fn audio_focus_foreground(&self) -> bool {
+        self.call_ls2_cstr(
+            c"luna://com.webos.service.audiofocus/resume",
+            c"{\"appId\":\"rocks.spotifast.app\",\"reason\":\"foreground\"}",
+        )
     }
 
     /// Sends a one-shot LS2 request from Rust `&str` arguments.

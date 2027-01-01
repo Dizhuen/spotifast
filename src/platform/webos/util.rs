@@ -47,3 +47,35 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)
 }
+
+/// Formats a non-negative integer with Russian space-separated thousands (e.g. `1 234 567`).
+pub fn format_ru_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Cubic ease-out curve on `[0.0, 1.0]`.
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// Cubic ease-in-out curve on `[0.0, 1.0]`.
+#[inline]
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        let f = -2.0 * t + 2.0;
+        1.0 - (f * f * f) * 0.5
+    }
+}

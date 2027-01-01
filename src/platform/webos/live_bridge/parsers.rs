@@ -642,14 +642,4 @@ pub(super) fn percent_encode_query(input: &str) -> String {
     out
 }
 
-pub(super) fn format_ru_count(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (idx, ch) in s.chars().enumerate() {
-        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
-            out.push(' ');
-        }
-        out.push(ch);
-    }
-    out
-}
+pub(super) use crate::platform::webos::util::format_ru_count;

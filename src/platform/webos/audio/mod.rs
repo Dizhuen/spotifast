@@ -107,6 +107,7 @@ pub struct AudioRuntimeBus {
     pub(crate) sleep_fade_gain_bits: AtomicU32,
     pub(crate) track_transition_fade_ms: AtomicU32,
     pub(crate) visualizer_active: AtomicBool,
+    pub(crate) karaoke_enabled: AtomicBool,
     pub(crate) crossfade_ms: AtomicU32,
     pub(crate) crossfade_curve: AtomicU8,
     pub(crate) crossfade_smart_silence: AtomicBool,
@@ -133,6 +134,7 @@ impl AudioRuntimeBus {
             sleep_fade_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
             track_transition_fade_ms: AtomicU32::new(450),
             visualizer_active: AtomicBool::new(false),
+            karaoke_enabled: AtomicBool::new(false),
             crossfade_ms: AtomicU32::new(DEFAULT_CROSSFADE_MS),
             crossfade_curve: AtomicU8::new(CrossfadeCurve::EqualPower as u8),
             crossfade_smart_silence: AtomicBool::new(true),
@@ -202,6 +204,14 @@ impl AudioRuntimeBus {
 
     pub fn track_transition_fade_ms(&self) -> u32 {
         self.track_transition_fade_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn set_karaoke_enabled(&self, enabled: bool) {
+        self.karaoke_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn karaoke_enabled(&self) -> bool {
+        self.karaoke_enabled.load(Ordering::Acquire)
     }
 
     pub fn cancel_crossfade(&self) {

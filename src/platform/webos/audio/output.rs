@@ -59,14 +59,19 @@ pub struct WebOsAudioOutput {
 }
 
 impl WebOsAudioOutput {
-    /// Creates the audio output, opening an SDL2 audio device if available.
+    /// Creates the audio output using the process-wide default [`AudioRuntimeBus`].
     pub fn new() -> Self {
+        Self::with_bus(Arc::clone(default_audio_bus()))
+    }
+
+    /// Creates the audio output bound to a specific [`AudioRuntimeBus`], opening an SDL2 device if available.
+    pub fn with_bus(bus: Arc<AudioRuntimeBus>) -> Self {
         let requested_quantum_samples = parse_quantum_samples(
             std::env::var("SPOTIFAST_WEBOS_AUDIO_SAMPLES")
                 .ok()
                 .as_deref(),
         );
-        let ring = AudioRingBuffer::new();
+        let ring = AudioRingBuffer::with_capacity_and_bus(DEFAULT_RING_CAPACITY, Arc::clone(&bus));
         let rt = Arc::new(RtAudioState::new(WEBOS_SAMPLE_RATE));
         let backpressure = Arc::new(BackpressureSignal::new());
         let focus = Arc::new(AudioFocusController::with_shared(
@@ -96,7 +101,7 @@ impl WebOsAudioOutput {
         rt.set_sample_rate(negotiated.sample_rate);
 
         Self {
-            bus: Arc::clone(default_audio_bus()),
+            bus,
             ring,
             rt,
             focus,
@@ -143,7 +148,7 @@ impl WebOsAudioOutput {
     }
 
     pub fn with_ring_capacity_and_bus(capacity: usize, bus: Arc<AudioRuntimeBus>) -> Self {
-        let ring = AudioRingBuffer::with_capacity(capacity);
+        let ring = AudioRingBuffer::with_capacity_and_bus(capacity, Arc::clone(&bus));
         let rt = Arc::new(RtAudioState::new(WEBOS_SAMPLE_RATE));
         let backpressure = Arc::new(BackpressureSignal::new());
         let focus = Arc::new(AudioFocusController::with_shared(
@@ -227,6 +232,9 @@ impl WebOsAudioOutput {
             let Ok(c_cand) = CString::new(cand.as_str()) else {
                 continue;
             };
+            // SAFETY: `dlopen`/`dlsym` are called with valid NUL-terminated strings;
+            // all SDL2 symbol pointers are verified non-null before transmuting, and
+            // `ctx_ptr` is freed on open failure or owned by `SdlAudioHandle` on success.
             unsafe {
                 let _ = libc::dlerror();
                 let lib = libc::dlopen(c_cand.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -389,6 +397,7 @@ impl WebOsAudioOutput {
                     self.resampler = Some(resampler);
                 }
                 let paused = self.is_paused();
+                // SAFETY: `handle.dev_id` is a valid open SDL2 audio device ID.
                 unsafe {
                     (handle.pause_fn)(handle.dev_id, c_int::from(paused));
                 }
@@ -500,6 +509,7 @@ impl WebOsAudioOutput {
         if prev != paused
             && let Some(sdl) = &self.sdl
         {
+            // SAFETY: `sdl.dev_id` is a live SDL2 audio device ID; `SDL_PauseAudioDevice` is thread-safe.
             unsafe {
                 (sdl.pause_fn)(sdl.dev_id, c_int::from(paused));
             }
@@ -665,6 +675,7 @@ impl WebOsAudioOutput {
         self.paused.store(true, Ordering::Release);
         self.stalled.store(false, Ordering::Release);
         if let Some(sdl) = &self.sdl {
+            // SAFETY: `sdl.dev_id` is a live SDL2 audio device ID; `SDL_PauseAudioDevice` is thread-safe.
             unsafe {
                 (sdl.pause_fn)(sdl.dev_id, 1);
             }
@@ -862,10 +873,12 @@ impl Default for WebOsAudioOutput {
 
 unsafe fn read_sdl_error(get_error_fn: Option<SdlGetErrorFn>) -> Option<String> {
     let get_error = get_error_fn?;
+    // SAFETY: `SDL_GetError` returns a thread-local NUL-terminated static/TLS C string.
     let ptr = unsafe { get_error() };
     if ptr.is_null() {
         return None;
     }
+    // SAFETY: `ptr` was checked non-null and points to a valid NUL-terminated C string from SDL2.
     let text = unsafe { CStr::from_ptr(ptr) }
         .to_string_lossy()
         .into_owned();

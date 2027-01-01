@@ -314,7 +314,7 @@ fn bench_d_milkdrop_visualizer_heavy() -> ScenarioMetrics {
     run_ui_scenario("D_milkdrop_visualizer_heavy", state, |frame, st| {
         if frame >= WARMUP_FRAMES {
             let measured_idx = frame - WARMUP_FRAMES;
-            if measured_idx % 10 == 0 {
+            if measured_idx.is_multiple_of(10) {
                 let preset = WORST_PRESETS[(measured_idx / 10) % WORST_PRESETS.len()];
                 st.visualizer.switch_to(preset);
             }

@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::covers::*;
 use super::crossfade_orch::CrossfadeOrchestrator;
+use super::crossfade_orch::{CrossfadeDecision, CrossfadeTickInput};
 use super::parsers::*;
 use super::persistence::*;
 use super::queue_sync::*;
@@ -839,177 +840,103 @@ impl WorkerCtx {
                     // preserves the live 1000 ms ring cushion and captured outgoing tail.
                     let cf_ms = crate::platform::webos::audio::crossfade_ms();
                     let effective_repeat = self.repeat_wanted;
-
-                    // Track when the current track URI was first observed so a newly started
-                    // track cannot trigger an outgoing crossfade in its opening seconds.
-                    if let Some(ref uri) = st.track_uri {
-                        if self
-                            .crossfade_orch
-                            .track_seen_at
-                            .as_ref()
-                            .is_none_or(|(u, _)| u != uri)
-                        {
-                            self.crossfade_orch.track_seen_at = Some((uri.clone(), Instant::now()));
-                        }
-                    } else {
-                        self.crossfade_orch.track_seen_at = None;
-                    }
-
-                    // Clear leaked capture state immediately if Track A transitioned naturally
-                    // to Track B before our 20 ms poll observed tail_ready.
-                    if let Some((ref cap_uri, _)) = self.crossfade_orch.capture_state
-                        && st.track_uri.as_deref() != Some(cap_uri.as_str())
-                    {
-                        self.crossfade_orch.capture_state = None;
-                    }
-
-                    if let Some((ref old_uri, issued_at)) = self.crossfade_orch.handoff_pending {
-                        let switched = st.track_uri.as_deref() != Some(old_uri.as_str());
-                        let repeated_restart = effective_repeat == RepeatMode::Track && pos < 2_500;
-                        let elapsed = issued_at.elapsed();
-                        let handoff_timed_out = elapsed >= Duration::from_millis(5_000);
-                        if switched || repeated_restart || handoff_timed_out {
-                            let timed_out_msg = if !repeated_restart && !switched {
-                                Some(format!(
-                                    "[XFADE] Handoff timed out after {}ms (old_uri={}, ring={}ms) — aborting",
-                                    elapsed.as_millis(),
-                                    old_uri,
-                                    crate::platform::webos::audio::current_ring_buffered_ms(),
-                                ))
-                            } else {
-                                None
-                            };
-                            self.crossfade_orch.handoff_pending = None;
-                            // Clear completed URI on Repeat-One restart so subsequent loops
-                            // crossfade seamlessly instead of only the first loop.
-                            if repeated_restart {
-                                self.crossfade_orch.completed_uri = None;
-                            } else if let Some(msg) = timed_out_msg {
-                                // Handoff stalled (>5s): reopen the write-gate and clear crossfade
-                                // state so audio never deadlocks or suppresses Stopped events.
-                                crate::platform::webos::log_server::push_log("WARN", &msg);
-                                if let Some(ref eng_ref) = self.local_engine {
-                                    eng_ref.abort_crossfade_handoff();
-                                } else {
-                                    crate::platform::webos::audio::cancel_crossfade();
-                                }
-                            }
-                        }
-                    } else if cf_ms > 0
-                        && st.playing
-                        && st.duration_ms
-                            > cf_ms
-                                + crate::platform::webos::audio::effective_cushion_ms(cf_ms)
-                                + 1_000
-                    {
-                        if let Some(ref uri) = st.track_uri {
-                            // Never crossfade podcasts or ads.
-                            let crossfade_eligible = !uri.starts_with("spotify:episode:")
-                                && !uri.starts_with("spotify:ad:");
+                    let has_next_track = {
+                        let g = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        !g.queue_tracks.is_empty() && g.queue_index + 1 < g.queue_tracks.len()
+                    };
+                    let ring_ms = crate::platform::webos::audio::current_ring_buffered_ms();
+                    let tick_input = CrossfadeTickInput {
+                        now: Instant::now(),
+                        is_playing: st.playing,
+                        current_uri: st.track_uri.as_deref(),
+                        position_ms: pos,
+                        duration_ms: st.duration_ms,
+                        crossfade_ms: cf_ms,
+                        effective_cushion_ms: crate::platform::webos::audio::effective_cushion_ms(
+                            cf_ms,
+                        ),
+                        is_crossfade_active: crate::platform::webos::audio::is_crossfade_active(),
+                        tail_ready: crate::platform::webos::audio::is_crossfade_tail_ready(),
+                        has_captured_tail:
+                            crate::platform::webos::audio::has_captured_crossfade_tail(),
+                        ring_buffered_ms: ring_ms,
+                        has_next_track,
+                        repeat_mode: effective_repeat,
+                    };
+                    match self.crossfade_orch.evaluate_tick(&tick_input) {
+                        CrossfadeDecision::None => {}
+                        CrossfadeDecision::BeginCapture { uri } => {
                             let rem_ms = st.duration_ms.saturating_sub(pos);
-                            if !crossfade_eligible {
-                                self.crossfade_orch.capture_state = None;
-                            } else if self
-                                .crossfade_orch
-                                .capture_state
-                                .as_ref()
-                                .is_some_and(|(u, _)| u == uri)
+                            crate::platform::webos::log_server::push_log(
+                                "INFO",
+                                &format!(
+                                    "[XFADE] Trigger capture: uri={uri}, pos={pos}ms/{}ms (rem={rem_ms}ms), cf={cf_ms}ms, curve={:?}, smart_silence={}, ring={ring_ms}ms",
+                                    st.duration_ms,
+                                    crate::platform::webos::audio::crossfade_curve(),
+                                    crate::platform::webos::audio::crossfade_smart_silence(),
+                                ),
+                            );
+                            crate::platform::webos::audio::begin_crossfade_capture();
+                        }
+                        CrossfadeDecision::DispatchNext {
+                            tail_ready,
+                            timed_out,
+                            elapsed_ms,
+                        } => {
+                            crate::platform::webos::log_server::push_log(
+                                "INFO",
+                                &format!(
+                                    "[XFADE] Dispatching CrossfadeNext (tail_ready={tail_ready}, timed_out={timed_out}, elapsed={elapsed_ms}ms, ring={ring_ms}ms)",
+                                ),
+                            );
+                            if let Some(ref mut eng_mut) = self.local_engine
+                                && eng_mut
+                                    .execute_command(PlaybackCommand::CrossfadeNext)
+                                    .is_err()
                             {
-                                let started_at = self
-                                    .crossfade_orch
-                                    .capture_state
-                                    .as_ref()
-                                    .map(|(_, t)| *t)
-                                    .unwrap_or_else(Instant::now);
-                                let tail_ready =
-                                    crate::platform::webos::audio::is_crossfade_tail_ready();
-                                // Scale capture timeout with cf_ms so 10–12 s crossfades never
-                                // truncate prematurely on slower Wi-Fi or dual-core Cortex-A9.
-                                let timeout_ms = 2_500u64 + (cf_ms as u64 / 3);
-                                let timed_out =
-                                    started_at.elapsed() >= Duration::from_millis(timeout_ms);
-                                let ring_low = crate::platform::webos::audio::current_ring_buffered_ms() <= 450
-                                    && crate::platform::webos::audio::has_captured_crossfade_tail();
-                                if tail_ready || timed_out || ring_low {
-                                    self.crossfade_orch.capture_state = None;
-                                    self.crossfade_orch.completed_uri = Some(uri.clone());
-                                    if tail_ready || crate::platform::webos::audio::has_captured_crossfade_tail() {
-                                        self.crossfade_orch.handoff_pending =
-                                            Some((uri.clone(), Instant::now()));
-                                        crate::platform::webos::log_server::push_log(
-                                            "INFO",
-                                            &format!(
-                                                "[XFADE] Dispatching {} (tail_ready={}, timed_out={}, elapsed={}ms, ring={}ms)",
-                                                if effective_repeat == RepeatMode::Track {
-                                                    "CrossfadeRepeatRestart"
-                                                } else {
-                                                    "CrossfadeNext"
-                                                },
-                                                tail_ready,
-                                                timed_out,
-                                                started_at.elapsed().as_millis(),
-                                                crate::platform::webos::audio::current_ring_buffered_ms(),
-                                            ),
-                                        );
-                                        if let Some(ref mut eng_mut) = self.local_engine {
-                                            let cmd = if effective_repeat == RepeatMode::Track {
-                                                PlaybackCommand::CrossfadeRepeatRestart
-                                            } else {
-                                                PlaybackCommand::CrossfadeNext
-                                            };
-                                            if eng_mut.execute_command(cmd).is_err() {
-                                                self.crossfade_orch.handoff_pending = None;
-                                                crate::platform::webos::audio::cancel_crossfade();
-                                            }
-                                        }
-                                    } else {
-                                        // No tail decoded (e.g., severe network stall): cancel
-                                        // cleanly so the outgoing track is never cut short.
-                                        crate::platform::webos::audio::cancel_crossfade();
-                                    }
-                                }
-                            } else if !crate::platform::webos::audio::is_crossfade_active()
-                                && pos >= 3_000
-                                && self.crossfade_orch.track_seen_at.as_ref().is_some_and(
-                                    |(u, t)| {
-                                        u == uri && t.elapsed() >= Duration::from_millis(4_000)
-                                    },
-                                )
-                                && rem_ms
-                                    <= cf_ms
-                                        + crate::platform::webos::audio::effective_cushion_ms(cf_ms)
-                                        + 600
-                                && self.crossfade_orch.completed_uri.as_deref()
-                                    != Some(uri.as_str())
-                            {
-                                let has_next = {
-                                    let g = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                                    effective_repeat != RepeatMode::Off
-                                        || (!g.queue_tracks.is_empty()
-                                            && g.queue_index + 1 < g.queue_tracks.len())
-                                };
-                                if has_next {
-                                    crate::platform::webos::log_server::push_log(
-                                        "INFO",
-                                        &format!(
-                                            "[XFADE] Trigger capture: uri={uri}, pos={pos}ms/{}ms (rem={rem_ms}ms), cf={cf_ms}ms, curve={:?}, smart_silence={}, ring={}ms",
-                                            st.duration_ms,
-                                            crate::platform::webos::audio::crossfade_curve(),
-                                            crate::platform::webos::audio::crossfade_smart_silence(
-                                            ),
-                                            crate::platform::webos::audio::current_ring_buffered_ms(
-                                            ),
-                                        ),
-                                    );
-                                    crate::platform::webos::audio::begin_crossfade_capture();
-                                    self.crossfade_orch.capture_state =
-                                        Some((uri.clone(), Instant::now()));
-                                }
+                                self.crossfade_orch.handoff_pending = None;
+                                crate::platform::webos::audio::cancel_crossfade();
                             }
                         }
-                    } else if !st.playing || cf_ms == 0 {
-                        self.crossfade_orch.capture_state = None;
-                        self.crossfade_orch.handoff_pending = None;
+                        CrossfadeDecision::DispatchRepeatRestart {
+                            tail_ready,
+                            timed_out,
+                            elapsed_ms,
+                        } => {
+                            crate::platform::webos::log_server::push_log(
+                                "INFO",
+                                &format!(
+                                    "[XFADE] Dispatching CrossfadeRepeatRestart (tail_ready={tail_ready}, timed_out={timed_out}, elapsed={elapsed_ms}ms, ring={ring_ms}ms)",
+                                ),
+                            );
+                            if let Some(ref mut eng_mut) = self.local_engine
+                                && eng_mut
+                                    .execute_command(PlaybackCommand::CrossfadeRepeatRestart)
+                                    .is_err()
+                            {
+                                self.crossfade_orch.handoff_pending = None;
+                                crate::platform::webos::audio::cancel_crossfade();
+                            }
+                        }
+                        CrossfadeDecision::AbortHandoff {
+                            old_uri,
+                            elapsed_ms,
+                        } => {
+                            crate::platform::webos::log_server::push_log(
+                                "WARN",
+                                &format!(
+                                    "[XFADE] Handoff timed out after {elapsed_ms}ms (old_uri={old_uri}, ring={ring_ms}ms) — aborting",
+                                ),
+                            );
+                            if let Some(ref eng_ref) = self.local_engine {
+                                eng_ref.abort_crossfade_handoff();
+                            } else {
+                                crate::platform::webos::audio::cancel_crossfade();
+                            }
+                        }
+                        CrossfadeDecision::Cancel => {
+                            crate::platform::webos::audio::cancel_crossfade();
+                        }
                     }
                 }
 
@@ -1017,8 +944,7 @@ impl WorkerCtx {
                 // triggered when the user scrolls near the end of the loaded list.
                 if self.liked_more_requested
                     && !crate::platform::webos::audio::is_crossfade_active()
-                    && self.crossfade_orch.capture_state.is_none()
-                    && self.crossfade_orch.handoff_pending.is_none()
+                    && !self.crossfade_orch.is_active()
                     && let Some(offset) = self.liked_next_offset
                     && self
                         .next_liked_page_at

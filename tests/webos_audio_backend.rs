@@ -11,9 +11,9 @@ use librespot_playback::convert::Converter;
 use librespot_playback::decoder::AudioPacket;
 use spotifast::eq;
 use spotifast::platform::webos::audio::{
-    AudioFocusState, AudioRingBuffer, AudioTap, DUCKING_GAIN, LunaAudioFocusHook,
-    MIN_BUFFER_SAMPLES, QUEUE_AHEAD_SAMPLES, RtAudioState, SOURCE_SAMPLE_RATE, TransportFade,
-    WEBOS_SAMPLE_RATE, WebOsAudioFocusHook, WebOsAudioOutput, WebOsAudioSink,
+    AudioFocusState, AudioRingBuffer, AudioRuntimeBus, AudioTap, DUCKING_GAIN, LunaAudioFocusHook,
+    MIN_BUFFER_SAMPLES, QUEUE_AHEAD_SAMPLES, RtAudioState, SOURCE_SAMPLE_RATE, TRANSPORT_FADE_MS,
+    TransportFade, WEBOS_SAMPLE_RATE, WebOsAudioFocusHook, WebOsAudioOutput, WebOsAudioSink,
     fill_sdl_audio_stream, validate_obtained_spec,
 };
 use spotifast::platform::webos::lifecycle::{LifecycleAction, LifecycleController, LifecycleEvent};
@@ -208,7 +208,7 @@ fn mid_fade_reversal_continuity_has_zero_clicks_across_sample_rates() {
 
 #[test]
 fn audio_focus_lifecycle_background_pause_foreground_resume_and_ducking() {
-    let output = WebOsAudioOutput::headless();
+    let output = WebOsAudioOutput::headless_with_bus(AudioRuntimeBus::new());
     let mut sink = WebOsAudioSink::with_output(output, eq::shared());
     let mut converter = Converter::new(None);
 
@@ -317,7 +317,7 @@ fn audio_focus_lifecycle_background_pause_foreground_resume_and_ducking() {
 
 #[test]
 fn dynamic_sample_rate_switching_resamples_cleanly_without_reopening_device() {
-    let output = WebOsAudioOutput::headless();
+    let output = WebOsAudioOutput::headless_with_bus(AudioRuntimeBus::new());
     let mut sink = WebOsAudioSink::with_output(output, eq::shared());
     let mut converter = Converter::new(None);
     sink.start().expect("start");
@@ -359,7 +359,7 @@ fn dynamic_sample_rate_switching_resamples_cleanly_without_reopening_device() {
 
 #[test]
 fn gapless_track_boundary_preserves_continuous_sine_wave_with_zero_discontinuity() {
-    let output = WebOsAudioOutput::headless();
+    let output = WebOsAudioOutput::headless_with_bus(AudioRuntimeBus::new());
     let mut sink = WebOsAudioSink::with_output(output, eq::shared());
     let mut converter = Converter::new(None);
     sink.start().expect("start");
@@ -420,7 +420,7 @@ fn gapless_track_boundary_preserves_continuous_sine_wave_with_zero_discontinuity
 
 #[test]
 fn backpressure_wakes_immediately_on_stop_or_pause() {
-    let output = Arc::new(WebOsAudioOutput::headless());
+    let output = Arc::new(WebOsAudioOutput::headless_with_bus(AudioRuntimeBus::new()));
     output.acquire_focus();
     assert!(!output.is_paused());
 
@@ -453,12 +453,15 @@ fn backpressure_wakes_immediately_on_stop_or_pause() {
 
 #[test]
 fn non_blocking_audio_tap_receives_post_eq_samples_and_clears_on_stop() {
+    let bus = AudioRuntimeBus::new();
+    bus.set_track_transition_fade_ms(TRANSPORT_FADE_MS);
     let tap = AudioTap::new();
-    let output = WebOsAudioOutput::headless();
+    let output = WebOsAudioOutput::headless_with_bus(bus);
     let mut sink = WebOsAudioSink::with_output(output, eq::shared()).with_tap(Arc::clone(&tap));
     let mut converter = Converter::new(None);
 
     sink.start().expect("start");
+    assert!(sink.set_source_sample_rate(WEBOS_SAMPLE_RATE));
     let packet = AudioPacket::Samples(vec![0.4_f64; 1024 * 2]);
     sink.write(packet, &mut converter).expect("write");
 
@@ -472,7 +475,7 @@ fn non_blocking_audio_tap_receives_post_eq_samples_and_clears_on_stop() {
 
 #[test]
 fn user_pause_is_not_overridden_by_write_and_paused_writes_are_paced() {
-    let output = WebOsAudioOutput::headless();
+    let output = WebOsAudioOutput::headless_with_bus(AudioRuntimeBus::new());
     let mut sink = WebOsAudioSink::with_output(output, eq::shared());
     let mut converter = Converter::new(None);
 
@@ -547,7 +550,7 @@ fn user_pause_is_not_overridden_by_write_and_paused_writes_are_paced() {
 
 #[test]
 fn set_source_sample_rate_rejects_out_of_range_and_handles_coprime_rates_bounded() {
-    let output = WebOsAudioOutput::headless();
+    let output = WebOsAudioOutput::headless_with_bus(AudioRuntimeBus::new());
     let mut sink = WebOsAudioSink::with_output(output, eq::shared());
     let mut converter = Converter::new(None);
     sink.start().expect("start");
@@ -585,7 +588,9 @@ fn set_source_sample_rate_rejects_out_of_range_and_handles_coprime_rates_bounded
 
 #[test]
 fn stop_then_start_ramps_smoothly_from_zero_without_snapping_to_full() {
-    let output = WebOsAudioOutput::headless();
+    let bus = AudioRuntimeBus::new();
+    bus.set_track_transition_fade_ms(TRANSPORT_FADE_MS);
+    let output = WebOsAudioOutput::headless_with_bus(bus);
     let mut sink = WebOsAudioSink::with_output(output, eq::shared());
     let mut converter = Converter::new(None);
 
@@ -645,7 +650,8 @@ fn stop_then_start_ramps_smoothly_from_zero_without_snapping_to_full() {
 
 #[test]
 fn stop_and_user_pause_ramp_rt_fade_and_pause_device() {
-    let output = WebOsAudioOutput::headless();
+    let bus = AudioRuntimeBus::new();
+    let output = WebOsAudioOutput::headless_with_bus(bus);
     let mut sink = WebOsAudioSink::with_output(output, eq::shared());
     let mut converter = Converter::new(None);
 
@@ -659,7 +665,15 @@ fn stop_and_user_pause_ramp_rt_fade_and_pause_device() {
     )
     .expect("write");
 
+    // Soft track-change stop ramps RT fade to 0.0 and flushes ring without pausing SDL2.
     sink.stop().expect("stop");
+    assert!(!sink.output().is_paused());
+    assert_eq!(sink.output().rt_state().transport_fade.target_gain(), 0.0);
+    assert_eq!(sink.focus_state(), AudioFocusState::Acquired);
+    assert!(sink.output().ring().is_empty());
+
+    // Full hardware stop pauses SDL2 and releases audio focus.
+    sink.stop_and_flush();
     assert!(sink.output().is_paused());
     assert_eq!(sink.output().rt_state().transport_fade.target_gain(), 0.0);
     assert_eq!(sink.focus_state(), AudioFocusState::Idle);
@@ -793,7 +807,9 @@ fn dynamic_source_sample_rate_rebuilds_eq_coefficients() {
         cfg.on = true;
         cfg.bands_db[4] = 12.0; // 1 kHz +12 dB
     }
-    let output = WebOsAudioOutput::headless();
+    let bus = AudioRuntimeBus::new();
+    bus.set_track_transition_fade_ms(TRANSPORT_FADE_MS);
+    let output = WebOsAudioOutput::headless_with_bus(bus);
     let mut sink = WebOsAudioSink::with_output(output, shared_eq);
     let mut converter = Converter::new(None);
     sink.start().expect("start");
@@ -828,8 +844,10 @@ fn dynamic_source_sample_rate_rebuilds_eq_coefficients() {
 
 #[test]
 fn volume_ramp_normalisation_factor_and_limiter_ordering() {
+    let bus = AudioRuntimeBus::new();
+    bus.set_track_transition_fade_ms(TRANSPORT_FADE_MS);
     let tap = AudioTap::new();
-    let output = WebOsAudioOutput::headless();
+    let output = WebOsAudioOutput::headless_with_bus(bus);
     let mut sink = WebOsAudioSink::with_output(output, eq::shared())
         .with_tap(Arc::clone(&tap))
         .with_normalisation_factor(0.5)
@@ -858,7 +876,7 @@ fn clock_sync_stall_detection_and_min_quantum_validation() {
     assert!(validate_obtained_spec(48_000, 2, 1024, 48_000, 0x8010, 2, 256).is_err());
     assert!(validate_obtained_spec(48_000, 2, 1024, 48_000, 0x8010, 2, MIN_BUFFER_SAMPLES).is_ok());
 
-    let output = WebOsAudioOutput::headless();
+    let output = WebOsAudioOutput::headless_with_bus(AudioRuntimeBus::new());
     output.acquire_focus();
     let filler = vec![100_i16; QUEUE_AHEAD_SAMPLES + 1024];
     assert_eq!(output.ring().push_s16(&filler), filler.len());
@@ -924,12 +942,13 @@ fn lifecycle_audio_actions_shell_hook_and_luna_probe() {
         }
     }
     let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let output = WebOsAudioOutput::headless();
+    let bus = AudioRuntimeBus::new();
+    let output = WebOsAudioOutput::headless_with_bus(bus);
     let mut sink = WebOsAudioSink::with_output(output, eq::shared())
         .with_focus_hook(Arc::new(CountingHook(Arc::clone(&counter))));
     sink.start().expect("start");
     sink.on_lifecycle_background();
     let _ = sink.on_lifecycle_foreground();
-    sink.stop().expect("stop");
+    sink.stop_and_flush();
     assert!(counter.load(Ordering::Relaxed) >= 1111);
 }

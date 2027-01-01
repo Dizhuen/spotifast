@@ -69,14 +69,20 @@ impl AudioRingBuffer {
         Self::with_capacity(DEFAULT_RING_CAPACITY)
     }
 
-    /// Creates a ring buffer whose capacity is rounded up to a power of two (minimum 2).
+    /// Creates a ring buffer whose capacity is rounded up to a power of two (minimum 2),
+    /// bound to the process-wide default [`AudioRuntimeBus`].
     pub fn with_capacity(requested_capacity: usize) -> Self {
+        Self::with_capacity_and_bus(requested_capacity, Arc::clone(default_audio_bus()))
+    }
+
+    /// Creates a ring buffer bound to a specific [`AudioRuntimeBus`].
+    pub fn with_capacity_and_bus(requested_capacity: usize, bus: Arc<AudioRuntimeBus>) -> Self {
         let capacity = requested_capacity.max(2).next_power_of_two();
         Self {
             inner: Arc::new(SpscRingInner {
                 buf: UnsafeCell::new(vec![0_i16; capacity].into_boxed_slice()),
                 capacity,
-                bus: Arc::clone(default_audio_bus()),
+                bus,
                 mask: capacity - 1,
                 channels: AtomicUsize::new(WEBOS_CHANNELS),
                 read_pos: CachePadded(AtomicUsize::new(0)),
