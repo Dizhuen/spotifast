@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spotifast TV — Подключение Spotify</title>
+<style>
+  :root { --bg:#0B0D10; --card:#121417; --panel:#1A1D22; --green:#1DB954; --text:#F3F4F6; --muted:#9CA3AF; --danger:#EF4444; --warn:#F59E0B; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; padding:16px; line-height:1.45; }
+  .wrap { max-width:540px; margin:0 auto; }
+  h1 { font-size:22px; margin:0 0 6px; color:var(--text); }
+  .sub { color:var(--muted); font-size:14px; margin:0 0 16px; }
+  .card { background:var(--card); border:1px solid #242830; border-radius:14px; padding:16px; margin-bottom:14px; }
+  .card h2 { font-size:16px; margin:0 0 10px; display:flex; align-items:center; justify-content:space-between; }
+  .badge { font-size:12px; padding:3px 9px; border-radius:999px; background:#242830; color:var(--muted); }
+  .badge.ok { background:rgba(29,185,84,.18); color:var(--green); }
+  .badge.warn { background:rgba(245,158,11,.18); color:var(--warn); }
+  .badge.err { background:rgba(239,68,68,.18); color:var(--danger); }
+  label { display:block; font-size:13px; color:var(--muted); margin:10px 0 5px; }
+  input { width:100%; padding:11px 12px; border-radius:10px; border:1px solid #2C313A; background:var(--panel); color:var(--text); font-size:14px; font-family:ui-monospace,monospace; }
+  button { width:100%; margin-top:10px; padding:12px 14px; border:0; border-radius:10px; font-size:15px; font-weight:600; cursor:pointer; background:var(--green); color:#07120B; }
+  button.sec { background:#242830; color:var(--text); }
+  button.danger { background:#3A1619; color:#FCA5A5; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .copy-row { display:flex; gap:8px; align-items:center; }
+  .copy-row input { flex:1; }
+  .copy-row button { width:auto; margin-top:0; padding:10px 12px; font-size:13px; }
+  .msg { margin-top:10px; padding:10px 12px; border-radius:10px; font-size:13px; background:var(--panel); color:var(--muted); display:none; }
+  .msg.show { display:block; }
+  .msg.err { background:rgba(239,68,68,.14); color:#FCA5A5; border:1px solid rgba(239,68,68,.35); }
+  .msg.ok { background:rgba(29,185,84,.14); color:#86EFAC; border:1px solid rgba(29,185,84,.35); }
+  a.btn-link { display:block; text-align:center; margin-top:10px; padding:11px; border-radius:10px; background:#1E293B; color:#93C5FD; text-decoration:none; font-weight:600; font-size:14px; }
+  .hint { font-size:12px; color:var(--muted); margin-top:6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Spotifast для LG webOS 3.5</h1>
+  <p class="sub">Вход в Spotify с телефона или ПК. Токены шифруются и сохраняются на ТВ.</p>
+
+  <div class="card">
+    <h2>Статус аккаунта <span id="plan-badge" class="badge">—</span></h2>
+    <div id="account-line" class="hint">Загрузка статуса…</div>
+    <div id="global-err" class="msg err"></div>
+    <div id="global-ok" class="msg ok"></div>
+    <div style="display:flex;gap:8px;margin-top:10px;">
+      <button id="btn-cancel" class="sec" style="display:none" onclick="postJson('/api/cancel',{})">Отменить вход</button>
+      <button id="btn-signout" class="danger" style="display:none" onclick="postJson('/api/signout',{})">Выйти из аккаунта</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Шаг 1. Библиотека (Web API) <span id="web-badge" class="badge">—</span></h2>
+    <div class="hint">Создайте приложение в <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener" style="color:#1DB954">Spotify Developer Dashboard</a> и добавьте этот Redirect URI:</div>
+    <label>Redirect URI (Web API)</label>
+    <div class="copy-row">
+      <input id="web-redir" readonly value="{{WEB_REDIRECT}}">
+      <button class="sec" onclick="copyVal('web-redir')">Копировать</button>
+    </div>
+    <label>Spotify Client ID (32 hex-символа)</label>
+    <input id="client-id" placeholder="0123456789abcdef0123456789abcdef" maxlength="32" autocomplete="off">
+    <button onclick="startWeb()">Начать вход в Spotify</button>
+    <a id="web-auth-link" class="btn-link" href="#" target="_blank" rel="noopener" style="display:none">Открыть страницу входа Spotify</a>
+    <label>Вставьте ссылку возврата (после «Не удаётся получить доступ к сайту»)</label>
+    <input id="web-cb" placeholder="http://127.0.0.1:8989/login?code=...&state=...">
+    <button class="sec" onclick="completeWeb()">Подтвердить вход (Web API)</button>
+  </div>
+
+  <div class="card">
+    <h2>Шаг 2. Воспроизведение (Spotify Connect) <span id="pb-badge" class="badge">—</span></h2>
+    <div id="free-notice" class="msg warn">Аккаунт Free: библиотека и поиск работают, для локального воспроизведения нужен Spotify Premium.</div>
+    <div id="pb-controls">
+      <div class="hint">Для локального звука на ТВ добавьте также Redirect URI воспроизведения:</div>
+      <label>Redirect URI (Playback)</label>
+      <div class="copy-row">
+        <input id="pb-redir" readonly value="{{PLAYBACK_REDIRECT}}">
+        <button class="sec" onclick="copyVal('pb-redir')">Копировать</button>
+      </div>
+      <button id="btn-pb-start" onclick="startPlayback()">Подключить воспроизведение (Spotify Connect)</button>
+      <a id="pb-auth-link" class="btn-link" href="#" target="_blank" rel="noopener" style="display:none">Открыть вход для воспроизведения</a>
+      <label>Вставьте ссылку возврата воспроизведения</label>
+      <input id="pb-cb" placeholder="http://127.0.0.1:8898/login?code=...&state=...">
+      <button class="sec" onclick="completePlayback()">Подтвердить воспроизведение</button>
+    </div>
+  </div>
+</div>
+<script>
+function showErr(m) {
+  const el = document.getElementById('global-err');
+  el.textContent = m || '';
+  el.classList.toggle('show', !!m);
+}
+function showOk(m) {
+  const el = document.getElementById('global-ok');
+  el.textContent = m || '';
+  el.classList.toggle('show', !!m);
+}
+function copyVal(id) {
+  const inp = document.getElementById(id);
+  inp.select();
+  if (navigator.clipboard) navigator.clipboard.writeText(inp.value).catch(()=>{});
+  showOk('Redirect URI скопирован');
+}
+async function api(path, method, body) {
+  const opts = { method, credentials: 'same-origin', headers: {} };
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(()=>({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+async function postJson(path, body) {
+  try {
+    showErr('');
+    const snap = await api(path, 'POST', body);
+    applySnap(snap);
+  } catch (e) { showErr(e.message); }
+}
+async function startWeb() {
+  try {
+    showErr(''); showOk('');
+    const client_id = document.getElementById('client-id').value.trim();
+    const res = await api('/api/web/start', 'POST', { client_id });
+    const a = document.getElementById('web-auth-link');
+    a.href = res.authorize_url;
+    a.style.display = 'block';
+    window.open(res.authorize_url, '_blank');
+    refresh();
+  } catch (e) { showErr(e.message); }
+}
+async function completeWeb() {
+  try {
+    showErr('');
+    const callback_url = document.getElementById('web-cb').value.trim();
+    const snap = await api('/api/web/callback', 'POST', { callback_url });
+    document.getElementById('web-cb').value = '';
+    showOk('Web API подключён и сохранён на ТВ!');
+    applySnap(snap);
+  } catch (e) { showErr(e.message); }
+}
+async function startPlayback() {
+  try {
+    showErr(''); showOk('');
+    const res = await api('/api/playback/start', 'POST', {});
+    const a = document.getElementById('pb-auth-link');
+    a.href = res.authorize_url;
+    a.style.display = 'block';
+    window.open(res.authorize_url, '_blank');
+    refresh();
+  } catch (e) { showErr(e.message); }
+}
+async function completePlayback() {
+  try {
+    showErr('');
+    const callback_url = document.getElementById('pb-cb').value.trim();
+    const snap = await api('/api/playback/callback', 'POST', { callback_url });
+    document.getElementById('pb-cb').value = '';
+    showOk('Воспроизведение Spotify Connect подключено!');
+    applySnap(snap);
+  } catch (e) { showErr(e.message); }
+}
+function applySnap(s) {
+  const wb = document.getElementById('web-badge');
+  wb.textContent = s.web_status;
+  wb.className = 'badge ' + (s.web_status === 'signed_in' ? 'ok' : (s.web_status === 'failed' || s.web_status === 'refused' ? 'err' : ''));
+  const pb = document.getElementById('pb-badge');
+  pb.textContent = s.playback_status;
+  pb.className = 'badge ' + (s.playback_status === 'ready_to_connect' || s.playback_status === 'connected' ? 'ok' : (s.playback_status === 'premium_required' ? 'warn' : ''));
+  const plan = document.getElementById('plan-badge');
+  plan.textContent = s.plan === 'premium' ? 'Premium' : (s.plan === 'free' ? 'Free' : '—');
+  plan.className = 'badge ' + (s.plan === 'premium' ? 'ok' : (s.plan === 'free' ? 'warn' : ''));
+  const acc = document.getElementById('account-line');
+  acc.textContent = s.account_id ? ('Аккаунт: ' + (s.display_name || s.account_id) + ' (' + s.account_id + ')') : 'Аккаунт не подключён';
+  document.getElementById('free-notice').classList.toggle('show', s.plan === 'free');
+  document.getElementById('pb-controls').style.display = s.plan === 'free' ? 'none' : 'block';
+  document.getElementById('btn-pb-start').disabled = s.web_status !== 'signed_in';
+  document.getElementById('btn-signout').style.display = (s.web_status === 'signed_in' || s.web_status === 'offline_retained') ? 'block' : 'none';
+  document.getElementById('btn-cancel').style.display = (s.web_status === 'waiting_for_oauth' || s.playback_status === 'authorizing') ? 'block' : 'none';
+  if (s.web_authorize_url) {
+    const a = document.getElementById('web-auth-link');
+    a.href = s.web_authorize_url; a.style.display = 'block';
+  }
+  if (s.playback_authorize_url) {
+    const a = document.getElementById('pb-auth-link');
+    a.href = s.playback_authorize_url; a.style.display = 'block';
+  }
+  if (s.error_message) showErr(s.error_message);
+}
+async function refresh() {
+  try {
+    const snap = await api('/api/status', 'GET');
+    applySnap(snap);
+  } catch (e) {}
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

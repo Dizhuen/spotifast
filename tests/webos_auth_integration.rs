@@ -486,3 +486,116 @@ async fn expired_token_refreshes_on_boot_and_offline_retains_until_network_retur
 
     mock_handle.abort();
 }
+
+#[tokio::test]
+async fn companion_http_hardening_cookie_redirect_host_smuggling_and_lockout() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let tmp = TempSandbox::new("http_hardening");
+    let store = Arc::new(Store::new(tmp.dirs()));
+    let companion = TvAuthCompanion::start_with_options(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Endpoints::default(),
+        store,
+        spotifast::http::webos_http_client().unwrap(),
+        None,
+    )
+    .expect("companion start");
+    let url = companion.companion_url().to_string();
+    let (base, token) = url.split_once("?t=").expect("companion url has ?t=");
+    let addr = base
+        .strip_prefix("http://")
+        .expect("http:// prefix")
+        .trim_end_matches('/');
+
+    let send_raw = |raw: &str| -> String {
+        let mut s = TcpStream::connect(addr).expect("connect companion");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    // 1. GET /?t=<token> -> 302 Found + Set-Cookie: spotifast_lan=<token>; HttpOnly; SameSite=Strict; Path=/
+    let r1 = send_raw(&format!(
+        "GET /?t={token} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        r1.starts_with("HTTP/1.1 302 Found"),
+        "expected 302, got: {r1}"
+    );
+    assert!(r1.contains(&format!(
+        "Set-Cookie: spotifast_lan={token}; HttpOnly; SameSite=Strict; Path=/"
+    )));
+    assert!(r1.contains("Location: /\r\n"));
+
+    // 2. GET /api/status with Cookie ONLY -> 200 OK
+    let r2 = send_raw(&format!(
+        "GET /api/status HTTP/1.1\r\nHost: {addr}\r\nCookie: spotifast_lan={token}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        r2.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 with cookie, got: {r2}"
+    );
+
+    // 3. GET / with Cookie ONLY -> 200 OK and HTML does NOT leak token
+    let r3 = send_raw(&format!(
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nCookie: spotifast_lan={token}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        r3.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 HTML, got: {r3}"
+    );
+    assert!(!r3.contains(token), "HTML must not embed LAN token");
+
+    // 4. Host: evil.com -> 403 Forbidden
+    let r4 = send_raw(&format!(
+        "GET /api/status HTTP/1.1\r\nHost: evil.com\r\nCookie: spotifast_lan={token}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        r4.starts_with("HTTP/1.1 403 Forbidden"),
+        "expected 403 for evil.com, got: {r4}"
+    );
+
+    // 5. Transfer-Encoding: chunked -> 400 Bad Request
+    let r5 = send_raw(&format!(
+        "POST /api/cancel HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\nCookie: spotifast_lan={token}\r\nConnection: close\r\n\r\n0\r\n\r\n"
+    ));
+    assert!(
+        r5.starts_with("HTTP/1.1 400 Bad Request"),
+        "expected 400 for TE:chunked, got: {r5}"
+    );
+
+    // 6. Duplicate Content-Length -> 400 Bad Request
+    let r6 = send_raw(&format!(
+        "POST /api/cancel HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 2\r\nContent-Length: 2\r\nCookie: spotifast_lan={token}\r\nConnection: close\r\n\r\n{{}}"
+    ));
+    assert!(
+        r6.starts_with("HTTP/1.1 400 Bad Request"),
+        "expected 400 for dup CL, got: {r6}"
+    );
+
+    // 7. 10 consecutive 401s -> 11th request locked out with 429 Too Many Requests
+    for _ in 0..10 {
+        let r = send_raw(&format!(
+            "GET /api/status HTTP/1.1\r\nHost: {addr}\r\nX-Companion-Token: wrong\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            r.starts_with("HTTP/1.1 401 Unauthorized"),
+            "expected 401, got: {r}"
+        );
+    }
+    let r_locked = send_raw(&format!(
+        "GET /api/status HTTP/1.1\r\nHost: {addr}\r\nCookie: spotifast_lan={token}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(
+        r_locked.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "expected 429 lockout, got: {r_locked}"
+    );
+
+    drop(companion);
+}

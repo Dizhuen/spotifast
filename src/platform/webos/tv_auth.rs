@@ -701,6 +701,7 @@ fn run_http_loop(
     shutdown: Arc<AtomicBool>,
 ) {
     let active_clients = Arc::new(AtomicUsize::new(0));
+    let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::default()));
     for stream in listener.incoming() {
         if shutdown.load(Ordering::SeqCst) {
             break;
@@ -723,14 +724,50 @@ fn run_http_loop(
         let snap = Arc::clone(&snapshot);
         let cached_tok = Arc::clone(&cached_token);
         let tx = cmd_tx.clone();
+        let limiter = Arc::clone(&rate_limiter);
         let _ = std::thread::Builder::new()
             .name("webos-auth-conn".to_string())
             .spawn(move || {
                 let _guard = guard;
                 let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
-                handle_http_client(stream, &token, &snap, &cached_tok, &tx);
+                handle_http_client(stream, &token, &snap, &cached_tok, &tx, &limiter);
             });
+    }
+}
+
+const AUTH_COOKIE_NAME: &str = "spotifast_lan";
+const AUTH_LOCKOUT_THRESHOLD: u32 = 10;
+const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct AuthRateLimiter {
+    consecutive_failures: u32,
+    locked_until: Option<Instant>,
+}
+
+impl AuthRateLimiter {
+    fn is_locked(&mut self, now: Instant) -> bool {
+        if let Some(until) = self.locked_until {
+            if now < until {
+                return true;
+            }
+            self.locked_until = None;
+            self.consecutive_failures = 0;
+        }
+        false
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= AUTH_LOCKOUT_THRESHOLD {
+            self.locked_until = Some(now + AUTH_LOCKOUT_DURATION);
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.locked_until = None;
     }
 }
 
@@ -738,7 +775,9 @@ struct ParsedRequest {
     method: String,
     path: String,
     query: String,
+    host: Option<String>,
     header_token: Option<String>,
+    cookie_token: Option<String>,
     body: Vec<u8>,
 }
 
@@ -788,22 +827,37 @@ fn read_http_request(
         None => (raw_target.to_string(), String::new()),
     };
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
+    let mut host: Option<String> = None;
     let mut header_token: Option<String> = None;
+    let mut cookie_token: Option<String> = None;
 
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
             let lname = name.trim().to_ascii_lowercase();
             let tval = val.trim();
-            if lname == "content-length" {
-                content_length = tval
-                    .parse::<usize>()
-                    .map_err(|_| ReadRequestError::Malformed)?;
+            if lname == "transfer-encoding" {
+                return Err(ReadRequestError::Malformed);
+            } else if lname == "content-length" {
+                if content_length.is_some() {
+                    return Err(ReadRequestError::Malformed);
+                }
+                content_length = Some(
+                    tval.parse::<usize>()
+                        .map_err(|_| ReadRequestError::Malformed)?,
+                );
+            } else if lname == "host" {
+                host = Some(tval.to_string());
             } else if lname == "x-companion-token" {
                 header_token = Some(tval.to_string());
+            } else if lname == "cookie"
+                && let Some(tok) = extract_cookie(tval, AUTH_COOKIE_NAME)
+            {
+                cookie_token = Some(tok.to_string());
             }
         }
     }
+    let content_length = content_length.unwrap_or(0);
 
     let body_start = hdr_end + 4;
     if body_start + content_length > MAX_HTTP_REQUEST_BYTES {
@@ -831,7 +885,9 @@ fn read_http_request(
         method,
         path,
         query,
+        host,
         header_token,
+        cookie_token,
         body,
     })
 }
@@ -851,7 +907,53 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn extract_cookie<'a>(header_val: &'a str, name: &str) -> Option<&'a str> {
+    for part in header_val.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn is_allowed_host(host: Option<&str>) -> bool {
+    let Some(raw) = host else {
+        return true;
+    };
+    let h = raw.trim();
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let Some((ip_part, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip_part.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok());
+    }
+    let host_only = match h.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
+        _ => h,
+    };
+    if host_only.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_only.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
 fn is_authorized(req: &ParsedRequest, expected_token: &str) -> bool {
+    if let Some(ref c) = req.cookie_token
+        && constant_time_eq(c, expected_token)
+    {
+        return true;
+    }
     if let Some(ref h) = req.header_token
         && constant_time_eq(h, expected_token)
     {
@@ -865,6 +967,14 @@ fn is_authorized(req: &ParsedRequest, expected_token: &str) -> bool {
     false
 }
 
+fn send_cookie_redirect(stream: &mut TcpStream, token: &str) {
+    let resp = format!(
+        "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: {AUTH_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
 fn send_http_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {
     let reason = match status {
         200 => "OK",
@@ -874,6 +984,7 @@ fn send_http_response(stream: &mut TcpStream, status: u16, content_type: &str, b
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
@@ -907,6 +1018,7 @@ fn handle_http_client(
     snapshot: &Arc<Mutex<AuthUiSnapshot>>,
     cached_token: &CachedToken,
     cmd_tx: &mpsc::Sender<WorkerCommand>,
+    rate_limiter: &Arc<Mutex<AuthRateLimiter>>,
 ) {
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
@@ -920,7 +1032,25 @@ fn handle_http_client(
         }
     };
 
+    if !is_allowed_host(req.host.as_deref()) {
+        send_json_error(&mut stream, 403, "Forbidden Host header");
+        return;
+    }
+
+    let now = Instant::now();
+    {
+        let mut limiter = rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+        if limiter.is_locked(now) {
+            send_json_error(&mut stream, 429, "Too many failed authentication attempts");
+            return;
+        }
+    }
+
     if !is_authorized(&req, lan_token) {
+        {
+            let mut limiter = rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+            limiter.record_failure(now);
+        }
         if req.path == "/" {
             send_http_response(
                 &mut stream,
@@ -934,9 +1064,20 @@ fn handle_http_client(
         return;
     }
 
+    {
+        let mut limiter = rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+        limiter.record_success();
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
-            let html = render_companion_html(lan_token);
+            if let Some(q) = query_param(&req.query, "t")
+                && constant_time_eq(q, lan_token)
+            {
+                send_cookie_redirect(&mut stream, lan_token);
+                return;
+            }
+            let html = render_companion_html();
             send_http_response(&mut stream, 200, "text/html; charset=utf-8", &html);
         }
         ("GET", "/api/status") => {
@@ -1060,216 +1201,14 @@ fn handle_http_client(
     }
 }
 
-fn render_companion_html(lan_token: &str) -> String {
+const COMPANION_HTML_TEMPLATE: &str = include_str!("companion.html");
+
+fn render_companion_html() -> String {
     let web_redirect = format!("http://127.0.0.1:{WEB_REDIRECT_PORT}/login");
     let playback_redirect = format!("http://127.0.0.1:{PLAYBACK_REDIRECT_PORT}/login");
-    format!(
-        r##"<!doctype html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Spotifast TV — Подключение Spotify</title>
-<style>
-  :root {{ --bg:#0B0D10; --card:#121417; --panel:#1A1D22; --green:#1DB954; --text:#F3F4F6; --muted:#9CA3AF; --danger:#EF4444; --warn:#F59E0B; }}
-  * {{ box-sizing:border-box; }}
-  body {{ margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; padding:16px; line-height:1.45; }}
-  .wrap {{ max-width:540px; margin:0 auto; }}
-  h1 {{ font-size:22px; margin:0 0 6px; color:var(--text); }}
-  .sub {{ color:var(--muted); font-size:14px; margin:0 0 16px; }}
-  .card {{ background:var(--card); border:1px solid #242830; border-radius:14px; padding:16px; margin-bottom:14px; }}
-  .card h2 {{ font-size:16px; margin:0 0 10px; display:flex; align-items:center; justify-content:space-between; }}
-  .badge {{ font-size:12px; padding:3px 9px; border-radius:999px; background:#242830; color:var(--muted); }}
-  .badge.ok {{ background:rgba(29,185,84,.18); color:var(--green); }}
-  .badge.warn {{ background:rgba(245,158,11,.18); color:var(--warn); }}
-  .badge.err {{ background:rgba(239,68,68,.18); color:var(--danger); }}
-  label {{ display:block; font-size:13px; color:var(--muted); margin:10px 0 5px; }}
-  input {{ width:100%; padding:11px 12px; border-radius:10px; border:1px solid #2C313A; background:var(--panel); color:var(--text); font-size:14px; font-family:ui-monospace,monospace; }}
-  button {{ width:100%; margin-top:10px; padding:12px 14px; border:0; border-radius:10px; font-size:15px; font-weight:600; cursor:pointer; background:var(--green); color:#07120B; }}
-  button.sec {{ background:#242830; color:var(--text); }}
-  button.danger {{ background:#3A1619; color:#FCA5A5; }}
-  button:disabled {{ opacity:.45; cursor:not-allowed; }}
-  .copy-row {{ display:flex; gap:8px; align-items:center; }}
-  .copy-row input {{ flex:1; }}
-  .copy-row button {{ width:auto; margin-top:0; padding:10px 12px; font-size:13px; }}
-  .msg {{ margin-top:10px; padding:10px 12px; border-radius:10px; font-size:13px; background:var(--panel); color:var(--muted); display:none; }}
-  .msg.show {{ display:block; }}
-  .msg.err {{ background:rgba(239,68,68,.14); color:#FCA5A5; border:1px solid rgba(239,68,68,.35); }}
-  .msg.ok {{ background:rgba(29,185,84,.14); color:#86EFAC; border:1px solid rgba(29,185,84,.35); }}
-  a.btn-link {{ display:block; text-align:center; margin-top:10px; padding:11px; border-radius:10px; background:#1E293B; color:#93C5FD; text-decoration:none; font-weight:600; font-size:14px; }}
-  .hint {{ font-size:12px; color:var(--muted); margin-top:6px; }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>Spotifast для LG webOS 3.5</h1>
-  <p class="sub">Вход в Spotify с телефона или ПК. Токены шифруются и сохраняются на ТВ.</p>
-
-  <div class="card">
-    <h2>Статус аккаунта <span id="plan-badge" class="badge">—</span></h2>
-    <div id="account-line" class="hint">Загрузка статуса…</div>
-    <div id="global-err" class="msg err"></div>
-    <div id="global-ok" class="msg ok"></div>
-    <div style="display:flex;gap:8px;margin-top:10px;">
-      <button id="btn-cancel" class="sec" style="display:none" onclick="postJson('/api/cancel',{{}})">Отменить вход</button>
-      <button id="btn-signout" class="danger" style="display:none" onclick="postJson('/api/signout',{{}})">Выйти из аккаунта</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2>Шаг 1. Библиотека (Web API) <span id="web-badge" class="badge">—</span></h2>
-    <div class="hint">Создайте приложение в <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener" style="color:#1DB954">Spotify Developer Dashboard</a> и добавьте этот Redirect URI:</div>
-    <label>Redirect URI (Web API)</label>
-    <div class="copy-row">
-      <input id="web-redir" readonly value="{web_redirect}">
-      <button class="sec" onclick="copyVal('web-redir')">Копировать</button>
-    </div>
-    <label>Spotify Client ID (32 hex-символа)</label>
-    <input id="client-id" placeholder="0123456789abcdef0123456789abcdef" maxlength="32" autocomplete="off">
-    <button onclick="startWeb()">Начать вход в Spotify</button>
-    <a id="web-auth-link" class="btn-link" href="#" target="_blank" rel="noopener" style="display:none">Открыть страницу входа Spotify</a>
-    <label>Вставьте ссылку возврата (после «Не удаётся получить доступ к сайту»)</label>
-    <input id="web-cb" placeholder="http://127.0.0.1:8989/login?code=...&state=...">
-    <button class="sec" onclick="completeWeb()">Подтвердить вход (Web API)</button>
-  </div>
-
-  <div class="card">
-    <h2>Шаг 2. Воспроизведение (Spotify Connect) <span id="pb-badge" class="badge">—</span></h2>
-    <div id="free-notice" class="msg warn">Аккаунт Free: библиотека и поиск работают, для локального воспроизведения нужен Spotify Premium.</div>
-    <div id="pb-controls">
-      <div class="hint">Для локального звука на ТВ добавьте также Redirect URI воспроизведения:</div>
-      <label>Redirect URI (Playback)</label>
-      <div class="copy-row">
-        <input id="pb-redir" readonly value="{playback_redirect}">
-        <button class="sec" onclick="copyVal('pb-redir')">Копировать</button>
-      </div>
-      <button id="btn-pb-start" onclick="startPlayback()">Подключить воспроизведение (Spotify Connect)</button>
-      <a id="pb-auth-link" class="btn-link" href="#" target="_blank" rel="noopener" style="display:none">Открыть вход для воспроизведения</a>
-      <label>Вставьте ссылку возврата воспроизведения</label>
-      <input id="pb-cb" placeholder="http://127.0.0.1:8898/login?code=...&state=...">
-      <button class="sec" onclick="completePlayback()">Подтвердить воспроизведение</button>
-    </div>
-  </div>
-</div>
-<script>
-const TOKEN = {token_json};
-function showErr(m) {{
-  const el = document.getElementById('global-err');
-  el.textContent = m || '';
-  el.classList.toggle('show', !!m);
-}}
-function showOk(m) {{
-  const el = document.getElementById('global-ok');
-  el.textContent = m || '';
-  el.classList.toggle('show', !!m);
-}}
-function copyVal(id) {{
-  const inp = document.getElementById(id);
-  inp.select();
-  if (navigator.clipboard) navigator.clipboard.writeText(inp.value).catch(()=>{{}});
-  showOk('Redirect URI скопирован');
-}}
-async function api(path, method, body) {{
-  const opts = {{ method, headers: {{ 'X-Companion-Token': TOKEN }} }};
-  if (body !== undefined) {{
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
-  }}
-  const res = await fetch(path + '?t=' + encodeURIComponent(TOKEN), opts);
-  const data = await res.json().catch(()=>({{}}));
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
-  return data;
-}}
-async function postJson(path, body) {{
-  try {{
-    showErr('');
-    const snap = await api(path, 'POST', body);
-    applySnap(snap);
-  }} catch (e) {{ showErr(e.message); }}
-}}
-async function startWeb() {{
-  try {{
-    showErr(''); showOk('');
-    const client_id = document.getElementById('client-id').value.trim();
-    const res = await api('/api/web/start', 'POST', {{ client_id }});
-    const a = document.getElementById('web-auth-link');
-    a.href = res.authorize_url;
-    a.style.display = 'block';
-    window.open(res.authorize_url, '_blank');
-    refresh();
-  }} catch (e) {{ showErr(e.message); }}
-}}
-async function completeWeb() {{
-  try {{
-    showErr('');
-    const callback_url = document.getElementById('web-cb').value.trim();
-    const snap = await api('/api/web/callback', 'POST', {{ callback_url }});
-    document.getElementById('web-cb').value = '';
-    showOk('Web API подключён и сохранён на ТВ!');
-    applySnap(snap);
-  }} catch (e) {{ showErr(e.message); }}
-}}
-async function startPlayback() {{
-  try {{
-    showErr(''); showOk('');
-    const res = await api('/api/playback/start', 'POST', {{}});
-    const a = document.getElementById('pb-auth-link');
-    a.href = res.authorize_url;
-    a.style.display = 'block';
-    window.open(res.authorize_url, '_blank');
-    refresh();
-  }} catch (e) {{ showErr(e.message); }}
-}}
-async function completePlayback() {{
-  try {{
-    showErr('');
-    const callback_url = document.getElementById('pb-cb').value.trim();
-    const snap = await api('/api/playback/callback', 'POST', {{ callback_url }});
-    document.getElementById('pb-cb').value = '';
-    showOk('Воспроизведение Spotify Connect подключено!');
-    applySnap(snap);
-  }} catch (e) {{ showErr(e.message); }}
-}}
-function applySnap(s) {{
-  const wb = document.getElementById('web-badge');
-  wb.textContent = s.web_status;
-  wb.className = 'badge ' + (s.web_status === 'signed_in' ? 'ok' : (s.web_status === 'failed' || s.web_status === 'refused' ? 'err' : ''));
-  const pb = document.getElementById('pb-badge');
-  pb.textContent = s.playback_status;
-  pb.className = 'badge ' + (s.playback_status === 'ready_to_connect' || s.playback_status === 'connected' ? 'ok' : (s.playback_status === 'premium_required' ? 'warn' : ''));
-  const plan = document.getElementById('plan-badge');
-  plan.textContent = s.plan === 'premium' ? 'Premium' : (s.plan === 'free' ? 'Free' : '—');
-  plan.className = 'badge ' + (s.plan === 'premium' ? 'ok' : (s.plan === 'free' ? 'warn' : ''));
-  const acc = document.getElementById('account-line');
-  acc.textContent = s.account_id ? ('Аккаунт: ' + (s.display_name || s.account_id) + ' (' + s.account_id + ')') : 'Аккаунт не подключён';
-  document.getElementById('free-notice').classList.toggle('show', s.plan === 'free');
-  document.getElementById('pb-controls').style.display = s.plan === 'free' ? 'none' : 'block';
-  document.getElementById('btn-pb-start').disabled = s.web_status !== 'signed_in';
-  document.getElementById('btn-signout').style.display = (s.web_status === 'signed_in' || s.web_status === 'offline_retained') ? 'block' : 'none';
-  document.getElementById('btn-cancel').style.display = (s.web_status === 'waiting_for_oauth' || s.playback_status === 'authorizing') ? 'block' : 'none';
-  if (s.web_authorize_url) {{
-    const a = document.getElementById('web-auth-link');
-    a.href = s.web_authorize_url; a.style.display = 'block';
-  }}
-  if (s.playback_authorize_url) {{
-    const a = document.getElementById('pb-auth-link');
-    a.href = s.playback_authorize_url; a.style.display = 'block';
-  }}
-  if (s.error_message) showErr(s.error_message);
-}}
-async function refresh() {{
-  try {{
-    const snap = await api('/api/status', 'GET');
-    applySnap(snap);
-  }} catch (e) {{}}
-}}
-refresh();
-setInterval(refresh, 2000);
-</script>
-</body>
-</html>"##,
-        token_json = serde_json::to_string(lan_token).unwrap_or_else(|_| "\"\"".to_string()),
-    )
+    COMPANION_HTML_TEMPLATE
+        .replace("{{WEB_REDIRECT}}", &web_redirect)
+        .replace("{{PLAYBACK_REDIRECT}}", &playback_redirect)
 }
 
 #[cfg(test)]
@@ -1447,8 +1386,32 @@ mod tests {
         let unauth = http.get(format!("{base}/api/status")).send().await.unwrap();
         assert_eq!(unauth.status(), 401);
 
-        // 2. GET /?t=<token> returns HTML with redirect URI and no secrets.
-        let html_resp = http.get(format!("{base}/?t={token}")).send().await.unwrap();
+        // 2. GET /?t=<token> sets HttpOnly cookie and redirects (302) to /, then Cookie authenticates GET /.
+        let no_redir_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let redir_resp = no_redir_http
+            .get(format!("{base}/?t={token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redir_resp.status(), 302);
+        let set_cookie = redir_resp
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set_cookie.contains(&format!("spotifast_lan={token}")));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let html_resp = http
+            .get(format!("{base}/"))
+            .header("Cookie", format!("spotifast_lan={token}"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(html_resp.status(), 200);
         let html = html_resp.text().await.unwrap();
         assert!(html.contains(&format!("http://127.0.0.1:{WEB_REDIRECT_PORT}/login")));
@@ -1535,5 +1498,47 @@ mod tests {
         assert_eq!(signout_json["web_status"], "signed_out");
         assert_eq!(signout_json["playback_status"], "unavailable");
         assert!(change_count.load(Ordering::SeqCst) >= 4);
+    }
+
+    #[test]
+    fn host_validation_blocks_dns_rebinding_and_allows_lan_literals() {
+        assert!(is_allowed_host(None));
+        assert!(is_allowed_host(Some("127.0.0.1:8788")));
+        assert!(is_allowed_host(Some("192.168.1.42:8788")));
+        assert!(is_allowed_host(Some("192.168.1.42")));
+        assert!(is_allowed_host(Some("[::1]:8788")));
+        assert!(is_allowed_host(Some("localhost:8788")));
+        assert!(is_allowed_host(Some("LOCALHOST")));
+        assert!(!is_allowed_host(Some("evil.com")));
+        assert!(!is_allowed_host(Some("evil.com:8788")));
+        assert!(!is_allowed_host(Some("127.0.0.1.evil.com")));
+        assert!(!is_allowed_host(Some("")));
+    }
+
+    #[test]
+    fn companion_html_omits_token_and_uses_same_origin_cookie() {
+        let html = render_companion_html();
+        assert!(!html.contains("const TOKEN"));
+        assert!(!html.contains("?t="));
+        assert!(html.contains("credentials: 'same-origin'"));
+        assert!(html.contains("127.0.0.1:8989/login"));
+        assert!(html.contains("127.0.0.1:8898/login"));
+    }
+
+    #[test]
+    fn auth_rate_limiter_locks_after_10_consecutive_failures_and_resets_on_success() {
+        let mut limiter = AuthRateLimiter::default();
+        let t0 = Instant::now();
+        for _ in 0..9 {
+            limiter.record_failure(t0);
+            assert!(!limiter.is_locked(t0));
+        }
+        limiter.record_failure(t0);
+        assert!(limiter.is_locked(t0));
+        assert!(limiter.is_locked(t0 + Duration::from_secs(5)));
+        assert!(!limiter.is_locked(t0 + Duration::from_secs(11)));
+        limiter.record_failure(t0);
+        limiter.record_success();
+        assert_eq!(limiter.consecutive_failures, 0);
     }
 }
