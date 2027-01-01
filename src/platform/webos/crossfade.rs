@@ -561,7 +561,7 @@ pub fn crossfade_telemetry_at_frame(speaker_frame: u64) -> CrossfadeTelemetry {
 #[inline]
 #[must_use]
 pub fn crossfade_telemetry_on(bus: &AudioRuntimeBus) -> CrossfadeTelemetry {
-    crossfade_telemetry_at_frame_on(bus, bus.bus.current_speaker_frame())
+    crossfade_telemetry_at_frame_on(bus, bus.current_speaker_frame())
 }
 
 pub fn crossfade_telemetry() -> CrossfadeTelemetry {
@@ -730,10 +730,12 @@ impl CrossfadeEngine {
     }
 
     pub fn with_bus(bus: Arc<AudioRuntimeBus>) -> Self {
+        let last_cap = bus.crossfade_capture_seq.load(Ordering::Acquire);
+        let last_can = bus.crossfade_cancel_seq.load(Ordering::Acquire);
         Self {
             bus,
-            capture_seen: bus.crossfade_capture_seq.load(Ordering::Acquire),
-            cancel_seen: bus.crossfade_cancel_seq.load(Ordering::Acquire),
+            capture_seen: last_cap,
+            cancel_seen: last_can,
             capturing: false,
             waiting_handoff: false,
             mixing: false,

@@ -1,8 +1,8 @@
 //! [`WebOsAudioOutput`] lifecycle, SDL2 device open/recovery, and ring pacing.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::ffi::{CStr, CString, c_int, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::platform::webos::display;
@@ -10,53 +10,52 @@ use crate::platform::webos::local_files::UniversalResampler;
 
 use super::envelopes::{RtAudioState, TransportFade};
 use super::focus::{
-    AudioFocusController, AudioFocusState, BackpressureSignal, LunaAudioFocusHook,
-    WebOsAudioFocusHook,
+    AudioFocusController, AudioFocusState, BackpressureSignal, WebOsAudioFocusHook,
 };
 use super::ring_buffer::AudioRingBuffer;
 use super::sdl_backend::{
     AudioTelemetrySnapshot, CallbackContext, NegotiatedAudioSpec, SdlAudioHandle, SdlAudioSpec,
     SdlCloseAudioDeviceFn, SdlGetAudioDeviceStatusFn, SdlGetErrorFn, SdlInitSubSystemFn,
-    SdlOpenAudioDeviceFn, SdlPauseAudioDeviceFn, fade_frames_for_rate, queue_ahead_samples_for,
-    sdl_audio_callback, validate_obtained_spec,
+    SdlOpenAudioDeviceFn, SdlPauseAudioDeviceFn, queue_ahead_samples_for, sdl_audio_callback,
+    validate_obtained_spec,
 };
 use super::sink::{f32_to_s16, parse_quantum_samples};
-use super::tap::{AudioTap, is_visualizer_active, shared_audio_tap, shared_audio_tap_ref};
+use super::tap::AudioTap;
 use super::{
     AUDIO_S16LSB, AudioErrorHook, AudioRuntimeBus, BACKPRESSURE_MAX_WAIT_MS,
     BACKPRESSURE_MIN_WAIT_MS, BACKPRESSURE_TIMEOUT, DEFAULT_BUFFER_SAMPLES, DEFAULT_RING_CAPACITY,
     FADE_OUT_WAIT_TIMEOUT, MAX_SOURCE_SAMPLE_RATE, MIN_SOURCE_SAMPLE_RATE, NO_DEVICE,
-    SDL_AUDIO_STOPPED, SDL_INIT_AUDIO, SOURCE_SAMPLE_RATE, STOP_FADE_MS, TRANSPORT_FADE_MS,
-    WEBOS_CHANNELS, WEBOS_SAMPLE_RATE, default_audio_bus,
+    SDL_INIT_AUDIO, SOURCE_SAMPLE_RATE, STOP_FADE_MS, TRANSPORT_FADE_MS, WEBOS_CHANNELS,
+    WEBOS_SAMPLE_RATE, default_audio_bus,
 };
 
 /// webOS 3.5 SDL2 audio output with dynamic polyphase resampling, atomic flush,
 /// real-time fade/ducking envelopes, audio focus management, and wait-free visualizer tap.
 pub struct WebOsAudioOutput {
-    bus: Arc<AudioRuntimeBus>,
-    ring: AudioRingBuffer,
-    rt: Arc<RtAudioState>,
-    focus: Arc<AudioFocusController>,
-    backpressure: Arc<BackpressureSignal>,
-    resampler: Option<UniversalResampler>,
-    source_sample_rate: u32,
-    output_sample_rate: u32,
-    output_channels: u8,
-    requested_quantum_samples: u16,
-    quantum_samples: u16,
-    scratch_in_f32: Vec<f32>,
-    scratch_f32: Vec<f32>,
-    scratch_i16: Vec<i16>,
-    paused: AtomicBool,
-    stalled: AtomicBool,
-    stall_count: AtomicU64,
-    headless: bool,
-    track_boundaries: AtomicU64,
-    tap: Option<Arc<AudioTap>>,
-    on_error: Option<AudioErrorHook>,
-    last_error: Option<String>,
-    sdl: Option<SdlAudioHandle>,
-    last_reopen_attempt: Option<Instant>,
+    pub(super) bus: Arc<AudioRuntimeBus>,
+    pub(super) ring: AudioRingBuffer,
+    pub(super) rt: Arc<RtAudioState>,
+    pub(super) focus: Arc<AudioFocusController>,
+    pub(super) backpressure: Arc<BackpressureSignal>,
+    pub(super) resampler: Option<UniversalResampler>,
+    pub(super) source_sample_rate: u32,
+    pub(super) output_sample_rate: u32,
+    pub(super) output_channels: u8,
+    pub(super) requested_quantum_samples: u16,
+    pub(super) quantum_samples: u16,
+    pub(super) scratch_in_f32: Vec<f32>,
+    pub(super) scratch_f32: Vec<f32>,
+    pub(super) scratch_i16: Vec<i16>,
+    pub(super) paused: AtomicBool,
+    pub(super) stalled: AtomicBool,
+    pub(super) stall_count: AtomicU64,
+    pub(super) headless: bool,
+    pub(super) track_boundaries: AtomicU64,
+    pub(super) tap: Option<Arc<AudioTap>>,
+    pub(super) on_error: Option<AudioErrorHook>,
+    pub(super) last_error: Option<String>,
+    pub(super) sdl: Option<SdlAudioHandle>,
+    pub(super) last_reopen_attempt: Option<Instant>,
 }
 
 impl WebOsAudioOutput {
@@ -210,7 +209,7 @@ impl WebOsAudioOutput {
         self.last_error.as_deref()
     }
 
-    fn report_error(&mut self, message: String) {
+    pub(super) fn report_error(&mut self, message: String) {
         self.last_error = Some(message.clone());
         if let Some(hook) = &self.on_error {
             hook(message);

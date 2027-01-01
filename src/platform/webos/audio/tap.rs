@@ -1,14 +1,13 @@
 //! Lock-free mono f32 visualizer audio tap.
 
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::{DEFAULT_TAP_CAPACITY, default_audio_bus};
 
 pub(super) fn shared_audio_tap_ref() -> &'static Arc<AudioTap> {
     static TAP: OnceLock<Arc<AudioTap>> = OnceLock::new();
-    TAP.get_or_init(|| Arc::new(AudioTap::new()))
+    TAP.get_or_init(AudioTap::new)
 }
 
 pub fn shared_audio_tap() -> Arc<AudioTap> {

@@ -2,16 +2,16 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use std::time::Instant;
 
 use super::envelopes::RtAudioState;
-use super::focus::{AudioFocusState, BackpressureSignal};
+use super::focus::AudioFocusState;
 use super::ring_buffer::AudioRingBuffer;
 use super::tap::{is_visualizer_active, shared_audio_tap_ref};
 use super::{
-    AUDIO_S16LSB, CALLBACK_JOIN_TIMEOUT, DEFAULT_BUFFER_SAMPLES, MAX_BUFFER_SAMPLES,
-    MIN_BUFFER_SAMPLES, QUEUE_AHEAD_MS, SDL_AUDIO_STOPPED, WEBOS_CHANNELS, WEBOS_SAMPLE_RATE,
+    AUDIO_S16LSB, CALLBACK_JOIN_TIMEOUT, MIN_BUFFER_SAMPLES, QUEUE_AHEAD_MS, SDL_AUDIO_STOPPED,
 };
 
 #[repr(C)]

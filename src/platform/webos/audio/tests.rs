@@ -1,8 +1,8 @@
-use super::focus::BackpressureSignal;
-use super::sdl_backend::{CallbackContext, SdlAudioSpec};
 use super::*;
+use librespot_playback::audio_backend::Sink;
+use librespot_playback::convert::Converter;
+use librespot_playback::decoder::AudioPacket;
 
-use super::*;
 use crate::eq;
 
 #[test]

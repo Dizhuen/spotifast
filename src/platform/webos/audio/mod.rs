@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::platform::webos::crossfade::{CrossfadeCurve, DEFAULT_CROSSFADE_MS, PHASE_IDLE};
+use crate::platform::webos::crossfade::PHASE_IDLE;
 
 pub mod envelopes;
 pub mod focus;

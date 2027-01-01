@@ -1,15 +1,11 @@
 //! Audio focus state machine, backpressure signaling, and Luna focus hook.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::envelopes::RtAudioState;
-use super::ring_buffer::AudioRingBuffer;
-use super::sdl_backend::fade_frames_for_rate;
-use super::{
-    DUCKING_GAIN, DUCKING_RAMP_MS, FADE_OUT_WAIT_TIMEOUT, STOP_FADE_MS, TRANSPORT_FADE_MS,
-};
+use super::{DUCKING_GAIN, DUCKING_RAMP_MS, STOP_FADE_MS, TRANSPORT_FADE_MS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -49,12 +45,12 @@ impl BackpressureSignal {
         }
     }
 
-    fn notify_all(&self) {
+    pub(super) fn notify_all(&self) {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.condvar.notify_all();
     }
 
-    fn wait_timeout(&self, timeout: Duration) {
+    pub(super) fn wait_timeout(&self, timeout: Duration) {
         let guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = self.condvar.wait_timeout(guard, timeout);
     }
@@ -148,7 +144,10 @@ impl AudioFocusController {
         )
     }
 
-    fn with_shared(rt: Arc<RtAudioState>, backpressure: Arc<BackpressureSignal>) -> Self {
+    pub(super) fn with_shared(
+        rt: Arc<RtAudioState>,
+        backpressure: Arc<BackpressureSignal>,
+    ) -> Self {
         Self {
             state: AtomicU8::new(AudioFocusState::Idle as u8),
             user_paused: AtomicBool::new(false),

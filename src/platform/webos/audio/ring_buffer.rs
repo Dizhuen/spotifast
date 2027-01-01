@@ -2,14 +2,10 @@
 
 use std::cell::UnsafeCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use super::envelopes::{RtAudioState, RtGainCursor};
-use super::focus::AudioFocusState;
-use super::{
-    AudioRuntimeBus, DEFAULT_RING_CAPACITY, WEBOS_CHANNELS, WEBOS_SAMPLE_RATE, default_audio_bus,
-};
+use super::envelopes::RtAudioState;
+use super::{AudioRuntimeBus, DEFAULT_RING_CAPACITY, WEBOS_CHANNELS, default_audio_bus};
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -25,6 +21,7 @@ impl<T> std::ops::Deref for CachePadded<T> {
 struct SpscRingInner {
     buf: UnsafeCell<Box<[i16]>>,
     capacity: usize,
+    bus: Arc<AudioRuntimeBus>,
     mask: usize,
     channels: AtomicUsize,
     /// Consumer-owned cache line (`drain_into` / `drain_into_with_rt`).
@@ -79,6 +76,7 @@ impl AudioRingBuffer {
             inner: Arc::new(SpscRingInner {
                 buf: UnsafeCell::new(vec![0_i16; capacity].into_boxed_slice()),
                 capacity,
+                bus: Arc::clone(default_audio_bus()),
                 mask: capacity - 1,
                 channels: AtomicUsize::new(WEBOS_CHANNELS),
                 read_pos: CachePadded(AtomicUsize::new(0)),

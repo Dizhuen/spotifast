@@ -10,24 +10,20 @@ use librespot_playback::decoder::AudioPacket;
 
 use crate::eq::{Processor as EqProcessor, SharedEq};
 use crate::limiter::LimiterF32;
-use crate::platform::webos::auto_eq::AutoEqEngine;
 use crate::platform::webos::crossfade::{CaptureStep, CrossfadeEngine};
-use crate::platform::webos::karaoke::{KaraokeProcessor, karaoke_enabled};
-use crate::resample::Resampler;
+use crate::platform::webos::karaoke::KaraokeProcessor;
 
 use super::envelopes::TransportFade;
 use super::focus::{AudioFocusController, AudioFocusState, WebOsAudioFocusHook};
 use super::output::WebOsAudioOutput;
 use super::sdl_backend::AudioTelemetrySnapshot;
 use super::sdl_backend::fade_frames_for_rate;
-use super::tap::{AudioTap, is_visualizer_active, shared_audio_tap, shared_audio_tap_ref};
+use super::tap::{AudioTap, shared_audio_tap, shared_audio_tap_ref};
 use super::{
     AudioErrorHook, AudioRuntimeBus, DEFAULT_BUFFER_SAMPLES, MAX_BUFFER_SAMPLES,
-    MAX_SOURCE_SAMPLE_RATE, MIN_BUFFER_SAMPLES, MIN_SOURCE_SAMPLE_RATE, NO_DEVICE,
-    SOURCE_SAMPLE_RATE, STOP_FADE_MS, TRANSPORT_FADE_MS, VOLUME_RAMP_MS, WEBOS_CHANNELS,
-    WEBOS_SAMPLE_RATE, current_ring_buffered_ms,
+    MIN_BUFFER_SAMPLES, NO_DEVICE, SOURCE_SAMPLE_RATE, TRANSPORT_FADE_MS, VOLUME_RAMP_MS,
+    WEBOS_CHANNELS, current_ring_buffered_ms,
 };
-use crate::platform::webos::local_files::UniversalResampler;
 
 /// Converts normalized `f32` audio samples to `i16` (`s16le`) with saturation.
 #[inline]
@@ -143,7 +139,7 @@ impl VolumeRamp {
 /// `librespot_playback::audio_backend::Sink` implementation for LG webOS 3.5.
 pub struct WebOsAudioSink {
     bus: Arc<AudioRuntimeBus>,
-    output: WebOsAudioOutput,
+    pub(super) output: WebOsAudioOutput,
     eq_shared: SharedEq,
     eq: EqProcessor,
     auto_eq: crate::platform::webos::auto_eq::AutoEqEngine,
@@ -159,7 +155,7 @@ pub struct WebOsAudioSink {
     volume: Arc<AtomicU32>,
     normalisation_factor: Arc<AtomicU32>,
     volume_ramp: VolumeRamp,
-    crossfade: CrossfadeEngine,
+    pub(super) crossfade: CrossfadeEngine,
     mix_last_yield_at: Option<Instant>,
 }
 
@@ -169,10 +165,11 @@ impl WebOsAudioSink {
     }
 
     pub fn with_output(output: WebOsAudioOutput, eq: SharedEq) -> Self {
+        let bus = Arc::clone(output.bus());
         let source_rate = output.source_sample_rate();
         let out_rate = output.output_sample_rate();
         Self {
-            bus: Arc::clone(output.bus()),
+            bus: Arc::clone(&bus),
             output,
             eq: EqProcessor::at_rate(Arc::clone(&eq), source_rate),
             auto_eq: crate::platform::webos::auto_eq::AutoEqEngine::new(source_rate),
@@ -189,7 +186,7 @@ impl WebOsAudioSink {
             volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             normalisation_factor: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             volume_ramp: VolumeRamp::new(1.0),
-            crossfade: CrossfadeEngine::with_bus(Arc::clone(output.bus())),
+            crossfade: CrossfadeEngine::with_bus(Arc::clone(&bus)),
             mix_last_yield_at: None,
         }
     }

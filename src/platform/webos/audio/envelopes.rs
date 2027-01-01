@@ -1,6 +1,6 @@
 //! Real-time gain envelopes, transport fades, and lock-free RT audio state.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use super::sdl_backend::fade_frames_for_rate;
@@ -81,7 +81,7 @@ impl RtGainEnvelope {
 
     /// Snapshots envelope state once per RT callback buffer (eliminating per-frame barriers).
     #[inline]
-    fn begin_buffer_rt(&self) -> RtGainCursor {
+    pub(super) fn begin_buffer_rt(&self) -> RtGainCursor {
         let level = self.level.load(Ordering::Relaxed);
         let target = self.target.load(Ordering::Acquire);
         let step = if level != target {
@@ -98,7 +98,7 @@ impl RtGainEnvelope {
 
     /// Commits the final envelope level once per RT callback buffer when it changed.
     #[inline]
-    fn commit_buffer_rt(&self, cursor: RtGainCursor, initial_level: u32) {
+    pub(super) fn commit_buffer_rt(&self, cursor: RtGainCursor, initial_level: u32) {
         if cursor.level != initial_level {
             self.level.store(cursor.level, Ordering::Release);
         }
@@ -127,29 +127,29 @@ impl RtGainEnvelope {
 
 #[derive(Clone, Copy)]
 pub(super) struct RtGainCursor {
-    level: u32,
+    pub(super) level: u32,
     target: u32,
     step: u32,
 }
 
 impl RtGainCursor {
     #[inline]
-    fn is_stationary(&self) -> bool {
+    pub(super) fn is_stationary(&self) -> bool {
         self.level == self.target
     }
 
     #[inline]
-    fn is_stationary_unity(&self) -> bool {
+    pub(super) fn is_stationary_unity(&self) -> bool {
         self.level == GAIN_SCALE && self.target == GAIN_SCALE
     }
 
     #[inline]
-    fn is_stationary_silent(&self) -> bool {
+    pub(super) fn is_stationary_silent(&self) -> bool {
         self.level == 0 && self.target == 0
     }
 
     #[inline]
-    fn next_fixed(&mut self) -> u32 {
+    pub(super) fn next_fixed(&mut self) -> u32 {
         if self.level != self.target {
             self.level = if self.level < self.target {
                 self.level.saturating_add(self.step).min(self.target)
@@ -161,7 +161,7 @@ impl RtGainCursor {
     }
 
     #[inline]
-    fn advance_frames(&mut self, frames: usize) {
+    pub(super) fn advance_frames(&mut self, frames: usize) {
         if self.level == self.target || frames == 0 {
             return;
         }
@@ -186,7 +186,7 @@ fn gain_to_fixed(gain: f32) -> u32 {
 pub struct RtAudioState {
     pub transport_fade: RtGainEnvelope,
     pub ducking_gain: RtGainEnvelope,
-    underrun_active: AtomicBool,
+    pub(super) underrun_active: AtomicBool,
 }
 
 impl RtAudioState {
