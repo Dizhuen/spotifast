@@ -208,8 +208,6 @@ impl RtAudioState {
     }
 }
 
-/// Audio focus and lifecycle state for LG webOS 3.5 TV playback.
-
 /// Click-free 10 ms linear transport fade with sample-rate awareness and
 /// continuous mid-fade reversal (never jumps gain when reversing direction).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
